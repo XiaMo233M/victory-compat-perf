@@ -40,6 +40,24 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root SRV `t<SLOT_VIEW_ADDRESS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// picks a view heap slot by an index it computes and then reads the words of
+/// the console's description there: the 64-bit title address of the view at
+/// that slot. The title's `CS_TraceShadowRays` takes a ray-tracing structure's
+/// address from them (and builds an `image_bvh_intersect_ray` descriptor from
+/// it), which DXIL cannot read out of a handle `createHandleFromHeap` makes.
+/// The host keeps this table beside the one of [`SLOT_STRIDES`] and binds it
+/// where it binds that one.
+///
+/// An entry is 8 bytes, one for each of the [`SLOT_STRIDES_COUNT`] slots:
+/// dword `2i` the low half of slot `i`'s address, dword `2i + 1` its bits
+/// from 32 up — the pair that reaches a program as [`USER_VIEW_ADDRESS`] and
+/// [`USER_VIEW_ADDRESS`] + 1 for a table entry. A slot the host knows no
+/// address for (never written, made null, a sampler, a constant buffer view,
+/// a view of a resource without one) reads 0, as a table entry without one
+/// reads 0 there.
+pub const SLOT_VIEW_ADDRESS: u8 = 251;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the

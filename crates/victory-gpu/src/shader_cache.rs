@@ -62,20 +62,13 @@ fn build() -> [u8; 32] {
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-        ] {
+        // So is the value of every switch the translator reads: without them
+        // here a run with `VICTORY_WAVE_WIDE=0` was served the translations an
+        // earlier run of the same executable had cached with the switch unset,
+        // and a run with `VICTORY_GS` unset was served geometry ones. The list
+        // comes from `build.rs`, which reads it out of the translator's own
+        // source, so a switch added there is covered without a second edit here.
+        for name in victory_shader::emit::switches().split(',').filter(|n| !n.is_empty()) {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -155,10 +148,28 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    // A cache that cannot be written must not lose the shader: the
+    // translation is what the frame needs, the entry is a convenience. (A
+    // denied write here once came back as "does not translate", which dropped
+    // every draw of the pipelines that used the program.) `VICTORY_CACHE_WRITE_FAIL=1`
+    // takes that path on a file system that does allow writes, so it can be
+    // seen in a run.
+    let refused = std::env::var_os("VICTORY_CACHE_WRITE_FAIL").is_some_and(|v| v == "1");
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(_) if refused => {
+                tracing::warn!("shader cache write failed; translating without the cache");
+                break;
+            }
+            Ok(path) => path,
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "shader cache write failed; translating without the cache"
+                );
+                break;
+            }
+        };
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")

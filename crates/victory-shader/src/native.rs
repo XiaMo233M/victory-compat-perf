@@ -280,6 +280,52 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    /// A geometry program's body: the vertices one invocation emits, off a
+    /// triangle. Its rows come from the container (`ISG1`/`OSG1`), and its
+    /// inputs from the vertex stage's LDS ring (see `io`'s geometry arm).
+    Gs(GsIo),
+}
+
+/// A geometry program's output, as its `s_sendmsg` sends count it. The stage
+/// a console geometry body was compiled for reads its three vertices' items
+/// out of LDS, writes three records, and cuts; the item geometry itself is
+/// in the code (`v_mad_u32_u24` by the record size, `ds_write2` literals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GsIo {
+    /// Vertices one invocation emits (`s_sendmsg MSG_GS, GS_OP_EMIT`).
+    pub vertices: u32,
+    /// Whether the strip is cut after them (`MSG_GS, GS_OP_CUT`).
+    pub cut: bool,
+}
+
+/// `s_sendmsg`'s message in its low nibble and the geometry operation above
+/// it: `sendmsg(MSG_GS, GS_OP_EMIT)` is `0x22`, `(MSG_GS, GS_OP_CUT)` `0x12`.
+const MSG_GS: u16 = 2;
+const GS_OP_CUT: u16 = 1;
+const GS_OP_EMIT: u16 = 2;
+
+/// [`GsIo`] from a geometry body's GFX10 code, or `None` if it neither emits
+/// nor cuts (another stage's record, or code the decoder cannot follow).
+fn gs_io(code: &[u8]) -> Option<GsIo> {
+    let insts = crate::gfx10::decode(code).ok()?;
+    let mut io = GsIo {
+        vertices: 0,
+        cut: false,
+    };
+    for inst in &insts {
+        let crate::gfx10::Fields::Sopp { imm } = inst.fields(false) else {
+            continue;
+        };
+        if imm & 0xF != MSG_GS {
+            continue;
+        }
+        match (imm >> 4) & 0xF {
+            GS_OP_EMIT => io.vertices += 1,
+            GS_OP_CUT => io.cut = true,
+            _ => {}
+        }
+    }
+    (io.vertices > 0).then_some(io)
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
@@ -726,6 +772,15 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+            // A geometry program's record carries no signatures: those are
+            // container parts (`ISG1`/`OSG1`/`PSV0`), which the emitter reads
+            // where it reads every other stage's. What the code itself says
+            // is how many vertices an invocation emits and whether a cut
+            // ends the strip.
+            HwStage::Gs => match gs_io(code) {
+                Some(gs) => StageIo::Gs(gs),
+                None => StageIo::None,
+            },
             _ => StageIo::None,
         };
         out.push(NativeProgram {

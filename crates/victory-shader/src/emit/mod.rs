@@ -84,6 +84,9 @@ mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
+mod gs;
+#[cfg(test)]
+mod gs_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
@@ -117,12 +120,13 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use gs::{drop_ring_preamble, gs_skeleton};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -274,6 +278,15 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
+/// Every `VICTORY_*` switch this crate's source reads, comma separated, as
+/// `build.rs` collected them from the source itself. The shader cache keys on
+/// the value of each: a hand-kept list in the cache let a run with
+/// `VICTORY_GS` unset be served the translations an earlier run with it set
+/// had cached (as it once did with `VICTORY_WAVE_WIDE=0`).
+pub fn switches() -> &'static str {
+    env!("VICTORY_SHADER_SWITCHES")
+}
+
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every
 /// `VICTORY_*` switch it reads, the host facts the device hands it (widest
@@ -401,6 +414,32 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// What `VICTORY_GS` selects: `1` (or `body`) lowers the console geometry
+/// body, `skeleton` emits only the stage's rows and three forwarded vertices
+/// ([`gs_skeleton`]), which is what the linkage was proved with first. Absent
+/// or `0`, a container holding only a geometry program stays unselected, as it
+/// always was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GsMode {
+    Off,
+    Body,
+    Skeleton,
+}
+
+pub fn gs_mode() -> GsMode {
+    match std::env::var_os("VICTORY_GS") {
+        None => GsMode::Off,
+        Some(v) if v == "0" => GsMode::Off,
+        Some(v) if v == "skeleton" => GsMode::Skeleton,
+        Some(_) => GsMode::Body,
+    }
+}
+
+/// Whether geometry programs are selected at all ([`GsMode`]).
+pub fn gs_enabled() -> bool {
+    gs_mode() != GsMode::Off
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -413,13 +452,23 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             matches!(
                 p.stage,
                 HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
+            ) || (p.stage == HwStage::Gs && gs_enabled())
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    // `VICTORY_GS=skeleton`: the stage's rows and three forwarded vertices,
+    // not the body — the linkage check the fold was proved against.
+    if native.stage == HwStage::Gs && gs_mode() == GsMode::Skeleton {
+        return gs::gs_skeleton(container);
+    }
+    let mut p = crate::spill::build(&native)?;
+    // The geometry ring's preamble is dropped before anything reads the IR
+    // (its pointer has no root parameter, and the fold never uses it).
+    if native.stage == HwStage::Gs {
+        gs::drop_ring_preamble(&mut p);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
@@ -804,27 +853,18 @@ fn emit_program(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
-    // Interpolation as DXC declares it by default; pixel inputs that are
-    // read get the mode their barycentrics say.
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            // Until a read says which mode (`lower`).
-            (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
+    // Interpolation as DXC declares it by default, for an element the
+    // console's own `PSV0` does not name; pixel inputs that are read get the
+    // mode their barycentrics say (`lower`).
+    for e in if pixel { &mut inputs } else { &mut outputs } {
+        e.interp = default_interp(e);
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
-        && let Some(psv) = c.part(FourCC::PSV0)
-    {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+    // What the console declares, which `ISG1`/`OSG1` do not carry: one row
+    // can hold a float beside an integer or the front face, each with its own
+    // mode (DexNom/VIctory 5f4c3df4). DXIL wants one mode per row, so the
+    // declared modes are what packs those rows without a clash.
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        declared_interpolation(psv.data, pixel, if pixel { &mut inputs } else { &mut outputs })?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -868,6 +908,10 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
+        geometry: match &native.io {
+            crate::native::StageIo::Gs(gs) => Some(gs.vertices),
+            _ => None,
+        },
     })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -895,15 +939,35 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
-/// beside an integer can be explicitly constant, as can a float on its own.
-/// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+/// The interpolation a signature element gets when the console declares no
+/// mode for it: as DXC declares a fresh one.
+fn default_interp(e: &container::SigElement) -> u8 {
+    match (e.kind, e.comp) {
+        (3, _) => 4,
+        // Constant, as DXC declares it (the AMD compiler crashed on a
+        // front face without a mode).
+        (13, _) => 1,
+        // Until a read says which mode (`lower`).
+        (28, _) => 2,
+        (0 | 6 | 7, 9) => 2,
+        (0, _) => 1,
+        _ => 0,
+    }
+}
+
+/// The interpolation the console declares. `PSV0` gives every input and
+/// output element a mode, which `ISG1`/`OSG1` do not carry, and its element
+/// records name the physical row and column the signature table does not
+/// repeat. `inputs`: `elements` are the `ISG1` rows, not the `OSG1` ones
+/// (a vertex or mesh output row can hold the same semantics as an input one,
+/// so only the table's own halves are matched).
+fn declared_interpolation(
     mut data: &[u8],
-    outputs: &mut [container::SigElement],
+    inputs: bool,
+    elements: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -916,9 +980,17 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 {
         return Ok(());
     }
+    let (skip, count) = match inputs {
+        true => (0, usize::from(info[28])),
+        false => (usize::from(info[28]), usize::from(info[29])),
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    let total = usize::from(info[28]) + usize::from(info[29]);
     let resources = size(&mut data)?;
     if resources != 0 {
         let stride = size(&mut data)?;
@@ -932,25 +1004,24 @@ fn vertex_output_interpolation(
     if stride < 16 {
         return Err(TRUNCATED);
     }
-    let count = usize::from(info[28]) + usize::from(info[29]);
-    let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let table = take(&mut data, total.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    for record in table.chunks_exact(stride).skip(skip).take(count) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for element in elements.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
         }) {
-            output.interp = record[13];
+            element.interp = record[13];
         }
     }
     Ok(())
@@ -1483,6 +1554,193 @@ mod tests {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut out.dxil.clone()).unwrap();
         }
+    }
+
+    /// A pixel program whose level query (`image_get_lod`) names a texture
+    /// sized in two dimensions but addressed with three: the array slice a
+    /// sample reads is out of bounds for a level query, which takes only the
+    /// coordinates the size divides. DXIL wants an `undef` there ("out of
+    /// bound coord must be undef"), as dxc emits for
+    /// `Texture2DArray.CalculateLevelOfDetail` — three programs of the title
+    /// (`PS_DeferredTextured_AlphaClip` and its two siblings) stopped there.
+    #[test]
+    fn a_level_query_of_an_arrayed_texture_leaves_the_slice_out() {
+        let out = arrayed_texture_level_query(|_| {});
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+        assert!(out.dxil.len() > 4);
+    }
+
+    /// The same view sampled at a level: there the array slice *is* a
+    /// coordinate the operation uses, so it stays defined — the level query's
+    /// fix must not reach it.
+    #[test]
+    fn a_sample_of_an_arrayed_texture_keeps_its_slice() {
+        let out = arrayed_texture_level_query(|words| {
+            // The level query becomes `image_sample_lz` (opcode 0x21): the
+            // address, the data register and the view stay where they are.
+            let at = words
+                .iter()
+                .position(|&w| w == 0xF180_0128)
+                .expect("the level query");
+            words[at] = 0xF084_0128;
+        });
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+        assert!(out.dxil.len() > 4);
+    }
+
+    /// A pixel program that queries the level of a `2D_ARRAY` view at
+    /// `v[4:6]` (u, v, slice) and exports the result: the title's
+    /// `PS_VfxVBuffer_AlphaClip` shape, reduced. `edit` may change the words
+    /// before they are lowered.
+    fn arrayed_texture_level_query(edit: impl FnOnce(&mut Vec<u32>)) -> HostShader {
+        let mut words = vec![
+            0xBE81_0380u32,          // s_mov_b32 s1, 0
+            0xF40C_0000,             // s_load_dwordx8 s[0:7], s[0:1], null
+            0xFA00_0000,
+            0xBE88_0380,             // s_mov_b32 s8, 0
+            0xBE89_0380,             // s_mov_b32 s9, 0
+            0xBE8A_0380,             // s_mov_b32 s10, 0
+            0xBE8B_0380,             // s_mov_b32 s11, 0
+            0x7E00_02F0 | (4 << 17), // v_mov_b32 v4, 0.5 (u)
+            0x7E00_02F0 | (5 << 17), // v_mov_b32 v5, 0.5 (v)
+            0x7E00_0280 | (6 << 17), // v_mov_b32 v6, 0 (slice)
+            0xBF8C_0070,             // s_waitcnt vmcnt(0) lgkmcnt(0)
+            // image_get_lod v7, v[4:6], s[0:7], s[8:11] dmask:0x1 2D_ARRAY
+            0xF180_0128,
+            0x0040_0704,
+            0xF800_180F, // exp mrt0, v7, v7, v7, v7 done vm
+            0x0707_0707,
+            0xBF81_0000, // s_endpgm
+        ];
+        edit(&mut words);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![crate::native::UsedResource {
+                kind: crate::native::ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let output = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[output], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).expect("emit")
+    }
+
+    /// A compute program that keeps a lane mask in a scratch register at the
+    /// top (`s_mov_b32 s20, vcc_lo`), then, inside a narrower lane region,
+    /// packs bits out of it (`s_and_b32 s23, s20, 0x1fffff`) and reads the
+    /// result as a number. The console's scalar registers are one number for
+    /// the whole wave; a number whose whole chain is scalar writes must come
+    /// out as that number. It used to stop at the register read: the mask is
+    /// not "set only where EXEC is" (its lanes lie outside the region), so the
+    /// ballot of it was refused — `CS_TraceShadowRays_FullAdaptive`, whose
+    /// stack keeps lane masks and node numbers in the same registers, stopped
+    /// that way (`s_or_b32 s35, s32, s31` at 0x9c84, read at 0xae74).
+    #[test]
+    fn a_mask_packed_with_numbers_inside_a_region_is_read_as_its_number() {
+        let words = [
+            0xBE81_0380u32, // s_mov_b32 s1, 0
+            0xF408_0200,    // s_load_dwordx4 s[8:11], s[0:1], 0
+            0xFA00_0000,
+            0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0 (the mask: lanes below 16)
+            0xBE94_036A, // s_mov_b32 s20, vcc_lo
+            0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0 (the region: lanes below 8)
+            0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
+            0x8717_FF14, // s_and_b32 s23, s20, 0x1fffff
+            0x001F_FFFF,
+            0x7E02_0217, // v_mov_b32 v1, s23 (the mask as a number)
+            0xE070_1000, // buffer_store_dword v1, v3, s[8:11], 0 (v3: 0)
+            0x8002_0103,
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![crate::native::UsedResource {
+                kind: crate::native::ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let container = crate::dxbc::build(&[]);
+        let c = Container::parse(&container).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let out = emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        #[cfg(windows)]
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+        assert!(out.dxil.len() > 4);
     }
 
     /// A wave64 compute program that writes only EXEC's high dword
@@ -2125,6 +2383,207 @@ mod tests {
         assert_eq!(sample[4 + 1], 1, "PSInfo.SampleFrequency");
     }
 
+    /// The `(first row, column, kind, interpolation mode)` of every element
+    /// in a `PSV0` part's element table.
+    fn psv_elements(part: &[u8]) -> Vec<(u8, u8, u8, u8)> {
+        let n = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap()) as usize;
+        let info = n(0);
+        let (inputs, outputs) = (usize::from(part[4 + 28]), usize::from(part[4 + 29]));
+        let mut at = 4 + info;
+        let resources = n(at);
+        at += 4;
+        if resources != 0 {
+            let stride = n(at);
+            at += 4 + resources * stride;
+        }
+        at += 4 + n(at); // names
+        let indices = n(at);
+        at += 4 + indices * 4;
+        let stride = n(at);
+        at += 4;
+        (0..inputs + outputs)
+            .map(|k| {
+                let r = &part[at + k * stride..at + (k + 1) * stride];
+                let packed = r[10];
+                let col = if packed & 0x40 != 0 { (packed >> 4) & 3 } else { 0 };
+                (r[9], col, r[11], r[13])
+            })
+            .collect()
+    }
+
+    /// A `PSV0` part as the console writes one, for `inputs`/`outputs`.
+    fn console_psv(inputs: &[SigElement], outputs: &[SigElement], pixel: bool) -> Vec<u8> {
+        super::container::psv(&super::container::Psv {
+            stage: u8::from(pixel),
+            flag: false,
+            inputs,
+            outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        })
+    }
+
+    /// The console's `PSV0` is where a signature element's interpolation mode
+    /// lives (`ISG1`/`OSG1` carry none). Its table is read by halves: an input
+    /// record and an output record can name the same row, column and kind, and
+    /// only the half asked for may be applied.
+    #[test]
+    fn psv_declared_modes_are_read_from_the_half_that_was_asked_for() {
+        let el = |kind, interp| SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 0,
+            half: false,
+        };
+        // The same (row, column, cols, kind) on both sides, declared
+        // differently: constant as an input, linear as an output.
+        let psv = console_psv(&[el(0, 1)], &[el(0, 4)], true);
+        let mut inputs = [el(0, super::default_interp(&el(0, 0)))];
+        assert_eq!(inputs[0].interp, 2, "a fresh float interpolates linearly");
+        super::declared_interpolation(&psv, true, &mut inputs).unwrap();
+        assert_eq!(inputs[0].interp, 1, "the console declares it constant");
+        let mut outputs = [el(0, super::default_interp(&el(0, 0)))];
+        super::declared_interpolation(&psv, false, &mut outputs).unwrap();
+        assert_eq!(outputs[0].interp, 4, "the output record is the one read");
+    }
+
+    /// A pixel shader whose row packs a float the program never reads beside
+    /// `SV_IsFrontFace`. The console declares both constant; DXIL wants one
+    /// mode per row, and the front face is always constant, so a float given
+    /// a synthesised linear mode fails the validator:
+    /// `signature element SV_IsFrontFace at location (0,1) size (1,1) has
+    /// interpolation mode that differs from another element packed into the
+    /// same row`. The console's own `PSV0` says constant for both.
+    #[test]
+    fn a_float_packed_beside_the_front_face_keeps_its_declared_mode() {
+        // v_interp_p1_f32 v2, v0, attr1.x; v_interp_p2_f32 v2, v1, attr1.x;
+        // exp mrt0, v2, v2, v2, v2 done vm; s_endpgm
+        let words = [0xC808_0400u32, 0xC809_0401, 0xF800_180F, 0x0202_0202, 0xBF81_0000];
+        let element = |name: &str, kind, col, cols, interp| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: if kind == 13 { 5 } else { 9 },
+            interp,
+            row: Some(0),
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        let emit_with = |declared: Option<&[SigElement]>| {
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![
+                        crate::native::PsInput {
+                            usage: crate::native::Usage::Generic,
+                            row: 0,
+                            mask: 0b0001,
+                            attr: 0,
+                            flat: false,
+                            fp16: false,
+                            pack2: false,
+                            row2: 0,
+                        },
+                        crate::native::PsInput {
+                            usage: crate::native::Usage::Generic,
+                            row: 1,
+                            mask: 0b1111,
+                            attr: 1,
+                            flat: false,
+                            fp16: false,
+                            pack2: false,
+                            row2: 0,
+                        },
+                    ],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let isg1 = super::container::signature(
+                &[
+                    element("TEXCOORD", 0, 0, 1, 0),
+                    element("SV_IsFrontFace", 13, 1, 1, 0),
+                    SigElement {
+                        index: 1,
+                        row: Some(1),
+                        cols: 4,
+                        ..element("TEXCOORD", 0, 0, 4, 0)
+                    },
+                ],
+                true,
+            );
+            let osg1 = super::container::signature(&[element("SV_Target", 16, 0, 4, 0)], false);
+            let psv = declared.map(|inputs| console_psv(inputs, &[], true));
+            let mut parts = vec![
+                (super::FourCC::ISG1, isg1.as_slice()),
+                (super::FourCC::OSG1, osg1.as_slice()),
+            ];
+            if let Some(psv) = &psv {
+                parts.push((super::FourCC::PSV0, psv.as_slice()));
+            }
+            let bytes = crate::dxbc::build(&parts);
+            let c = super::Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
+            let host = super::Container::parse(&out.dxil).unwrap();
+            let modes = psv_elements(host.part(super::FourCC::PSV0).unwrap().data);
+            (out.dxil, modes)
+        };
+        // What the console declares: constant for the front face's row.
+        let declared = [
+            element("TEXCOORD", 0, 0, 1, 1),
+            element("SV_IsFrontFace", 13, 1, 1, 1),
+            element("TEXCOORD", 0, 0, 4, 2),
+        ];
+        let (dxil, modes) = emit_with(Some(&declared));
+        assert_eq!(
+            &modes[..2],
+            &[(0, 0, 0, 1), (0, 1, 13, 1)],
+            "both elements of row 0 keep the console's constant mode"
+        );
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil.clone()).unwrap();
+        }
+        // Without PSV0 the float falls back to a linear mode, which the row
+        // cannot hold beside the front face: the defect this pins.
+        let (mut dxil, modes) = emit_with(None);
+        assert_eq!(&modes[..2], &[(0, 0, 0, 2), (0, 1, 13, 1)]);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            let error = v.validate(&mut dxil).unwrap_err();
+            assert!(
+                error.contains("interpolation mode that differs from another element"),
+                "{error}"
+            );
+        }
+    }
+
     /// A pixel shader reading channel z of an input whose element starts at
     /// w. Looking the channel up subtracted the element's first channel
     /// before checking the channel lies in it, so in a build with overflow
@@ -2269,6 +2728,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            geometry: None,
         })
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
@@ -2426,6 +2886,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            geometry: None,
         })
         .unwrap();
         let mut dxil = l.dxil;

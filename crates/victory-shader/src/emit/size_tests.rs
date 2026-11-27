@@ -62,6 +62,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        geometry: None,
     })?;
     let shader = HostShader {
         stage: HwStage::Cs,
@@ -153,6 +154,77 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [5, 3], "{label}");
     }
+}
+
+/// Entry 1 of the view heap, four dwords: `s_load_dwordx4 s[8:11], s[6:7],
+/// s24`, the heap's base dword in s6 (user data 1) and the entry's byte in
+/// s24, as the title's shadow ray tracers load the descriptor of the BVH they
+/// walk (`CS_TraceShadowRays_Half_8988d8a5_Wrapped` at 0x1ce8).
+const FROM_HEAP_DWORDS: &[u32] = &[
+    0xBE86_0301, // s_mov_b32 s6, s1
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xBE98_03A0, // s_mov_b32 s24, 32
+    0xF408_0203, // s_load_dwordx4 s[8:11], s[6:7], s24
+    0x3000_0000,
+];
+
+/// `s_load_dwordx4 s[8:11], s[2:3], 64`: the table's entry at dword 16 (the
+/// raw UAV), four dwords.
+const TABLE_ENTRY: &[u32] = &[
+    0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 64
+    0xFA00_0040,
+];
+
+/// The words of a descriptor picked from the view heap by an index the program
+/// computes are the title address of the view there, which the host keeps per
+/// slot (`SLOT_VIEW_ADDRESS`, 8 bytes a slot): the title's shadow ray tracers
+/// take the address of the BVH behind one of them (`s_and_b32 s25, s25,
+/// 0xffff` and `s_lshr_b64 s[26:27], s[24:25], 8` at 0x1d24, then
+/// `s_lshl_b64 s[0:1], s[12:13], 8` and `s_load_dword s94, s[0:1], null`:
+/// title memory at the structure's base + 48) and build the
+/// `image_bvh_intersect_ray` descriptor from the same address.
+///
+/// A table's entry reaches a program as user data (`USER_VIEW_ADDRESS`);
+/// a heap's is at no slot the translator knows, so the program reads the
+/// host's table instead, and this test holds that a load like it translates
+/// *and* declares that table — the host binds only the slots a shader
+/// declares. (An address of 0 made up at translation time would need no
+/// table at all: the assert on the declared slot is what catches one.)
+#[test]
+fn a_heap_descriptors_words_are_the_hosts_address_by_slot() {
+    let words = [
+        TABLE,
+        FROM_HEAP_DWORDS,
+        &[
+            0xBE84_0308, // s_mov_b32 s4, s8: the descriptor's dword 0 as a number
+        ],
+        STORE,
+    ]
+    .concat();
+    let shader = build(&words, (8, 0)).expect("translates");
+    assert!(
+        shader.root_srvs.contains(&super::SLOT_VIEW_ADDRESS),
+        "the address table of the view heap is not declared: {:?}",
+        shader.root_srvs
+    );
+}
+
+/// The same words read out of a table entry do translate: the host passes the
+/// view's title address in user data, for a slot it knows when it binds
+/// (`USER_VIEW_ADDRESS`), which is what the view heap has no slot for.
+#[test]
+fn a_tables_words_read_as_data_translate() {
+    let words = [
+        TABLE,
+        TABLE_ENTRY,
+        &[
+            0x9004_8808, // s_lshr_b32 s4, s8, 8: the address's next byte
+            0xBE85_0380, // s_mov_b32 s5, 0
+        ],
+        STORE,
+    ]
+    .concat();
+    build(&words, (8, 0)).expect("translates");
 }
 
 /// Without the height nothing tells a 2D texture from the others: taken for

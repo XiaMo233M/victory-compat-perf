@@ -69,6 +69,11 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// The same for geometry programs (`VICTORY_GS=1`).
+    gs_programs: usize,
+    gs_emitted: usize,
+    gs_validated: usize,
+    gs_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -130,6 +135,10 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.gs_programs += other.gs_programs;
+        self.gs_emitted += other.gs_emitted;
+        self.gs_validated += other.gs_validated;
+        self.gs_pipelines += other.gs_pipelines;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -271,8 +280,16 @@ pub fn run(
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    // Each thread carries its own validator and its own translation working set,
+    // measured at about 800 MB a thread here: 28 threads held 22.5 GB and had not
+    // finished after 35 minutes, where 8 threads held 1.83 GB and finished in 160
+    // seconds on the same pack (with the geometry stage on). The default is
+    // therefore capped, and `--jobs` still asks for more on a machine with the
+    // memory to spare.
+    const THREADS_CAP: usize = 8;
+    let threads = jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(THREADS_CAP))
+    });
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -362,6 +379,14 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    // Only with `VICTORY_GS=1`: off, no geometry program is selected and the
+    // report reads as it always did.
+    if emit::gs_enabled() {
+        println!(
+            "             {} emitted of {} geometry programs; {} validated, {} pipelines",
+            t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -528,7 +553,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&container, &bytes, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -541,13 +566,47 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(
+    container: &Container,
+    bytes: &[u8],
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
-            Ok(program) => {
+            Ok(mut program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+                // A geometry program with `VICTORY_GS=skeleton`: what it emits
+                // is its own rows and three forwarded vertices, not the body.
+                // Nothing below this runs for it: its resources are not
+                // tracked and its I/O is not raised.
+                if p.stage == HwStage::Gs && emit::gs_mode() == emit::GsMode::Skeleton {
+                    let label = || format!("{} {:?}", example(), p.stage);
+                    *counter(t, p.stage, 0) += 1;
+                    match emit::gs_skeleton(bytes) {
+                        Ok(shader) => {
+                            *counter(t, p.stage, 1) += 1;
+                            check(shader, t, checks, label);
+                        }
+                        Err(ShaderError::Unsupported { offset, what }) => t
+                            .fail(format!("emit: {what}"), || {
+                                format!("{} at {offset:#x}", label())
+                            }),
+                        Err(e) => t.fail(format!("emit: {e}"), label),
+                    }
+                    continue;
+                }
+                // A geometry body's ring preamble goes before anything reads
+                // the IR: its pointer has no root parameter, and the fold
+                // never uses it. Off (`VICTORY_GS` absent), the body is left
+                // exactly as it was, so the default run's report is unchanged.
+                if p.stage == HwStage::Gs && emit::gs_enabled() {
+                    emit::drop_ring_preamble(&mut program);
+                }
                 // Per-lane descriptors are traced on the per-lane form; its
                 // failure is listed after the resources' and I/O's.
                 let structured = structure::structure(&program);
@@ -570,8 +629,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 };
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
+                // A geometry body's I/O is raised like the others: its inputs
+                // come from the vertex stage's items and its outputs are the
+                // ring records (`io`'s geometry arm).
+                let geometry = p.stage == HwStage::Gs && emit::gs_enabled();
                 let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
+                if graphics || compute || geometry || p.stage == HwStage::Ms {
                     t.io_programs += usize::from(graphics);
                     match io::raise(&program, &p) {
                         Ok(r) => {
@@ -709,6 +772,7 @@ fn check(
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            HwStage::Gs => h.gs_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
@@ -778,6 +842,12 @@ fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
             &mut t.ms_emitted,
             &mut t.ms_validated,
             &mut t.ms_pipelines,
+        ],
+        HwStage::Gs => [
+            &mut t.gs_programs,
+            &mut t.gs_emitted,
+            &mut t.gs_validated,
+            &mut t.gs_pipelines,
         ],
         _ => [
             &mut t.emit_programs,

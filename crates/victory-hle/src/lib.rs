@@ -16,6 +16,7 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 
+pub mod dpi;
 pub mod modules;
 mod registry;
 pub mod runtime;

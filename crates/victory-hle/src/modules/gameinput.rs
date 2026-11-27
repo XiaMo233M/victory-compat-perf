@@ -1187,6 +1187,17 @@ mod host {
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                // No pad on this slot. The scripted keys still have to reach a
+                // title that listens to the pad only — the title's start screen
+                // does, and a host under test usually has no pad. One stands in
+                // with just those buttons down. Not cached as empty: a scripted
+                // press lasts 0.2 s, which the empty-slot recheck would swallow.
+                if slot == 0 {
+                    let buttons = scripted_buttons();
+                    if buttons != 0 {
+                        return Some(PadState { buttons, ..PadState::default() });
+                    }
+                }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
             }
@@ -1198,11 +1209,7 @@ mod host {
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
+                pad.buttons |= scripted_buttons();
             }
             Some(pad)
         }
@@ -1239,6 +1246,17 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+    }
+
+    /// The pad buttons the scripted keys hold, by the stand-in pad's table.
+    fn scripted_buttons() -> u32 {
+        let mut buttons = 0u32;
+        for vk in scripted() {
+            if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                buttons |= button;
+            }
+        }
+        buttons
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for

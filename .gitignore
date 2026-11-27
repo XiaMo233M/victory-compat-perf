@@ -76,3 +76,8 @@
 *.swp
 Thumbs.db
 .DS_Store
+Play-VIctory*.cmd
+scripts/play.ps1
+tmp/
+*.log
+*.png

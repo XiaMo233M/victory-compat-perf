@@ -259,15 +259,49 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
-/// float RGBA stands in, with at least R9G9B9E5's precision and range.
+/// float RGBA stands in, with at least R9G9B9E5's precision and range (10-bit
+/// mantissa, and the alpha the format needs). `VICTORY_E5_TARGETS=r11g11b10`
+/// names a narrower stand-in for hosts short of memory: half the bytes, six
+/// bits of mantissa, no alpha — read its targets before trusting them.
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+fn e5_stand_in() -> u32 {
+    static STAND_IN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STAND_IN.get_or_init(|| {
+        let value = std::env::var("VICTORY_E5_TARGETS").ok();
+        let stand_in = e5_stand_in_for(value.as_deref());
+        if let Some(value) = value
+            && stand_in == 10
+            && !value.eq_ignore_ascii_case("r16g16b16a16")
+        {
+            tracing::warn!(
+                value = %value,
+                "VICTORY_E5_TARGETS is neither r16g16b16a16 nor r11g11b10: R16G16B16A16_FLOAT stands in for R9G9B9E5 targets"
+            );
+        }
+        stand_in
+    })
+}
+
+/// [`e5_stand_in`] for a value of `VICTORY_E5_TARGETS`.
+///
+/// The default is the faithful one: R16G16B16A16_FLOAT keeps the 10-bit
+/// mantissa and the alpha channel R9G9B9E5's levels need. R11G11B10 is four
+/// bytes a texel instead of eight, but only six bits of mantissa and no alpha
+/// — a trade of picture for memory that a pass reading those targets can see.
+fn e5_stand_in_for(value: Option<&str>) -> u32 {
+    match value {
+        Some(v) if v.eq_ignore_ascii_case("r11g11b10") => 26,
+        _ => 10,
+    }
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
+    let stand_ins: [(u32, u32); 3] = [(86, 28), (115, 28), (67, e5_stand_in())];
+    let Some(i) = stand_ins.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
@@ -275,7 +309,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
         use windows::Win32::Graphics::Direct3D12::*;
         static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, to)| {
+            stand_ins.map(|(f, to)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -301,7 +335,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            return stand_ins[i].1;
         }
     }
     format
@@ -1246,12 +1280,20 @@ pub(crate) fn held_only() -> bool {
 
 /// The first level a placed texture's view shows: of views of one 2D
 /// texture (the others show whole textures). After victory-amd 4436f8f1.
+/// How often each level is the first a view shows (index = level, capped at
+/// 15), over the run: whether starting above 0 is the normal case or a
+/// fault. For the frame-rate line.
+pub(crate) static FIRST_MIP: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
     const TEXTURE_2D_VIEW: u32 = 4;
-    match *view {
+    let first = match *view {
         [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
         _ => 0,
-    }
+    };
+    FIRST_MIP[first as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    first
 }
 
 /// The level from which on a texture of layout `layout` is read for a view
@@ -4576,5 +4618,139 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The level a view starts at is the title's own `MostDetailedMip`: word
+    /// 4 of its description, after the format, the dimension, the component
+    /// mapping and the pad the union's alignment leaves
+    /// (`srv_desc`, `descriptor/host.rs`). Nothing here computes or changes
+    /// it, so a view that names level 3 is a view that names level 3, and
+    /// the count of levels views start at (`FIRST_MIP`) says the title's
+    /// intent, not this layer's arithmetic.
+    #[test]
+    fn a_views_first_level_is_the_one_the_title_names() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_TEX2D_SRV,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        // Forty bytes, and the union (a buffer view's 64-bit first element
+        // aligns it) at word 4: word 3 is padding, and a view's first level
+        // is word 4.
+        assert_eq!(
+            (
+                size_of::<D3D12_SHADER_RESOURCE_VIEW_DESC>(),
+                std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous),
+            ),
+            (40, 16)
+        );
+        let words = |dimension: D3D12_SRV_DIMENSION, first: u32, levels: u32| {
+            // SAFETY: plain data; zeroed so the padding is a value.
+            let mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe { std::mem::zeroed() };
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.ViewDimension = dimension;
+            desc.Shader4ComponentMapping = 5768;
+            // (A union field is written safely; only reading one is unsafe.)
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MostDetailedMip: first,
+                MipLevels: levels,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            };
+            // SAFETY: forty bytes of a live description.
+            unsafe { std::ptr::from_ref(&desc).cast::<[u32; 10]>().read_unaligned() }
+        };
+        let level3 = words(D3D12_SRV_DIMENSION_TEXTURE2D, 3, 6);
+        // Format, dimension, mapping, pad, first level, levels.
+        assert_eq!((level3[3], level3[4], level3[5]), (0, 3, 6));
+        assert_eq!(first_mip(&level3), 3);
+        assert_eq!(first_mip(&words(D3D12_SRV_DIMENSION_TEXTURE2D, 0, 9)), 0);
+        // Other dimensions describe no level of a chain's start here.
+        assert_eq!(first_mip(&words(D3D12_SRV_DIMENSION_TEXTURE2DARRAY, 3, 6)), 0);
+        assert_eq!(first_mip(&words(D3D12_SRV_DIMENSION_BUFFER, 3, 6)), 0);
+        // The count has sixteen buckets, and a level past them is capped
+        // with them (no chain has sixteen levels).
+        assert_eq!(first_mip(&words(D3D12_SRV_DIMENSION_TEXTURE2D, 20, 4)), 15);
+        // A description that names no view at all is level 0.
+        assert_eq!(first_mip(&[]), 0);
+    }
+
+    /// A view from level 3 of a single-slice 2D texture is read from level 3
+    /// itself when the smaller levels lie at the start of title memory, and
+    /// from the whole texture where they do not (an array's slices each
+    /// hold a whole chain). Never from a level above the one it names: that
+    /// is the direction in which a view would show coarser texels than the
+    /// title asked for.
+    #[test]
+    fn a_view_from_level_three_is_read_from_its_own_level() {
+        // 256x256 BC7 (16 bytes a 4x4 block), nine levels, 4 KiB blocks:
+        // levels 3 to 8 share the tail block at the start of the texture,
+        // levels 0 to 2 lie above it.
+        let layout = texture::Layout::new(&texture::Desc {
+            dimension: texture::Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 9,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: texture::Swizzle::SW_4KB_S,
+        })
+        .unwrap();
+        assert_eq!(layout.first_tail_mip, 3);
+        // Level 0: the whole texture, as it always was.
+        assert_eq!(read_from(&layout, 0), 0);
+        assert_eq!(layout.bytes_from(0), layout.size);
+        // Level 3 is the tail's first: the levels from it on are the tail
+        // block alone, not the 84 KiB of levels 0 to 2 above it.
+        assert_eq!(read_from(&layout, 3), 3);
+        assert_eq!(layout.bytes_from(3), layout.alignment);
+        assert!(layout.bytes_from(3) < layout.size);
+        // A level inside the tail is read from the tail's first level: the
+        // smallest levels share a block and are read together.
+        assert_eq!(read_from(&layout, 5), layout.first_tail_mip);
+        // Never a level above the one the view names.
+        for first in 0..layout.mips.len() as u32 {
+            assert!(read_from(&layout, first) <= first, "a view from {first}");
+        }
+        // An array's slices each hold a whole chain, so nothing but the
+        // whole texture serves a view of it.
+        let array = texture::Layout::new(&texture::Desc { depth: 4, ..layout.desc }).unwrap();
+        assert_eq!(read_from(&array, 3), 0);
+    }
+
+    /// A placed texture viewed from level 3 holds that level and the smaller
+    /// ones: a prefix of its title memory, not the texture. The level a host
+    /// copy is filled from is never above the level its views name, which is
+    /// the direction in which a copy would blur what it shows.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_texture_viewed_from_level_three_holds_a_prefix() {
+        if !held_only() {
+            return; // whole host copies, as before (VICTORY_HELD_LEVELS=0)
+        }
+        // 256x256 BC7, nine levels, 4 KiB blocks: the tail block, then
+        // levels 2, 1 and 0.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        assert_eq!(whole, 4096 + 4096 + 16384 + 65536);
+        assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
+        assert_eq!(placed_bytes_from(&desc, 3), Some(4096));
+        // The description's level, and the level the host copy starts at,
+        // are one number for a placed texture of one slice.
+        let d = placed_desc(&desc);
+        for first in 0..9 {
+            let base = base_level(&d, first);
+            assert!(base <= first, "a view from level {first} filled from level {base}");
+        }
+        assert_eq!(base_level(&d, 3), 3);
+    }
+
+    /// `ResourceDesc` of a placed texture's description words.
+    #[cfg(windows)]
+    fn placed_desc(words: &[u32; 14]) -> ResourceDesc {
+        // SAFETY: 56 bytes in the description's layout.
+        unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() }
     }
 }

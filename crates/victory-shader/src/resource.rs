@@ -881,6 +881,14 @@ impl<'a> Tracer<'a> {
     /// The address of an access that traces to no root parameter (`why`
     /// says how it failed): title memory at the address as it stands, in a
     /// compute program.
+    ///
+    /// Compute programs only: the title's other untraceable addresses are
+    /// merged-stage (Es/Gs) ones whose base is a user-data dword their own
+    /// root layout leaves unassigned - the geometry voxelizer's `s8:s9`, 195
+    /// programs, which hold a pointer the console's driver supplies (as its
+    /// vertex fetch call has the code address at dwords 4:5) and the host has
+    /// nothing to bind. Taking such an address as it stands would read where
+    /// the host bound nothing.
     fn by_address(&self, why: &'static str) -> Result<Address, &'static str> {
         if self.stage == HwStage::Cs && RAW.contains(&why) {
             Ok(Address {
@@ -3070,6 +3078,101 @@ pub(crate) mod tests {
             ShaderError::Unsupported {
                 offset: 0,
                 what: "an address in an SGPR that is no root parameter"
+            }
+        );
+    }
+
+    /// The title's geometry voxelizer (195 programs, all at 0x44) reads a
+    /// 64-bit address out of the two user-data dwords that come first: a
+    /// geometry program's user data starts at s8 (eight system SGPRs come
+    /// first), so those are s8 and the low byte of s9. The container's root
+    /// layout assigns no root parameter to user-data dwords 0 to 7 (its
+    /// first table is at dword 8), so the address traces to none: there is
+    /// nothing for the host to bind where the program reads.
+    #[test]
+    fn an_address_in_a_user_data_dword_the_layout_leaves_unassigned_fails() {
+        let code: Vec<u8> = [
+            0xBE80_0308, // s_mov_b32 s0, s8
+            0x8701_FF09,
+            0x0000_00FF, // s_and_b32 s1, s9, 0xff
+            0xF400_0000,
+            0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w: &u32| w.to_le_bytes())
+        .collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        // As that program has it: descriptor tables at user-data dwords 8, 9
+        // and 10, a root constant pair at 11, the heaps at 13 and 14.
+        let layout = [
+            param(Table, 8, 1),
+            param(Table, 9, 1),
+            param(Constants, 11, 2),
+        ];
+        let err = track(&p, &layout, HwStage::Gs, lanes(&p).as_ref()).unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 0xc,
+                what: "an address in an SGPR that is no root parameter"
+            }
+        );
+    }
+
+    /// The eight SGPRs before a geometry program's user data are accounted
+    /// for: the table at user-data dword 8 is s16 there, so the voxelizer's
+    /// second load (its high half zeroed, as a table address's is) traces to
+    /// that parameter rather than to dword 16 of the root signature.
+    #[test]
+    fn a_geometry_stage_reads_its_user_data_eight_sgprs_in() {
+        let r = track_words(
+            &[
+                0xBE91_0380, // s_mov_b32 s17, 0
+                0xF408_0208,
+                0xFA00_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+                S_ENDPGM,
+            ],
+            &[param(Table, 8, 1)],
+            HwStage::Gs,
+        );
+        assert_eq!(r.scalar, [((0, 1), at(0, 0x920))]);
+    }
+
+    /// A root descriptor where the voxelizer reads would still not take the
+    /// address: the program masks the address's high dword to 8 bits (a
+    /// 40-bit console address), and a high half that is computed that way is
+    /// not a form the tracker follows. Nothing binds those dwords today, so
+    /// this is a limit worth knowing, not one worth working around.
+    #[test]
+    fn a_masked_high_half_of_an_address_is_not_tracked() {
+        let err = track(
+            &crate::ir::build(
+                &[
+                    0xBE80_0308, // s_mov_b32 s0, s8
+                    0x8701_FF09,
+                    0x0000_00FF, // s_and_b32 s1, s9, 0xff
+                    0xF400_0000,
+                    0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8
+                    S_ENDPGM,
+                ]
+                .iter()
+                .flat_map(|w: &u32| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+                false,
+                256,
+            )
+            .unwrap(),
+            &[param(Descriptor, 0, 2)],
+            HwStage::Gs,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ShaderError::Unsupported {
+                offset: 0xc,
+                what: "an address with an untracked high half"
             }
         );
     }

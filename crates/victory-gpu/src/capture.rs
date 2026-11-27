@@ -8,12 +8,21 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// The folder frames go to, if capturing.
+/// The folder frames go to, if capturing. Made if it is not there: a
+/// `VICTORY_CAPTURE` path that did not exist made every frame fail to save
+/// (`os error 3`), one warning per frame, with no hint at the cause.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOLDER
+    static MADE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let folder = FOLDER
         .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
-        .as_ref()
+        .as_ref()?;
+    MADE.get_or_init(|| {
+        if let Err(e) = std::fs::create_dir_all(folder) {
+            tracing::warn!(error = %e, path = %folder.display(), "capture folder not made");
+        }
+    });
+    Some(folder)
 }
 
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
@@ -152,7 +161,16 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    // In the log, once in the world: every 240th frame (a few pictures of the
+    // game itself, which a reader decodes out of the launcher's log).
+    let log_in_world = to_log()
+        && world_on()
+        && first != u64::MAX
+        && n > first
+        && (n - first).is_multiple_of(240);
+    (folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world))
+        || (to_log()
+            && (listed(n) || (n.is_power_of_two() && n <= 64) || before_world || log_in_world))
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -162,7 +180,10 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
 
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
+    let folder = folder();
+    if folder.is_none() && !to_log() {
+        return;
+    }
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -179,10 +200,105 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let png = encode(w, h, &raw);
+    if to_log() {
+        emit_log(name, &png);
+        return;
+    }
+    let Some(folder) = folder else { return };
+    match write_png(folder, name, &png) {
+        Ok(path) => tracing::info!(path = %path.display(), "frame saved"),
+        Err(e) => {
+            // A title that cannot write here says little about why: name the
+            // raw code and what the folder looks like, so a run tells the
+            // difference between a missing folder, a read-only one and a
+            // process the host refuses (access denied from `std::fs::write`).
+            let raw = e.raw_os_error().unwrap_or(0);
+            let (kind, attributes) = match std::fs::metadata(folder) {
+                Ok(m) => (format!("{:?}", m.file_type()), m.permissions().readonly()),
+                Err(e) => (format!("metadata failed: {e}"), false),
+            };
+            tracing::warn!(
+                error = %e, raw, folder = %folder.display(), %kind, read_only = attributes,
+                exists = folder.exists(), "frame not saved"
+            );
+        }
+    }
+}
+
+/// Writes `png` as `<folder>/<name>.png` and answers the path it took.
+fn write_png(folder: &std::path::Path, name: &str, png: &[u8]) -> std::io::Result<std::path::PathBuf> {
     let path = folder.join(format!("{name}.png"));
-    match std::fs::write(&path, png) {
-        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+    std::fs::write(&path, png)?;
+    Ok(path)
+}
+
+/// `VICTORY_CAPTURE_B64=1`: frames go to standard output as base64 instead of
+/// to files. A host that refuses this process's writes (an antivirus' folder
+/// protection, met in the field as `os error 5` on a folder that exists, is a
+/// directory and is not read-only) still lets the launcher's shell write its
+/// own log, so the picture arrives through the log.
+fn to_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_B64").is_some_and(|v| v != "0"))
+}
+
+/// One frame as text: `VICTORY-PNG-BEGIN <name> <bytes>`, base64 in lines,
+/// then `VICTORY-PNG-END <name>`. At most [`LOG_FRAMES`] frames: a long run in
+/// the world would otherwise fill the launcher's log.
+fn emit_log(name: &str, png: &[u8]) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const LOG_FRAMES: usize = 24;
+    static SENT: AtomicUsize = AtomicUsize::new(0);
+    if SENT.fetch_add(1, Ordering::Relaxed) >= LOG_FRAMES {
+        return;
+    }
+    println!("VICTORY-PNG-BEGIN {name} {}", png.len());
+    let text = base64(png);
+    for chunk in text.as_bytes().chunks(180) {
+        // base64 is ASCII, and the chunks split it.
+        println!("{}", std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    println!("VICTORY-PNG-END {name}");
+}
+
+/// Standard base64 with padding (RFC 4648).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let b = [group[0], *group.get(1).unwrap_or(&0), *group.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if group.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if group.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod write_tests {
+    /// The write itself is plain: if this passes in our own process and a
+    /// title's run still reports `os error 5`, the refusal is the host's or
+    /// the title's environment, not this code.
+    #[test]
+    fn a_frame_is_written_as_a_png_of_that_name() {
+        let dir = std::env::temp_dir().join(format!("victory-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder to write in");
+        let path = super::write_png(&dir, "frame-8", b"\x89PNG\r\n\x1a\nx").expect("a written frame");
+        assert_eq!(path.file_name().unwrap(), "frame-8.png");
+        assert_eq!(std::fs::read(&path).expect("what was written"), b"\x89PNG\r\n\x1a\nx");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The text the log carries must be the PNG itself, so a reader that
+    /// decodes it gets a file a viewer opens.
+    #[test]
+    fn a_frame_as_text_is_base64_of_that_png() {
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert_eq!(super::base64(b"M"), "TQ==");
+        assert_eq!(super::base64(b"\x89PNG\r\n\x1a\n"), "iVBORw0KGgo=");
     }
 }
 

@@ -109,9 +109,16 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Room for [`clzero_stub`]s near the title's code: where the areas are and the bytes used in
+/// each. One area per neighbourhood that faults: a `jmp rel32` reaches two gigabytes, and the
+/// title's DLLs lie where the loader maps them, so a loop farther than that from the areas so far
+/// needs one of its own ([`near`]) — with only the first area's, the jump to its stub did not
+/// reach and the loop was never replaced, and it kept raising an exception on every pass. Areas
+/// are never freed or moved: patches jump into them.
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 pub(crate) const STUBS_LEN: usize = 64 << 10;
+/// Areas kept at once (64 KiB each): more than the number of a title's images that lie apart.
+const AREAS: usize = 8;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
 pub(crate) fn near(at: usize) -> Option<usize> {
@@ -135,25 +142,36 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
+    if (at & 15) + 5 > 16 {
+        return false;
+    }
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
-    }
-    let Some((place, used)) = stubs.as_mut() else {
-        return false;
-    };
-    let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
-        return false;
-    };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
-    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
-    unsafe {
-        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
-        *used += body.len().next_multiple_of(16);
-        patch(at, [a, b, c, d, e], jump)
+    loop {
+        // The area its stub fits in, near enough for both jumps to reach.
+        for area in stubs.iter_mut() {
+            let (place, used) = *area;
+            let stub = place + used;
+            let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
+                continue;
+            };
+            if used + body.len() > STUBS_LEN {
+                continue;
+            }
+            // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
+            unsafe {
+                std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+                area.1 += body.len().next_multiple_of(16);
+                return patch(at, [a, b, c, d, e], jump);
+            }
+        }
+        // No area reaches this loop: one of its own, near it.
+        if stubs.len() >= AREAS {
+            return false;
+        }
+        let Some(place) = near(at) else {
+            return false;
+        };
+        stubs.push((place, 0));
     }
 }
 

@@ -325,6 +325,25 @@ impl Host {
         self.pipeline_with_gs(root, vs, None, ps)
     }
 
+    /// A geometry stage's pipeline, before its body exists: a stub vertex
+    /// shader whose outputs are the geometry stage's inputs (as
+    /// [`stub_vs`]), the geometry shader itself, and a pixel shader. What a
+    /// translated geometry container has to link with (`gs_skeleton`).
+    pub fn gs_pipeline(
+        &self,
+        gs: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let vs = stub_vs(gs)?;
+        let root = self.root_signature_for(&[
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// As [`Host::pipeline_with`], with a geometry shader between the two
     /// (the rectangle stage, `rect_list_gs`).
     pub fn pipeline_with_gs(

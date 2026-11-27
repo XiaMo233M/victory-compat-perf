@@ -4383,3 +4383,99 @@ mod many_askers_tests {
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
     }
 }
+
+/// A fixed, device-free load for the check that a refresh spends its time in:
+/// the journal is filled by hand, so the numbers do not move with the scene.
+/// `cargo test -p victory-gpu --features diagnostics bench_nothing_new -- --ignored --nocapture`
+#[cfg(test)]
+mod bench_nothing_new {
+    use super::{journal_mut, nothing_new, PAGE};
+
+    #[test]
+    #[ignore]
+    fn cost_by_range_width() {
+        const PAGES: usize = 10_000;
+        let base = 0x40_0000usize / PAGE;
+        {
+            let mut j = journal_mut();
+            j.written.clear();
+            for p in 0..PAGES {
+                j.written.insert(base + p, 1);
+            }
+            j.ahead.clear();
+            j.ahead.push((base, base + PAGES));
+            j.ahead_asked = 1;
+        }
+        let copied = vec![5u64; PAGES];
+        let start0 = (base + 100) * PAGE;
+        for width in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+            let start = start0;
+            let end = start + width * PAGE;
+            let n = 100_000usize;
+            let t = std::time::Instant::now();
+            let mut ok = 0usize;
+            for _ in 0..n {
+                if nothing_new(start, end, base, &copied, 0) {
+                    ok += 1;
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / n as f64;
+            println!("width {width:>3} pages -> {ns:>7.1} ns a check ({ok} of {n} said nothing new)");
+        }
+    }
+
+    /// What a second range costs and saves, at the widths above: a copy read
+    /// in two places far apart is one check of the whole span now, two checks
+    /// of what was read after (`gt6/PERF-NOTES-narrow.md`). The gain is the
+    /// pages the gap covered, less the one check the span was.
+    #[test]
+    #[ignore]
+    fn what_narrowing_a_span_buys() {
+        const PAGES: usize = 10_000;
+        const N: usize = 50_000;
+        /// The spans a frame's flushing has, from the runs' frame line
+        /// (`crate::host`'s `FLUSHES[3]`: 5,800 spans in 57-65 flushes).
+        const CHECKS: f64 = 5_800.0;
+        let base = 0x40_0000usize / PAGE;
+        {
+            let mut j = journal_mut();
+            j.written.clear();
+            for p in 0..PAGES {
+                j.written.insert(base + p, 1);
+            }
+            j.ahead.clear();
+            j.ahead.push((base, base + PAGES));
+            j.ahead_asked = 1;
+        }
+        let copied = vec![5u64; PAGES];
+        let start = (base + 100) * PAGE;
+        let cost = |width: usize| -> f64 {
+            let end = start + width * PAGE;
+            let t = std::time::Instant::now();
+            let mut ok = 0usize;
+            for _ in 0..N {
+                if nothing_new(start, end, base, &copied, 0) {
+                    ok += 1;
+                }
+            }
+            let ns = t.elapsed().as_nanos() as f64 / N as f64;
+            assert_eq!(ok, N);
+            ns
+        };
+        let page = (cost(128) - cost(1)) / 127.0;
+        println!("a page of a span costs {page:.1} ns a check, {:.2} ms a frame at {CHECKS:.0} checks", page * CHECKS / 1e6);
+        println!("W pages read in two places G pages apart: one check of the span now, one of each place after");
+        println!("{:>4} {:>3} {:>12} {:>12} {:>13} {:>16}", "W", "G", "now", "after", "saved", "a frame saved");
+        for w in [4usize, 8, 16] {
+            for gap in [0usize, 4, 8, 16, 32, 64, 128, 256] {
+                let now = cost(w + gap);
+                let after = 2.0 * cost(w);
+                println!(
+                    "{w:>4} {gap:>3} {now:>9.0} ns {after:>9.0} ns {:>10.0} ns {:>13.2} ms",
+                    now - after,
+                    (now - after) * CHECKS / 1e6
+                );
+            }
+        }
+    }
+}

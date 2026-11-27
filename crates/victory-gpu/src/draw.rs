@@ -1765,6 +1765,25 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == crate::descriptor::host::SLOT_VIEW_ADDRESS {
+                        // Ours, not the title's: the shader picks a slot of the
+                        // view heap by an index it computes and reads the
+                        // words of the console's description there (the title
+                        // address of a structure it walks).
+                        match self.heap_view_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads view addresses without a view heap set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2134,6 +2153,34 @@ impl State {
         // Tag bit 1 (distinct from `heap_buffers`'s `| 1` and aligned guest pointers).
         if list.first_use(gpu as usize | 2)
             && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// The GPU address of the bound view heap's table of title view
+    /// addresses, one entry of two dwords per slot
+    /// (`crate::descriptor::host::SLOT_VIEW_ADDRESS`): what a program that
+    /// picks a slot by an index it computes reads for the 64-bit address the
+    /// console's description of the view there holds (a structure it walks,
+    /// or where a buffer view starts). No heap sweep, as for the strides: an
+    /// entry is written as its slot is made or updated (`HostHeap`'s
+    /// `write_slot`), so the table is current as of the last record each slot
+    /// was made from.
+    fn heap_view_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.view_addresses_gpu()?;
+        // Tag bit 2 (distinct from `heap_buffers`'s `| 1`, `heap_strides`'s
+        // `| 2` and aligned guest pointers).
+        if list.first_use(gpu as usize | 4)
+            && let Some(buffer) = host.view_addresses_buffer()
         {
             list.keep(buffer);
         }

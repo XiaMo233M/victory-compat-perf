@@ -966,6 +966,28 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // Which adapter the default device landed on: a machine may offer
+        // several (a card, an iGPU, virtual displays), and `D3D12CreateDevice`
+        // with no adapter takes the first in DXGI's order, not the fastest.
+        if let Some(adapter) = &adapter {
+            // SAFETY: a live adapter, which implements IDXGIAdapter1.
+            let desc = unsafe { adapter.cast::<IDXGIAdapter1>() }
+                .and_then(|a| unsafe { a.GetDesc1() });
+            if let Ok(desc) = desc {
+                let name: String = desc
+                    .Description
+                    .iter()
+                    .take_while(|&&c| c != 0)
+                    .filter_map(|&c| char::from_u32(u32::from(c)))
+                    .collect();
+                tracing::info!(
+                    adapter = %name,
+                    vendor = desc.VendorId,
+                    dedicated_mb = desc.DedicatedVideoMemory >> 20,
+                    "host adapter"
+                );
+            }
+        }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1734,8 +1756,27 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// every clamp; in mapped memory on a card of its own each of them
 /// crosses the bus.
 fn card_budget() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CARD_BUDGET.with(|c| c.get()) {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of where a list's indirect-work budget lives, for its
+    /// thread alone. The two tests that read the budget back through the
+    /// pointer the CPU maps assert on the mapped mode, which the default is
+    /// no longer: the clamp now charges the card's own memory.
+    static TEST_CARD_BUDGET: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the budget lives, for this test's thread (`None`: the environment).
+#[cfg(test)]
+pub(crate) fn set_card_budget(on: Option<bool>) {
+    TEST_CARD_BUDGET.with(|c| c.set(on));
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -3031,30 +3072,84 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Where each copy is in it, if shaders may be writing it (none begins to
-    // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
+#[cfg(feature = "diagnostics")]
+static STALE_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The walk of [`stale_under_flights`], with each copy's key, item and
+/// whether it has writes pending coming from the caller — generic so a
+/// device-free bench can feed it synthetic steps. This walk is some 900 steps
+/// a submission and twenty submissions a frame, and its cost cannot be judged
+/// from a game run: the scene moves it more than any change does.
+fn stale_walk<T: Clone>(
+    steps: impl Iterator<Item = (usize, T, usize, usize)>,
+    pending: impl Fn(&T) -> bool,
+) -> Vec<(T, usize, usize)> {
+    // Per copy, the span of what is refreshed (a flush brings that much up to
+    // date at most), and where each copy is in it.
+    let mut spans: Vec<(T, usize, usize)> = Vec::new();
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
+    // The steps come several to a copy, on end: the last copy's answer is kept
+    // so the pending question is asked a copy rather than a step.
+    let mut last: Option<(usize, bool)> = None;
+    for (ptr, item, address, end) in steps {
+        let answer = match last {
+            Some((seen, answer)) if seen == ptr => answer,
+            _ => {
+                let answer = pending(&item);
+                last = Some((ptr, answer));
+                answer
             }
+        };
+        if !answer {
+            continue;
+        }
+        let place = places.entry(ptr).or_insert_with(|| {
+            pending(&item).then(|| {
+                spans.push((item.clone(), address, end));
+                spans.len() - 1
+            })
+        });
+        if let Some(i) = *place {
+            let s = &mut spans[i];
+            (s.1, s.2) = (s.1.min(address), s.2.max(end));
         }
     }
+    spans
+}
+
+fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    use std::sync::Arc;
+    // The deferred steps are held for the walk: `deferred()` hands them out by
+    // value, so an iterator over them would borrow a temporary. The guards are
+    // held to the end of this function, and other parts of the frame take the
+    // same locks, so what this costs is counted apart from the walk.
+    #[cfg(feature = "diagnostics")]
+    let lock_clock = std::time::Instant::now();
+    let deferred: Vec<_> = runs.iter().map(|list| list.deferred()).collect();
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LOCK_NS: AtomicU64 = AtomicU64::new(0);
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        LOCK_NS.fetch_add(lock_clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if calls % 120 == 0 {
+            tracing::info!(
+                calls,
+                lock_us_each = LOCK_NS.swap(0, Ordering::Relaxed) / 120 / 1000,
+                "stale_under_flights: what taking the deferred locks costs (the walk is 6 ns a step, some 5 us a call)"
+            );
+        }
+    }
+    let steps = deferred.iter().flat_map(|d| d.copies.iter()).filter_map(|step| match step {
+        Step::Refresh(shadow, address, len) => {
+            #[cfg(feature = "diagnostics")]
+            STALE_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some((Arc::as_ptr(shadow) as usize, shadow.clone(), *address, *address + *len))
+        }
+        _ => None,
+    });
+    let mut spans = stale_walk(steps, |s| s.writes_pending());
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -3686,7 +3781,7 @@ pub(crate) mod indirects;
 mod panel;
 mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, send_gap, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -3821,6 +3916,181 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         }
     }
     back
+}
+
+/// What a submission's "copies in the card's memory" (`Host::card_before`)
+/// spends its time on, in four blocks, and what each worked on: one line
+/// every 120 submissions (`copies_work::EVERY`). Three of the blocks are the
+/// spans `VICTORY_TIMELINE` writes ("copies in the card's memory: what
+/// changed", ": taken", ": the list"); this counts them whether a timeline
+/// runs or not, and the fourth — the recording of the compare that follows
+/// the submission's lists — has no span of its own.
+///
+/// `diagnostics` builds only: without the feature none of this exists, and
+/// what a submission does does not change.
+#[cfg(feature = "diagnostics")]
+mod copies_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The blocks, in the order a submission runs them.
+    pub(super) const WHAT_CHANGED: usize = 0;
+    pub(super) const TAKEN: usize = 1;
+    pub(super) const THE_LIST: usize = 2;
+    pub(super) const COMPARE: usize = 3;
+
+    /// How many submissions one line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    /// Nanoseconds of a submission in each block, and the submissions of the
+    /// line being counted. (The block that reports starts the next line: a
+    /// window is 119 submissions' blocks and one submission's start.)
+    static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    /// The frame of the last line, for the frames a line covers.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+    /// What the blocks worked on, summed over a line's submissions.
+    struct Counts {
+        /// Ranges this submission's shaders may write, per copy (after the
+        /// card-copy filter and `picked`'s additions), and ranges only looked
+        /// at.
+        declared_copies: AtomicU64,
+        declared_ranges: AtomicU64,
+        looked: AtomicU64,
+        /// The copies in the card's memory walked (`shadow::card_dirty`), the
+        /// ranges they had dirty, and their bytes.
+        dirty_copies: AtomicU64,
+        dirty_ranges: AtomicU64,
+        dirty_bytes: AtomicU64,
+        /// Copies sent whole (a shader write was declared for them the first
+        /// time), and submissions that took their bytes into a memory of
+        /// their own (`send`).
+        whole: AtomicU64,
+        own: AtomicU64,
+        /// Copies the sending list was recorded for one by one (only without
+        /// `send`'s own memory: what that records is not counted here), and
+        /// the passes over copies the list has.
+        up_regions: AtomicU64,
+        up_passes: AtomicU64,
+        /// The compare's plan: ranges as the card takes them (spans), the ones
+        /// the card compares, their pieces, the passes recorded, and the
+        /// submissions whose compare list was recorded.
+        spans: AtomicU64,
+        compared: AtomicU64,
+        pieces: AtomicU64,
+        compare_passes: AtomicU64,
+        checks: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        declared_copies: AtomicU64::new(0),
+        declared_ranges: AtomicU64::new(0),
+        looked: AtomicU64::new(0),
+        dirty_copies: AtomicU64::new(0),
+        dirty_ranges: AtomicU64::new(0),
+        dirty_bytes: AtomicU64::new(0),
+        whole: AtomicU64::new(0),
+        own: AtomicU64::new(0),
+        up_regions: AtomicU64::new(0),
+        up_passes: AtomicU64::new(0),
+        spans: AtomicU64::new(0),
+        compared: AtomicU64::new(0),
+        pieces: AtomicU64::new(0),
+        compare_passes: AtomicU64::new(0),
+        checks: AtomicU64::new(0),
+    };
+
+    /// A submission of copies in the card's memory begins.
+    pub(super) fn submission() {
+        if (SUBMISSIONS.fetch_add(1, Relaxed) + 1) % EVERY == 0 {
+            report();
+        }
+    }
+
+    /// Block `which` ended; `since` is when it began.
+    pub(super) fn block(which: usize, since: std::time::Instant) {
+        NS[which].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// The ranges this submission declares, and those it only looks at.
+    pub(super) fn declared(copies: usize, ranges: usize, looked: usize) {
+        COUNTS.declared_copies.fetch_add(copies as u64, Relaxed);
+        COUNTS.declared_ranges.fetch_add(ranges as u64, Relaxed);
+        COUNTS.looked.fetch_add(looked as u64, Relaxed);
+    }
+
+    /// The copies walked for what changed, their ranges, their bytes.
+    pub(super) fn dirty(copies: usize, ranges: usize, bytes: u64) {
+        COUNTS.dirty_copies.fetch_add(copies as u64, Relaxed);
+        COUNTS.dirty_ranges.fetch_add(ranges as u64, Relaxed);
+        COUNTS.dirty_bytes.fetch_add(bytes, Relaxed);
+    }
+
+    /// Copies sent whole.
+    pub(super) fn whole(copies: usize) {
+        COUNTS.whole.fetch_add(copies as u64, Relaxed);
+    }
+
+    /// Whether the submission took its bytes into a memory of its own.
+    pub(super) fn own(used: bool) {
+        COUNTS.own.fetch_add(u64::from(used), Relaxed);
+    }
+
+    /// Copies the sending list was recorded for one by one.
+    pub(super) fn regions(count: usize) {
+        COUNTS.up_regions.fetch_add(count as u64, Relaxed);
+    }
+
+    /// Passes over copies the sending list has.
+    pub(super) fn passes_up(count: usize) {
+        COUNTS.up_passes.fetch_add(count as u64, Relaxed);
+    }
+
+    /// The compare's plan and the recording of it.
+    pub(super) fn compare(spans: usize, compared: usize, pieces: u64, passes: usize, checks: usize) {
+        COUNTS.spans.fetch_add(spans as u64, Relaxed);
+        COUNTS.compared.fetch_add(compared as u64, Relaxed);
+        COUNTS.pieces.fetch_add(pieces, Relaxed);
+        COUNTS.compare_passes.fetch_add(passes as u64, Relaxed);
+        COUNTS.checks.fetch_add(checks as u64, Relaxed);
+    }
+
+    /// The line, and the counters start again.
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let ns: [u64; 4] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let each = |n: u64| n as f64 / submissions as f64;
+        let us = |nanos: u64| each(nanos) / 1e3;
+        let count = |cell: &AtomicU64| each(cell.swap(0, Relaxed));
+        tracing::info!(
+            copies_submissions = submissions,
+            copies_frames = frames,
+            copies_what_changed_us = us(ns[WHAT_CHANGED]),
+            copies_taken_us = us(ns[TAKEN]),
+            copies_the_list_us = us(ns[THE_LIST]),
+            copies_compare_us = us(ns[COMPARE]),
+            copies_declared_copies = count(&COUNTS.declared_copies),
+            copies_declared_ranges = count(&COUNTS.declared_ranges),
+            copies_looked = count(&COUNTS.looked),
+            copies_dirty_copies = count(&COUNTS.dirty_copies),
+            copies_dirty_ranges = count(&COUNTS.dirty_ranges),
+            copies_dirty_bytes = count(&COUNTS.dirty_bytes),
+            copies_whole = count(&COUNTS.whole),
+            copies_own = count(&COUNTS.own),
+            copies_up_regions = count(&COUNTS.up_regions),
+            copies_up_passes = count(&COUNTS.up_passes),
+            copies_spans = count(&COUNTS.spans),
+            copies_compared = count(&COUNTS.compared),
+            copies_compare_pieces = count(&COUNTS.pieces),
+            copies_compare_passes = count(&COUNTS.compare_passes),
+            copies_checks = count(&COUNTS.checks),
+            "copies in the card's memory: microseconds a submission in its four blocks (what changed, \
+             taken, the list, compare), and what the blocks worked on in a submission (one line per \
+             120 submissions)"
+        );
+    }
 }
 
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
@@ -4249,12 +4519,20 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        copies_work::submission();
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        #[cfg(feature = "diagnostics")]
+        copies_work::declared(
+            declared.len(),
+            declared.iter().map(|(_, ranges)| ranges.len()).sum(),
+            looked.len(),
+        );
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4266,8 +4544,18 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        #[cfg(feature = "diagnostics")]
+        let what_changed_at = std::time::Instant::now();
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::WHAT_CHANGED, what_changed_at);
         gathering.end();
+        #[cfg(feature = "diagnostics")]
+        copies_work::dirty(
+            dirty.len(),
+            dirty.iter().map(|(_, ranges)| ranges.len()).sum(),
+            dirty.iter().flat_map(|(_, ranges)| ranges.iter()).map(|&(from, to)| to.saturating_sub(from) as u64).sum(),
+        );
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -4288,13 +4576,24 @@ impl Host {
                 }
             }
         }
+        #[cfg(feature = "diagnostics")]
+        copies_work::whole(whole.len());
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
+        #[cfg(feature = "diagnostics")]
+        let taking_at = std::time::Instant::now();
         let own = if send::own() { send::take(self, &dirty) } else { None };
+        #[cfg(feature = "diagnostics")]
+        {
+            copies_work::block(copies_work::TAKEN, taking_at);
+            copies_work::own(own.is_some());
+        }
         taking.end();
         if !dirty.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let listing_at = std::time::Instant::now();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4326,6 +4625,8 @@ impl Host {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
+                            #[cfg(feature = "diagnostics")]
+                            copies_work::regions(ranges.len());
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
@@ -4381,6 +4682,8 @@ impl Host {
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        copies_work::passes_up(runs.len());
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
@@ -4394,6 +4697,8 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+            #[cfg(feature = "diagnostics")]
+            copies_work::block(copies_work::THE_LIST, listing_at);
         }
         drop(order);
         let mut plan = CardPlan {
@@ -4407,6 +4712,8 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
+        #[cfg(feature = "diagnostics")]
+        let comparing_at = std::time::Instant::now();
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
@@ -4500,6 +4807,21 @@ impl Host {
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
             plan.lists.push((true, check));
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            // A pass per compared range (a range of more than 65,535 pieces
+            // would be dispatched in more, and counted as one).
+            let compared = plan.ranges.iter().filter(|r| r.compared).count();
+            let pieces: u64 = plan.ranges.iter().filter(|r| r.compared).map(|r| u64::from(r.span.pieces)).sum();
+            copies_work::block(copies_work::COMPARE, comparing_at);
+            copies_work::compare(
+                plan.ranges.len(),
+                compared,
+                pieces,
+                compared,
+                usize::from(plan.check.is_some()),
+            );
         }
         work.out += 1;
         Some(plan)
@@ -5604,7 +5926,41 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let stale_clock = std::time::Instant::now();
             let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                // The scan that decides whether flights have to settle before
+                // this submission: bookkeeping, unlike settling itself, which
+                // waits for the card. They are counted apart because only the
+                // first can be made cheaper.
+                static STALE_NS: AtomicU64 = AtomicU64::new(0);
+                static STALE_ITEMS: AtomicU64 = AtomicU64::new(0);
+                static STALE_CALLS: AtomicU64 = AtomicU64::new(0);
+                STALE_NS.fetch_add(stale_clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                STALE_ITEMS.fetch_add(stale.len() as u64, Ordering::Relaxed);
+                let calls = STALE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+                if calls % 120 == 0 {
+                    // Per step, not per call: how many steps a submission walks
+                    // moves with the scene, so a per-call figure is not
+                    // comparable between runs.
+                    let (ns_sum, steps_sum, items_sum) = (
+                        STALE_NS.swap(0, Ordering::Relaxed),
+                        STALE_STEPS.swap(0, Ordering::Relaxed),
+                        STALE_ITEMS.swap(0, Ordering::Relaxed),
+                    );
+                    tracing::info!(
+                        calls,
+                        us_each = ns_sum / 120 / 1000,
+                        items_each = items_sum / 120,
+                        steps_each = steps_sum / 120,
+                        ns_per_step = if steps_sum > 0 { ns_sum as f64 / steps_sum as f64 } else { 0.0 },
+                        "stale_under_flights: the per-submission scan for flights that must settle first"
+                    );
+                }
+            }
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
@@ -5618,7 +5974,30 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
+        #[cfg(feature = "diagnostics")]
+        let air_clock = std::time::Instant::now();
         let air = line().written.clone();
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            // What one submission pays to hold the journal's written pages: the
+            // clone is read only (`run_deferred`), so if it is dear it can be
+            // shared instead of copied.
+            static AIR_NS: AtomicU64 = AtomicU64::new(0);
+            static AIR_PAGES: AtomicU64 = AtomicU64::new(0);
+            static AIR_CALLS: AtomicU64 = AtomicU64::new(0);
+            AIR_NS.fetch_add(air_clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            AIR_PAGES.fetch_add(air.len() as u64, Ordering::Relaxed);
+            let calls = AIR_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if calls % 120 == 0 {
+                tracing::info!(
+                    calls,
+                    us_each = AIR_NS.swap(0, Ordering::Relaxed) / 120 / 1000,
+                    pages_each = AIR_PAGES.swap(0, Ordering::Relaxed) / 120,
+                    "the air map: what one submission's clone of the journal's written pages costs"
+                );
+            }
+        }
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -7492,6 +7871,37 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, of the ranges a refresh check covers
+/// ([`crate::watch::nothing_new`] walks them page by page, at about 39 ns a
+/// page): those of 1, 2, 3-4, 5-8, 9-16 and 17 or more pages, then the pages
+/// all of them cover.
+///
+/// A check's range is a copy's `Batch::add` spans: one per copy a flush, the
+/// least and the most address any of the submission's steps asked for. It is
+/// wide either because the title read widely or because two far-apart
+/// accesses were merged, and only the count says which: the pages the adds
+/// themselves cover are the floor a gap threshold could bring it to
+/// (`VICTORY_REFRESH_GAP`, `gt6/PERF-NOTES-narrow.md`).
+#[cfg(feature = "diagnostics")]
+static WIDTHS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Of [`WIDTHS`]: one refresh check covered `[from, to)`.
+#[cfg(feature = "diagnostics")]
+fn note_width(from: usize, to: usize) {
+    let page = crate::watch::PAGE;
+    let pages = to.div_ceil(page).saturating_sub(from / page);
+    let bucket = match pages {
+        0 | 1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        _ => 5,
+    };
+    WIDTHS[bucket].fetch_add(1, Ordering::Relaxed);
+    WIDTHS[6].fetch_add(pages as u64, Ordering::Relaxed);
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7522,6 +7932,7 @@ fn split_line(frames: f64) {
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+    let w: Vec<f64> = WIDTHS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
@@ -7586,6 +7997,21 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    let checks: f64 = w.iter().take(6).sum();
+    tracing::info!(
+        "the ranges a refresh check covers per frame, all threads: {:.0} of one page, {:.0} of two, {:.0} of 3-4, {:.0} of 5-8, {:.0} of \
+         9-16, {:.0} of 17 and more, {:.0} pages in all ({:.1} a check, about {:.2} ms of the checks at 39 ns a page); the copies a flush \
+         makes ready are merged one range each (VICTORY_REFRESH_GAP, gt6/PERF-NOTES-narrow.md)",
+        w[0],
+        w[1],
+        w[2],
+        w[3],
+        w[4],
+        w[5],
+        w[6],
+        if checks > 0.0 { w[6] / checks } else { 0.0 },
+        w[6] * 39.0 / 1e6,
+    );
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -7634,22 +8060,78 @@ mod wide_refresh_tests {
     }
 }
 
+/// The most ranges a copy's refreshes are kept apart in ([`Batch::add`]).
+///
+/// A check costs a fixed ~311 ns before its pages (~39 ns each,
+/// `watch::bench_nothing_new`, `gt6/PERF-NOTES-narrow.md` §3), so past a
+/// point more ranges cost more than the pages they leave out: measured at
+/// f = 1/8 (§4), 32 ranges a copy were slower than 8. A copy read at more
+/// places than this keeps the ones it is nearest to together instead.
+const MOST_SPANS: usize = 8;
+
+/// A copy's refreshes kept apart (`VICTORY_REFRESH_GAP`): the range at `at`
+/// in [`Batch::refreshes`], and the others.
+///
+/// A copy has one entry in `refreshes` whether the switch is on or off — its
+/// first range — so `flush_one` takes a copy out of it as it always did. The
+/// other ranges are taken apart into `refreshes` by [`Batch::take_apart`]
+/// before a flush, where each of them is what is checked and updated.
+///
+/// Not packed as `gt6/PERF-NOTES-narrow.md` §5.1 proposed (`at: u32`, plus a
+/// flat `more: Vec<(u32, u32)>` and an offset into it): a range's endpoints are
+/// title addresses, and the run's 174 MiB copy lies at `0x7_0000_0000` (28 GiB),
+/// past what `u32` holds — packing them would mean offsets from each copy's own
+/// start, one conversion in `add` (3.4 times a span, every span) and one per
+/// range in [`Batch::check`]. Measured here
+/// (`bench_nothing_new::what_the_gap_switch_saves`, a submission's whole heap in
+/// one flush): 32 bytes a copy, 4,401 copies in a map of 7,168 entries — 287 KiB
+/// with the keys and control bytes, against 119 KiB for the `ByCopy<usize>` of
+/// the same entries that the switch unset uses, counted the same way — and a
+/// `Vec` only for a copy with a second range (none of the heap's small copies:
+/// one of the 4,401 here; the run's 1,270 checks past 16 pages would be 1,270
+/// `Vec`s of one to three ranges, some 100 KiB by estimate). A map that lives a
+/// flush, not a frame.
+#[derive(Default)]
+struct Kept {
+    /// Where the copy's first range is in `refreshes`.
+    at: usize,
+    /// Its other ranges, no two of them within the gap of each other.
+    more: Vec<(usize, usize)>,
+}
+
 /// A submission's refreshes not done yet, merged per buffer copy into the
-/// range that covers them: done before a step that writes title memory or
-/// gives a range to shaders, and before the lists run.
+/// range that covers them — or, with `VICTORY_REFRESH_GAP` set, into the
+/// ranges of the places the title reads the copy at: done before a step that
+/// writes title memory or gives a range to shaders, and before the lists run.
+///
+/// What is refreshed in front of the steps ([`Batch::refresh_front`],
+/// [`front_spans`]) is still one range a copy per part of the submission, as
+/// it always was: it is built from the steps and not from these ranges, and
+/// the range a part's shaders write is not one to narrow.
 ///
 /// Also the textures brought up to date in the submission so far: most
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
-#[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
-    /// comparisons a frame.
+    /// comparisons a frame. (Used while `VICTORY_REFRESH_GAP` is unset.)
     index: ByCopy<usize>,
+    /// Where the copies whose refreshes are kept apart are (by address):
+    /// empty while the switch is unset, so a copy costs one lookup either
+    /// way.
+    kept: ByCopy<Kept>,
+    /// [`refresh_gap`] for this submission: the gap in bytes within which two
+    /// of a copy's refreshes are one range, `usize::MAX` while the switch is
+    /// unset.
+    gap: usize,
+    /// Whether a copy has a second range, as far as any add has said
+    /// ([`Batch::take_apart`]). Stays set once a copy had one: only a note
+    /// that the flush has ranges to take apart.
+    apart: bool,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize>,
@@ -7666,6 +8148,85 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+impl Default for Batch {
+    /// A new submission's batch, with the gap switch read once for all of
+    /// them ([`refresh_gap`]: `usize::MAX`, one range a copy, unless
+    /// `VICTORY_REFRESH_GAP` says otherwise).
+    fn default() -> Self {
+        Self {
+            refreshes: Vec::new(),
+            index: ByCopy::default(),
+            kept: ByCopy::default(),
+            gap: refresh_gap(),
+            apart: false,
+            textures: std::collections::HashSet::new(),
+            due: Vec::new(),
+            placed: Vec::new(),
+            fills: Vec::new(),
+            ahead: ByCopy::default(),
+            front: false,
+        }
+    }
+}
+
+/// The gap in bytes within which two of a copy's refreshes are kept as one
+/// range (`VICTORY_REFRESH_GAP`, in pages; unset: every refresh of a copy is
+/// one range, as it always was).
+///
+/// Why narrower ranges are faster: a check costs a fixed ~311 ns and then
+/// some 39 ns a page, measured by `watch::bench_nothing_new` (a 1-page check
+/// 350.6 ns, 128 pages 5344.2 ns; `gt6/PERF-NOTES-narrow.md` §3). A copy that
+/// the title reads in two places far apart is checked over every page
+/// between them today, and those are pages no step asked for — on the run of
+/// 2026-11-27, 1,270 of 5,924 checks a frame reached past 16 pages and were
+/// 77 % and more of the pages scanned.
+///
+/// Why the switch has a value at all: what a split costs is another fixed
+/// 311-436 ns, so it pays only when the pages it leaves out are worth more:
+/// measured, `G × 38.6 - 436` ns for ranges `G` pages apart, a loss up to
+/// about ten pages. 16 pages (1 MB) is the value to switch on with, half a
+/// margin over that balance point.
+fn refresh_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| gap_from(std::env::var("VICTORY_REFRESH_GAP").ok().as_deref()))
+}
+
+/// [`refresh_gap`] of what the variable says: pages, as bytes; `usize::MAX`
+/// (one range a copy) when it is unset or not a number.
+fn gap_from(setting: Option<&str>) -> usize {
+    match setting.map(str::trim).and_then(|pages| pages.parse::<usize>().ok()) {
+        // (0: only ranges that touch or overlap are one; a page is the
+        // smallest range a check can leave out.)
+        Some(pages) => pages.saturating_mul(crate::watch::PAGE),
+        None => usize::MAX,
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{gap_from, refresh_gap};
+
+    #[test]
+    fn unset_or_not_a_number_is_one_range_a_copy() {
+        assert_eq!(gap_from(None), usize::MAX);
+        for value in ["", " ", "no", "-1", "16 pages", "1.5"] {
+            assert_eq!(gap_from(Some(value)), usize::MAX, "{value:?}");
+        }
+        // (What the switch reads at the start, as the run has it.)
+        assert_eq!(refresh_gap(), gap_from(std::env::var("VICTORY_REFRESH_GAP").ok().as_deref()));
+    }
+
+    #[test]
+    fn the_switch_is_a_count_of_pages() {
+        assert_eq!(gap_from(Some("0")), 0);
+        assert_eq!(gap_from(Some("1")), crate::watch::PAGE);
+        assert_eq!(gap_from(Some("16")), 16 * crate::watch::PAGE);
+        assert_eq!(gap_from(Some(" 16\n")), 16 * crate::watch::PAGE);
+        // (A count that no range can be within keeps it at one range.)
+        assert_eq!(gap_from(Some("18446744073709551615")), usize::MAX);
+    }
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -7785,6 +8346,30 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
     spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
 }
 
+/// For `spans` (copy, from, to) of a flush in front of a submission's steps:
+/// each noted in `ahead` as up to date for the rest of the submission — its
+/// bytes are copied now or are known to copy nothing, either way the range is
+/// done, and a later step that refreshes it must find it so (`Batch::add`) —
+/// and those `something_new` says have bytes to copy, kept for the threads.
+/// Returns the kept spans and how many were dropped before any of them was
+/// given a place among the threads' work.
+fn ahead_and_pending<T>(
+    ahead: &mut ByCopy<(usize, usize)>,
+    spans: Vec<(T, usize, usize)>,
+    copy: impl Fn(&T) -> usize,
+    mut something_new: impl FnMut(&T, usize, usize) -> bool,
+) -> (Vec<(T, usize, usize)>, usize) {
+    // (Noted first: what copies nothing is as done as what copies, and stays
+    // noted when it is dropped below.)
+    for (item, from, to) in &spans {
+        ahead.insert(copy(item), (*from, *to));
+    }
+    let all = spans.len();
+    let kept: Vec<(T, usize, usize)> = spans.into_iter().filter(|(item, from, to)| something_new(item, *from, *to)).collect();
+    let dropped = all - kept.len();
+    (kept, dropped)
+}
+
 #[cfg(test)]
 mod written_spans_tests {
     use super::{Touch, front_spans, split, written_spans};
@@ -7854,6 +8439,46 @@ mod written_spans_tests {
     }
 }
 
+#[cfg(test)]
+mod ahead_and_pending_tests {
+    use super::ByCopy;
+    use super::ahead_and_pending;
+
+    /// A span dropped for copying nothing is still noted as up to date: the
+    /// look that dropped it must not take its note with it, or a later step
+    /// of the same submission that refreshes the same range finds it unseen
+    /// and refreshes it again (what the log then shows as a refresh that
+    /// copied nothing, done twice).
+    #[test]
+    fn what_copies_nothing_stays_noted_ahead_of_the_steps() {
+        let mut ahead: ByCopy<(usize, usize)> = ByCopy::default();
+        let spans = vec![(1usize, 100usize, 200usize), (2, 0, 4096), (3, 8, 16), (4, 4096, 8192)];
+        // 2 and 4 are known to copy nothing.
+        let quiet = |copy: &usize, _from: usize, _to: usize| *copy != 2 && *copy != 4;
+        let (kept, dropped) = ahead_and_pending(&mut ahead, spans, |copy| *copy, quiet);
+        assert_eq!(dropped, 2);
+        assert_eq!(kept, [(1, 100, 200), (3, 8, 16)]);
+        // Every span of the flush, the dropped ones too, is a range done.
+        for (copy, from, to) in [(1usize, 100usize, 200usize), (2, 0, 4096), (3, 8, 16), (4, 4096, 8192)] {
+            let &(ahead_from, ahead_to) = ahead.get(&copy).unwrap_or_else(|| panic!("copy {copy} not noted ahead"));
+            assert_eq!((ahead_from, ahead_to), (from, to), "copy {copy}");
+        }
+    }
+
+    /// A copy noted ahead twice in one submission keeps the last range it was
+    /// noted with, whatever was dropped on the way.
+    #[test]
+    fn the_note_ahead_is_the_span_of_the_flush() {
+        let mut ahead: ByCopy<(usize, usize)> = ByCopy::default();
+        let (kept, dropped) = ahead_and_pending(&mut ahead, vec![(7usize, 0usize, 16usize)], |copy| *copy, |_, _, _| false);
+        assert!(kept.is_empty() && dropped == 1);
+        assert_eq!(ahead.get(&7), Some(&(0, 16)));
+        let (kept, dropped) = ahead_and_pending(&mut ahead, vec![(7usize, 32usize, 48usize)], |copy| *copy, |_, _, _| true);
+        assert_eq!((kept, dropped), (vec![(7, 32, 48)], 0));
+        assert_eq!(ahead.get(&7), Some(&(32, 48)));
+    }
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -7886,45 +8511,211 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+/// Whether no two of `ranges` hold a byte in common.
+///
+/// The invariant [`Batch::add`] keeps for a copy, and the reason a flush may
+/// hand a copy's ranges to several threads at once: each of them copies its own
+/// bytes, so overlapping ranges would be two threads writing one byte, and the
+/// same bytes copied twice. A page two of a copy's ranges hold is not a
+/// problem in itself: `Shadow::copy_stale` notes a page copied only when the
+/// range holds it whole, so the other range still finds its bytes stale.
+///
+/// (Built in every build, called only by the `debug_assert!` in [`Batch::add`]:
+/// `debug_assert!` names its function whatever `debug_assertions` says.)
+fn ranges_apart(ranges: &[(usize, usize)]) -> bool {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+}
+
 impl Batch {
+    /// Notes that `[address, address + len)` of `shadow` is to be refreshed:
+    /// as one range with the copy's others, or, with `VICTORY_REFRESH_GAP`
+    /// set, as a range of its own when it lies more than that gap from each
+    /// of them.
+    ///
+    /// Narrower ranges are faster because a check's cost grows with the pages
+    /// it walks and not with what was read of them: `watch::nothing_new` asks
+    /// `written.range(first..last)` and the journal per page, some 39 ns a
+    /// page over a fixed ~311 ns (measured, `gt6/PERF-NOTES-narrow.md` §3).
+    /// The pages between two places the title reads a copy at are pages no
+    /// step asked for: leaving them out is the whole of the gain, and it pays
+    /// from a gap of about ten pages, hence the 16-page value the switch is
+    /// meant to be given.
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        // (What a refresh in front of the steps already did of this copy is
+        // done: an add inside that one range needs nothing, an add that reaches
+        // past it does — the range is contiguous, so it covers what lies
+        // between any of the copy's ranges too.)
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
-                let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+        if self.gap == usize::MAX {
+            // The switch is unset: a copy is one range, as it always was.
+            match self.index.get(&key) {
+                Some(&at) => {
+                    let r = &mut self.refreshes[at];
+                    (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                }
+                None => {
+                    self.index.insert(key, self.refreshes.len());
+                    self.refreshes.push((shadow.clone(), address, end));
+                }
             }
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
+            return;
+        }
+        let Some(kept) = self.kept.get_mut(&key) else {
+            self.kept.insert(key, Kept { at: self.refreshes.len(), more: Vec::new() });
+            self.refreshes.push((shadow.clone(), address, end));
+            return;
+        };
+        let at = kept.at;
+        // (The copy's ranges as they stand: the one in `refreshes` first, then
+        // the others, and the new one's take on them comes next.)
+        let mut ranges = [(0usize, 0usize); MOST_SPANS];
+        let mut n = 0;
+        ranges[n] = (self.refreshes[at].1, self.refreshes[at].2);
+        n += 1;
+        for &range in &kept.more {
+            ranges[n] = range;
+            n += 1;
+        }
+        // What the new range takes in: the copy's ranges within the gap of
+        // it, and, through them, those within the gap of those.
+        let gap = self.gap;
+        let (mut from, mut to) = (address, end);
+        let mut takes = [false; MOST_SPANS];
+        loop {
+            let mut grew = false;
+            for (i, range) in ranges[..n].iter().enumerate() {
+                if !takes[i] && range.0 <= to.saturating_add(gap) && from <= range.1.saturating_add(gap) {
+                    takes[i] = true;
+                    grew = true;
+                    (from, to) = (from.min(range.0), to.max(range.1));
+                }
+            }
+            if !grew {
+                break;
             }
         }
+        // The copy's ranges after this add, built here and written back at the
+        // end: the merged range must not be one of the ranges it merges away.
+        let mut after = [(0usize, 0usize); MOST_SPANS];
+        let mut count = 0;
+        if takes[..n].iter().any(|&t| t) {
+            // The new range and the ones it takes in are one: it takes the
+            // place of the first of them, so the copy's first range stays the
+            // one in `refreshes` where that is among them.
+            let mut merged = false;
+            for (i, &range) in ranges[..n].iter().enumerate() {
+                if takes[i] {
+                    if !merged {
+                        after[count] = (from, to);
+                        count += 1;
+                        merged = true;
+                    }
+                    continue;
+                }
+                after[count] = range;
+                count += 1;
+            }
+        } else if n < MOST_SPANS {
+            // Apart from all of them: a range of its own.
+            after[..n].copy_from_slice(&ranges[..n]);
+            count = n;
+            after[count] = (address, end);
+            count += 1;
+        } else {
+            // As many ranges as a copy keeps: the one it is nearest to takes it
+            // in. The smallest gap goes first — below about ten pages a range of
+            // its own was a loss anyway (§3).
+            after[..n].copy_from_slice(&ranges[..n]);
+            count = n;
+            let gap_to = |f: usize, t: usize| f.saturating_sub(end).max(address.saturating_sub(t));
+            let mut nearest = (gap_to(after[0].0, after[0].1), 0usize);
+            for (i, range) in after[1..count].iter().enumerate() {
+                let gap_to_range = gap_to(range.0, range.1);
+                if gap_to_range < nearest.0 {
+                    nearest = (gap_to_range, i + 1);
+                }
+            }
+            let (f, t) = after[nearest.1];
+            after[nearest.1] = (f.min(address), t.max(end));
+        }
+        // The invariant every branch above keeps, and what a flush rests on: a
+        // copy's ranges do not overlap, so the several threads that can take
+        // them (one `update` each) write bytes no other of them writes — and a
+        // page two of them hold is only noted copied by the one that copied it
+        // whole (`Shadow::copy_stale`), so the other copies its bytes again.
+        debug_assert!(ranges_apart(&after[..count]), "a copy's ranges overlap");
+        self.apart = self.apart || count > 1;
+        (self.refreshes[at].1, self.refreshes[at].2) = after[0];
+        kept.more.clear();
+        kept.more.extend_from_slice(&after[1..count]);
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
-    /// refresh is done, the others stay pending.
+    /// refreshes are done — the one range it has, or every range it was read
+    /// at with `VICTORY_REFRESH_GAP` set — and the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        if self.gap == usize::MAX {
+            let Some(at) = self.index.remove(&key) else {
+                return;
+            };
+            let (shadow, from, to) = self.refreshes.swap_remove(at);
+            // The last entry took its place.
+            if let Some(moved) = self.refreshes.get(at) {
+                self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+            }
+            self.check(&shadow, &[(from, to)]);
+            return;
+        }
+        // The switch is set: every range the copy's refreshes are kept apart
+        // in is checked here, one after the other.
+        let Some(kept) = self.kept.remove(&key) else {
             return;
         };
-        let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let last = self.refreshes.len() - 1;
+        let (_, from, to) = self.refreshes.swap_remove(kept.at);
         // The last entry took its place.
-        if let Some(moved) = self.refreshes.get(at) {
-            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+        if kept.at != last {
+            let moved = std::sync::Arc::as_ptr(&self.refreshes[kept.at].0) as usize;
+            if let Some(moved) = self.kept.get_mut(&moved) {
+                moved.at = kept.at;
+            }
         }
+        let mut ranges = [(0, 0); MOST_SPANS];
+        ranges[0] = (from, to);
+        let mut n = 1;
+        for &(f, t) in &kept.more {
+            ranges[n] = (f, t);
+            n += 1;
+        }
+        self.check(shadow, &ranges[..n]);
+    }
+
+    /// Checks the ranges of a copy and brings those with bytes to copy up to
+    /// date, timed as the one refresh it is.
+    fn check(&self, shadow: &crate::shadow::Shadow, ranges: &[(usize, usize)]) {
+        // (Counted before the time is taken: the count is not a cost of the
+        // refresh.)
+        #[cfg(feature = "diagnostics")]
+        ranges.iter().for_each(|&(from, to)| note_width(from, to));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
+        let light = crate::watch::light();
+        for &(from, to) in ranges {
+            if !(light && shadow.nothing_new(from, to - from)) {
+                Self::update(shadow, from, to);
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -7997,29 +8788,36 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
         self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
-        }
         #[cfg(feature = "diagnostics")]
         {
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
+        // Every span is checked once below, those told to copy nothing too.
+        // (Counted before the time is taken: the count is not a cost of the
+        // refresh.)
+        #[cfg(feature = "diagnostics")]
+        spans.iter().for_each(|(_, from, to)| note_width(*from, *to));
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            #[cfg(feature = "diagnostics")]
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
+        // Those known to copy nothing are said so here, before any of them is
+        // given a place among the threads' work: told beside the others, each
+        // of them costs a place, a lift of the flush's one counter and the
+        // cache line it lies on, and a look at the copy's own three locks —
+        // 6,444 of 7,735 entries a frame, and 19 of the flush's 19.9 ms (run
+        // play-1126, the line of the preparing: "6,444 of them known to copy
+        // nothing ... 6,623 on several threads").
+        let (spans, dropped) = ahead_and_pending(
+            &mut self.ahead,
+            spans,
+            |shadow| std::sync::Arc::as_ptr(shadow) as usize,
+            |shadow, from, to| !shadow.nothing_new(from, to - from),
+        );
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add(dropped as u64, Ordering::Relaxed);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = dropped;
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -8027,20 +8825,18 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+        // (A flush whose copies were all as they were wakes no thread.)
+        if !spans.is_empty() || !due.is_empty() {
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -8147,6 +8943,10 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
+        // A copy whose refreshes are kept apart (`VICTORY_REFRESH_GAP`) is
+        // taken apart here, before the index goes: what `flush_all` checks,
+        // asks about and updates is each of its ranges.
+        self.take_apart();
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
@@ -8163,14 +8963,39 @@ impl Batch {
         }
     }
 
+    /// One entry in `refreshes` per range a copy's refreshes are kept apart
+    /// in (`VICTORY_REFRESH_GAP`), so that a flush checks and updates each
+    /// range as [`Batch::add`] kept them, and no copy is left in `kept` after
+    /// the flush took its own ranges out of `refreshes`.
+    ///
+    /// Nothing here while the switch is unset: a copy is one range and no
+    /// copy has a second one.
+    fn take_apart(&mut self) {
+        if std::mem::take(&mut self.apart) {
+            let mut more: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            for (shadow, ..) in &self.refreshes {
+                let Some(kept) = self.kept.get(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+                    continue;
+                };
+                more.extend(kept.more.iter().map(|&(from, to)| (shadow.clone(), from, to)));
+            }
+            self.refreshes.append(&mut more);
+        }
+        self.kept.clear();
+    }
+
     fn flush_all(&mut self) {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        // and any thread woken — thousands of them, one look each, before any
+        // of them is given a place among the threads (there each of them cost
+        // a place and a lift of the flush's one counter for the same answer).
         let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
+        if light {
+            // (Counted before the time is taken: the count is not a cost of
+            // the refresh.)
+            #[cfg(feature = "diagnostics")]
+            self.refreshes.iter().for_each(|(_, from, to)| note_width(*from, *to));
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -8206,11 +9031,6 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
                     Self::update(shadow, *from, *to);
                 });
             } else {
@@ -8231,6 +9051,313 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// The gap switch: a copy's refreshes kept apart at the places the title
+/// reads it at, instead of one range over all of them and the pages between
+/// (`VICTORY_REFRESH_GAP`, `gt6/PERF-NOTES-narrow.md`).
+#[cfg(test)]
+mod narrow_refresh_tests {
+    use super::{Batch, MOST_SPANS, ranges_apart};
+    use crate::shadow::Shadow;
+    use crate::watch::PAGE;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Arc;
+
+    /// Where the copies of the tests before the last one lie; the last one
+    /// lies in memory of its own, so a flush of it copies.
+    const BASE: usize = 0x1_0000_0000;
+
+    /// A copy with no buffer behind it: the tests below take a batch apart
+    /// and look at what a flush would check, so no title memory is read.
+    fn copy(start: usize, len: usize) -> Arc<Shadow> {
+        Shadow::unbacked(start as u64, std::ptr::null_mut(), len as u64, false)
+    }
+
+    /// What a flush checks, asks about and updates: the batch's ranges.
+    fn flushed(batch: &mut Batch) -> Vec<(usize, usize)> {
+        batch.take_apart();
+        let mut ranges: Vec<(usize, usize)> = batch.refreshes.drain(..).map(|(_, from, to)| (from, to)).collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    /// The pages a check of each range walks (`crate::watch::nothing_new`).
+    fn pages(ranges: &[(usize, usize)]) -> BTreeSet<usize> {
+        ranges.iter().flat_map(|&(from, to)| from / PAGE..to.div_ceil(PAGE)).collect()
+    }
+
+    /// Without the switch a copy is one range — the least and the most of its
+    /// adds, in the order the copies first came — and a flush has the same one
+    /// range: exactly what `Batch::add` did before the switch existed.
+    #[test]
+    fn without_the_switch_a_copy_is_one_range_as_before() {
+        const LEN: usize = 0x2_000;
+        let copies: Vec<Arc<Shadow>> = (0..6).map(|_| copy(BASE, 1 << 21)).collect();
+        // (A copy read several times, a few bytes there and a few here.)
+        let adds = [
+            (0usize, 0x1_000usize),
+            (1, 0x20_0000),
+            (0, 0x40_0000),
+            (2, 0x0),
+            (1, 0x10_0000),
+            (0, 0x3_0000),
+            (3, 0x7_0000),
+            (1, 0x30_0000),
+            (2, 0x8_0000),
+        ];
+        let mut batch = Batch::default();
+        // (The switch unset, whatever this machine's environment says.)
+        batch.gap = usize::MAX;
+        for &(i, at) in &adds {
+            batch.add(&copies[i], BASE + at, LEN);
+        }
+        let mut want: Vec<(usize, usize)> = Vec::new();
+        let mut places: HashMap<usize, usize> = HashMap::new();
+        for &(i, at) in &adds {
+            let (from, to) = (BASE + at, BASE + at + LEN);
+            match places.get(&i) {
+                Some(&k) => want[k] = (want[k].0.min(from), want[k].1.max(to)),
+                None => {
+                    places.insert(i, want.len());
+                    want.push((from, to));
+                }
+            }
+        }
+        let got: Vec<(usize, usize)> = batch.refreshes.iter().map(|(_, from, to)| (*from, *to)).collect();
+        assert_eq!(got, want);
+        // (One lookup a copy, and no copy kept apart.)
+        assert_eq!(batch.index.len(), want.len());
+        assert!(batch.kept.is_empty());
+        // (And what the flush checks is the same one range a copy.)
+        let mut sorted = want;
+        sorted.sort_unstable();
+        assert_eq!(flushed(&mut batch), sorted);
+    }
+
+    /// With the switch set, the places a copy is read at stay apart: each of
+    /// them is checked, and the pages between them — which no step asked for
+    /// — are not.
+    #[test]
+    fn a_gap_keeps_the_places_a_copy_is_read_at_apart() {
+        let reads = [(0usize, 4 * PAGE), (36 * PAGE, 4 * PAGE), (72 * PAGE, 12 * PAGE)];
+        let region = copy(BASE, 96 * PAGE);
+        let mut batch = Batch::default();
+        batch.gap = 16 * PAGE;
+        // Three reads of the copy, each 32 pages from the next (further apart
+        // than the gap), of 4, 4 and 12 pages.
+        for (at, len) in reads {
+            batch.add(&region, BASE + at, len);
+        }
+        // (One entry a copy until the flush takes the copy apart.)
+        assert_eq!(batch.refreshes.len(), 1);
+        let want: Vec<(usize, usize)> = reads.iter().map(|&(at, len)| (BASE + at, BASE + at + len)).collect();
+        assert_eq!(flushed(&mut batch), want);
+        // 20 pages checked, not the 84 of one range over all of them.
+        assert_eq!(pages(&want).len(), 20);
+        assert_eq!(pages(&[(BASE, BASE + 84 * PAGE)]).len(), 84);
+    }
+
+    /// Whether each of `reads` (from, to) lies inside one of `ranges` (from,
+    /// to): what a flush checks must still hold every byte a step asked for.
+    fn covers(ranges: &[(usize, usize)], reads: &[(usize, usize)]) -> bool {
+        reads.iter().all(|&(at, end)| ranges.iter().any(|&(from, to)| from <= at && end <= to))
+    }
+
+    /// A read that meets one of the copy's ranges — and not the one the copy
+    /// begins with — is merged with it, and the merged range is what a flush
+    /// checks: the read's bytes and the ones it met both stay checked.
+    ///
+    /// (A review found this broken once: the merged range was written over the
+    /// first range it took in and then dropped with it, so a copy read at three
+    /// places could lose two of them.)
+    #[test]
+    fn a_read_that_meets_a_range_the_copy_has_takes_it_in() {
+        let region = copy(BASE, 1 << 20);
+        let mut batch = Batch::default();
+        batch.gap = PAGE;
+        // The third read meets only the second (0 lies two pages off, past the
+        // gap): the two become one range, from 64 to 66 pages.
+        let reads = [(0usize, PAGE), (64 * PAGE, PAGE), (65 * PAGE, PAGE)];
+        for &(at, len) in &reads {
+            batch.add(&region, BASE + at, len);
+        }
+        let reads: Vec<(usize, usize)> = reads.iter().map(|&(at, len)| (BASE + at, BASE + at + len)).collect();
+        let want = vec![(BASE, BASE + PAGE), (BASE + 64 * PAGE, BASE + 66 * PAGE)];
+        assert_eq!(flushed(&mut batch), want);
+        assert!(covers(&want, &reads), "a read the copy had is no longer checked: want {want:?} reads {reads:?}");
+    }
+
+    /// A read that bridges two of the copy's ranges makes one range of all
+    /// three, and every page that was read is inside it.
+    #[test]
+    fn a_read_that_bridges_two_of_a_copys_ranges_makes_them_one() {
+        let region = copy(BASE, 1 << 20);
+        let mut batch = Batch::default();
+        batch.gap = 4 * PAGE;
+        // Four pages at 0, four at 10 (six pages apart: two ranges), then one
+        // from 5 to 11 that is within the gap of both.
+        let reads = [(0usize, 4 * PAGE), (10 * PAGE, 4 * PAGE), (5 * PAGE, 6 * PAGE)];
+        for &(at, len) in &reads {
+            batch.add(&region, BASE + at, len);
+        }
+        let reads: Vec<(usize, usize)> = reads.iter().map(|&(at, len)| (BASE + at, BASE + at + len)).collect();
+        let want = vec![(BASE, BASE + 14 * PAGE)];
+        assert_eq!(flushed(&mut batch), want);
+        assert!(covers(&want, &reads), "a read the copy had is no longer checked: want {want:?} reads {reads:?}");
+    }
+
+    /// Whatever is added, a copy's ranges never overlap — the invariant a flush
+    /// on several threads rests on ([`ranges_apart`]) — none of them is more
+    /// than [`MOST_SPANS`], and no range that was read stops being checked.
+    #[test]
+    fn a_copy_ranges_never_overlap_and_never_lose_what_was_read() {
+        const LEN: usize = 1 << 22;
+        let region = copy(BASE, LEN);
+        let key = std::sync::Arc::as_ptr(&region) as usize;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        for gap in [0, PAGE, 16 * PAGE] {
+            let mut batch = Batch::default();
+            batch.gap = gap;
+            let mut reads = Vec::new();
+            for _ in 0..200 {
+                let at = next(LEN / PAGE) * PAGE;
+                let len = 1 + next(3 * PAGE);
+                batch.add(&region, BASE + at, len);
+                reads.push((BASE + at, BASE + at + len));
+            }
+            let kept = batch.kept.get(&key).expect("the copy is kept apart");
+            let mut ranges: Vec<(usize, usize)> = batch.refreshes.iter().map(|(_, from, to)| (*from, *to)).collect();
+            ranges.extend(kept.more.iter().copied());
+            assert!(ranges_apart(&ranges), "gap {gap}: a copy's ranges overlap: {ranges:?}");
+            assert!(ranges.len() <= MOST_SPANS, "gap {gap}: {} ranges a copy", ranges.len());
+            assert!(covers(&ranges, &reads), "gap {gap}: a range that was read is no longer checked");
+        }
+    }
+
+    /// Two reads of a copy within the gap are one range: the switch is a
+    /// count of pages between them, and at that count they are still one.
+    #[test]
+    fn the_gap_is_the_distance_in_pages_between_two_reads() {
+        let region = copy(BASE, 1 << 20);
+        let apart = |pages_apart: usize| {
+            let mut batch = Batch::default();
+            batch.gap = 16 * PAGE;
+            batch.add(&region, BASE, 4 * PAGE);
+            batch.add(&region, BASE + (4 + pages_apart) * PAGE, 4 * PAGE);
+            flushed(&mut batch)
+        };
+        // (4 pages, 16 pages, 4 pages: the gap exactly, one range.)
+        assert_eq!(apart(15), vec![(BASE, BASE + 23 * PAGE)]);
+        assert_eq!(apart(16), vec![(BASE, BASE + 24 * PAGE)]);
+        // (A page further and they are two, and no check walks the pages
+        // between them.)
+        assert_eq!(apart(17), vec![(BASE, BASE + 4 * PAGE), (BASE + 21 * PAGE, BASE + 25 * PAGE)]);
+    }
+
+    /// A copy keeps at most [`MOST_SPANS`] ranges: the one a further read is
+    /// nearest to takes it in, and no page that was read stops being checked.
+    #[test]
+    fn a_copy_keeps_no_more_ranges_than_its_most() {
+        let region = copy(BASE, 1 << 20);
+        let mut batch = Batch::default();
+        // (Only reads that touch are one: each of these is its own.)
+        batch.gap = 0;
+        let reads: Vec<usize> = (0..12).map(|i| BASE + i * 8 * PAGE).collect();
+        for &at in &reads {
+            batch.add(&region, at, PAGE);
+        }
+        let got = flushed(&mut batch);
+        assert_eq!(got.len(), MOST_SPANS);
+        for &at in &reads {
+            assert!(got.iter().any(|&(from, to)| from <= at && at + PAGE <= to), "{at:#x} no longer checked");
+        }
+        // (Still fewer pages than the one range over all of them.)
+        assert!(pages(&got).len() < pages(&[(BASE, BASE + 97 * PAGE)]).len());
+    }
+
+    /// The pages a check walks with the switch set: every page a step asked
+    /// for is still checked, and the only pages left out are the ones between
+    /// the reads, which no step asked for — so what a check answers of the
+    /// pages that were read is what it answered before.
+    #[test]
+    fn the_ranges_checked_cover_what_was_asked_for_and_no_gap_between() {
+        let region = copy(BASE, 1 << 20);
+        let reads = [(0usize, 3 * PAGE), (64 * PAGE, 5 * PAGE), (200 * PAGE, 40 * PAGE)];
+        let mut asked = BTreeSet::new();
+        for &(at, len) in &reads {
+            asked.extend((BASE + at) / PAGE..(BASE + at + len).div_ceil(PAGE));
+        }
+        let mut wide = Batch::default();
+        wide.gap = usize::MAX;
+        let mut narrow = Batch::default();
+        narrow.gap = 16 * PAGE;
+        for &(at, len) in &reads {
+            wide.add(&region, BASE + at, len);
+            narrow.add(&region, BASE + at, len);
+        }
+        let wide = flushed(&mut wide);
+        let narrow = flushed(&mut narrow);
+        assert!(pages(&narrow).is_superset(&asked), "a page that was asked for is no longer checked");
+        assert!(pages(&wide).is_superset(&pages(&narrow)));
+        let left_out: BTreeSet<usize> = pages(&wide).difference(&pages(&narrow)).copied().collect();
+        assert!(left_out.is_disjoint(&asked));
+        // (The three gaps and nothing else: 64-3 between the first two reads,
+        // 200-69 between the last two.)
+        assert_eq!(left_out.len(), (64 - 3) + (200 - 69));
+    }
+
+    /// A copy given to its shaders is checked and updated in every range it
+    /// was read at, there and then, and the copies after it in the batch are
+    /// still found: the last entry of `refreshes` takes the place of the one
+    /// taken out.
+    #[test]
+    fn a_copy_given_to_shaders_is_checked_in_every_range_and_the_rest_stays() {
+        // (Memory on both sides: a flush_one copies what it checks.)
+        let title: Vec<u8> = (0..8 * PAGE).map(|i| (i % 251) as u8).collect();
+        let base = title.as_ptr() as usize;
+        let mut data: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 8 * PAGE]).collect();
+        let copies: Vec<Arc<Shadow>> = (0..4)
+            .map(|i| Shadow::unbacked(base as u64, data[i].as_mut_ptr(), (8 * PAGE) as u64, false))
+            .collect();
+        let mut batch = Batch::default();
+        // (Two places in each copy, three pages apart: kept apart.)
+        batch.gap = PAGE;
+        let reads = [(0usize, PAGE), (4 * PAGE, PAGE)];
+        let order = [2usize, 0, 3, 1];
+        for &i in &order {
+            for &(at, len) in &reads {
+                batch.add(&copies[i], base + at, len);
+            }
+        }
+        for (n, &i) in order.iter().enumerate() {
+            batch.flush_one(&copies[i]);
+            for &(at, len) in &reads {
+                // (Concise on purpose: a byte slice's own message is 8 MiB.)
+                let differs = (at..at + len).find(|&k| data[i][k] != title[k]);
+                assert!(
+                    differs.is_none(),
+                    "copy {i}, {at:#x}..{:#x} not refreshed: first differs at {:#x?}",
+                    at + len,
+                    differs.map(|k| (k, data[i][k], title[k]))
+                );
+            }
+            // (The pages between the two places it was read at are not what a
+            // check is about.)
+            assert!(data[i][PAGE..4 * PAGE].iter().all(|&b| b == 0), "copy {i} was copied between its ranges");
+            for &other in &order[n + 1..] {
+                assert!(data[other].iter().all(|&b| b == 0), "copy {other} was refreshed before its turn");
+            }
+        }
+        // (Every copy went through its one place in `refreshes`.)
+        assert!(batch.kept.is_empty() && batch.refreshes.is_empty());
     }
 }
 
@@ -8886,6 +10013,15 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            // Whether a view starting above level 0 is the normal case: the
+            // answer decides if the world's blur comes from the level a
+            // texture is placed from.
+            let firsts: [u64; 16] =
+                std::array::from_fn(|i| crate::resource::FIRST_MIP[i].load(Ordering::Relaxed));
+            tracing::info!(
+                first_mip = ?firsts,
+                "texture views by the level they start at (0..=15, so far)"
+            );
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -9985,17 +11121,27 @@ mod refresh_tests {
     }
 
     /// Prepares as a submission does: one asking for all the ranges, the
-    /// refreshes in several flushes, the asking's end.
-    fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+    /// refreshes in several flushes — a copy given to its shaders refreshed
+    /// where it stands — the asking's end. `gap` is the switch's value.
+    fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize, gap: usize) {
         // One at a time, as submissions are.
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
-        for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
+        batch.gap = gap;
+        for (n, part) in ranges.chunks(ranges.len().div_ceil(flushes).max(1)).enumerate() {
             for (shadow, at, len) in part {
                 batch.add(shadow, *at, *len);
+            }
+            // (What a step that gives a copy to its shaders does: its ranges
+            // are checked and updated there, out of `refreshes` in the middle
+            // of the batch.)
+            if n % 2 == 0 {
+                for (shadow, ..) in part.iter().take(1) {
+                    batch.flush_one(shadow);
+                }
             }
             batch.flush();
         }
@@ -10049,19 +11195,37 @@ mod refresh_tests {
                 let from = if random.below(2) == 0 { 0 } else { random.below(len) };
                 let n = if random.below(2) == 0 { len - from } else { 1 + random.below(len - from) };
                 ranges.push((shadow.clone(), start + from, n));
+                // And the other places of the copy a submission reads it at:
+                // the runs count 3.4 adds a span, so two to four — some far
+                // from the first (what `VICTORY_REFRESH_GAP` keeps as ranges of
+                // their own, the pages between them asked for by no step), some
+                // meeting the ones already there.
+                for _ in 0..random.below(3) {
+                    let other_from = random.below(len);
+                    let other = 1 + random.below(len - other_from);
+                    ranges.push((shadow.clone(), start + other_from, other));
+                }
             }
             if ranges.is_empty() {
                 continue;
             }
             let flushes = 1 + random.below(3);
-            submission(&ranges, flushes);
-            for (shadow, at, n) in &ranges {
-                let data = copies.iter().find(|c| Arc::ptr_eq(&c.0, shadow)).unwrap().1;
-                let start = shadow.span().0 as usize;
-                let same = unsafe {
-                    std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
-                };
-                assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
+            // The switch unset (one range a copy, as before) and set: what a
+            // refreshed range holds is the same either way.
+            for gap in [usize::MAX, 16 * PAGE] {
+                submission(&ranges, flushes, gap);
+                for (shadow, at, n) in &ranges {
+                    let data = copies.iter().find(|c| Arc::ptr_eq(&c.0, shadow)).unwrap().1;
+                    let start = shadow.span().0 as usize;
+                    let same = unsafe {
+                        std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
+                    };
+                    assert!(
+                        same,
+                        "round {round}, gap {gap}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}",
+                        byte(*at)
+                    );
+                }
             }
         }
     }
@@ -10242,7 +11406,7 @@ mod refresh_tests {
                     };
                     ranges.push((shadow.clone(), start + from, n));
                 }
-                submission(&ranges, 1 + random.below(3));
+                submission(&ranges, 1 + random.below(3), usize::MAX);
                 carded.iter().for_each(Carded::send);
             };
             let mut value = 1u32;
@@ -10515,7 +11679,9 @@ mod refresh_tests {
                     (0..60).map(|_| small[random.below(4400)].clone()).chain([heap.clone()]).collect()
                 };
                 let started = std::time::Instant::now();
-                submission(&ranges, 3);
+                // (The switch as the environment sets it: this is the
+                // frame a `VICTORY_REFRESH_GAP` A/B is measured on.)
+                submission(&ranges, 3, super::refresh_gap());
                 took[usize::from(i != 0)] += started.elapsed().as_secs_f64() * 1e3;
                 let put = land.join().unwrap();
                 if frame >= 2 {
@@ -10678,3 +11844,864 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+/// The widths a frame's refresh checks reach `nothing_new` with: `Batch::add`
+/// is run as the lists run it, and what a flush would ask about is taken apart
+/// before it is flushed, so no title memory is read and no device is opened.
+/// Fixed, so the numbers do not move with the scene. What a page costs is
+/// `watch::bench_nothing_new::cost_by_range_width`; this test is the widths.
+///
+/// `cargo test -p victory-gpu --features diagnostics bench_nothing_new -- --ignored --nocapture`
+#[cfg(test)]
+mod bench_nothing_new {
+    use super::{Batch, Kept};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    /// Run record-1's frame, as [`super::refresh_tests`]'s
+    /// `frame_of_refreshes` has it: 4,400 copies of this many bytes, a copy
+    /// read once a submission over one range, and one copy of `BIG` a
+    /// submission (a submission reads it through the ranges `Batch::add`
+    /// merges into one).
+    const EACH: usize = 224 << 10;
+    const BIG: usize = 174 << 20;
+    /// What one of the run's lists reads of a copy of `EACH` bytes: not all of
+    /// it.
+    const AT: usize = 4_000;
+    const LEN: usize = EACH - 9_000;
+    const SMALL: usize = 4_400;
+    const SUBMISSIONS: usize = 30;
+    /// A flush that has everything a submission refreshes of the small copies
+    /// once: the run's frame has 5,800 spans in 57-65 flushes.
+    const CHECKS: f64 = 5_800.0;
+    /// A frame's refreshes (`crate::copystat`, [`crate::copystat::C::Refreshes`]):
+    /// 3.4 a span, so the spans are not their adds where the title reads a copy
+    /// in several places.
+    const ADDS: f64 = 20_000.0;
+
+    /// A copy with no buffer behind it: nothing here flushes, so its bytes are
+    /// never read. It is never let go either ([`Shadow::unbacked`]).
+    fn copy(start: usize, len: usize) -> Arc<Shadow> {
+        Shadow::unbacked(start as u64, std::ptr::null_mut(), len as u64, false)
+    }
+
+    /// The pages [`crate::watch::nothing_new`] walks for `[from, to)`.
+    fn pages(from: usize, to: usize) -> usize {
+        to.div_ceil(crate::watch::PAGE).saturating_sub(from / crate::watch::PAGE)
+    }
+
+    fn bucket(pages: usize) -> usize {
+        match pages {
+            0 | 1 => 0,
+            2 => 1,
+            3..=4 => 2,
+            5..=8 => 3,
+            9..=16 => 4,
+            _ => 5,
+        }
+    }
+
+    const NAMES: [&str; 6] = ["one page", "two pages", "3-4 pages", "5-8 pages", "9-16 pages", "17 and more"];
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as usize % n
+        }
+    }
+
+    /// What the flushes of a frame ask about: the spans `Batch::add` made,
+    /// their buckets and pages, the pages the adds themselves covered, and
+    /// the one big copy's share of both.
+    #[derive(Default)]
+    struct Tally {
+        spans: [u64; 6],
+        pages: [u64; 6],
+        span_pages: u64,
+        add_pages: u64,
+        adds: u64,
+        big: (u64, u64),
+    }
+
+    impl Tally {
+        fn flush(&mut self, batch: &Batch, big: usize) {
+            for (shadow, from, to) in &batch.refreshes {
+                let pages = pages(*from, *to);
+                self.spans[bucket(pages)] += 1;
+                self.pages[bucket(pages)] += pages as u64;
+                self.span_pages += pages as u64;
+                if Arc::as_ptr(shadow) as usize == big {
+                    self.big.0 += 1;
+                    self.big.1 += pages as u64;
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn widths_of_a_frame() {
+        let small: Vec<(Arc<Shadow>, usize)> = (0..SMALL)
+            .map(|i| {
+                let start = 0x1_0000_0000 + i * EACH;
+                (copy(start, EACH), start + AT)
+            })
+            .collect();
+        let (big_at, big) = (0x7_0000_0000, copy(0x7_0000_0000, BIG));
+        let big_key = Arc::as_ptr(&big) as usize;
+        let mut random = Random(0x9876_5432_1234_5671);
+        let mut all = Tally::default();
+        for submission in 0..SUBMISSIONS {
+            // The submission that makes the heap's buffers ready reads every
+            // copy; the others read some sixty and the big copy.
+            let picked: Vec<usize> = if submission == 0 {
+                (0..SMALL).collect()
+            } else {
+                (0..60).map(|_| random.below(SMALL)).collect()
+            };
+            let each = picked.len().div_ceil(3);
+            for (n, part) in picked.chunks(each).enumerate() {
+                let mut batch = Batch::default();
+                // (The switch unset, as the numbers in `gt6/PERF-NOTES-narrow.md`
+                // §2 were taken: one range a copy.)
+                batch.gap = usize::MAX;
+                if n == 0 {
+                    // As the run's lists ask for it: the whole copy (what a
+                    // list of it reads is merged into that by `add`).
+                    batch.add(&big, big_at, BIG);
+                    all.adds += 1;
+                    all.add_pages += pages(big_at, big_at + BIG) as u64;
+                }
+                for &i in part {
+                    let (shadow, at) = &small[i];
+                    batch.add(shadow, *at, LEN);
+                    all.adds += 1;
+                    all.add_pages += pages(*at, *at + LEN) as u64;
+                }
+                all.flush(&batch, big_key);
+            }
+        }
+        let spans = all.spans.iter().sum::<u64>();
+        println!(
+            "a frame's refresh spans, as `Batch::add` merges run record-1's frame ({} copies of {} KiB read once a submission, one copy of \
+             {} MiB a submission, {} submissions in 3 flushes)",
+            SMALL,
+            EACH >> 10,
+            BIG >> 20,
+            SUBMISSIONS
+        );
+        println!(
+            "  {} spans a frame (the runs' frame line has {:.0}), {} pages covered a frame, {:.1} a span",
+            spans,
+            CHECKS,
+            all.span_pages,
+            all.span_pages as f64 / spans as f64
+        );
+        for (i, name) in NAMES.iter().enumerate() {
+            println!(
+                "  {name:>13}: {:>6} spans ({:>5.1} %), {:>7} pages",
+                all.spans[i],
+                100.0 * all.spans[i] as f64 / spans as f64,
+                all.pages[i]
+            );
+        }
+        println!(
+            "  of them the {} MiB copy: {} spans of {} pages, {:.1} % of the pages a frame",
+            BIG >> 20,
+            all.big.0,
+            all.big.1 / all.big.0.max(1),
+            100.0 * all.big.1 as f64 / all.span_pages as f64
+        );
+        println!(
+            "  {} adds a frame make them (the runs count {:.0}): {} pages, {:.1} a span -- so a span here is one add, and a gap threshold \
+             would save nothing",
+            all.adds,
+            ADDS,
+            all.add_pages,
+            all.add_pages as f64 / spans as f64
+        );
+        println!(
+            "  (the runs count {:.0} refreshes in {:.0} spans, {:.1} adds a span: what the gaps are only a run says. The frame line's \
+             \"ranges a refresh check covers\" counts them, the spread a copy's adds have apart with it)",
+            ADDS,
+            CHECKS,
+            ADDS / CHECKS
+        );
+    }
+
+    /// What the gap switch saves on a frame whose copies the title reads in
+    /// more than one place: the checks a flush makes and the pages they walk,
+    /// with `VICTORY_REFRESH_GAP` unset (one range a copy) and set to the 16
+    /// pages it is meant to be given.
+    ///
+    /// The shape is run record-1's, as [`widths_of_a_frame`] has it — the heap
+    /// read once a frame, an eleventh of it a submission — with one change: the
+    /// 174 MiB copy is read at four places of four pages each, a submission
+    /// (the runs count 3.4 adds a span), which is what a check that reaches
+    /// past 16 pages is: 5,924 checks of 225,078 pages on 2026-11-27, 1,270 of
+    /// them past 16 pages and 77 % and more of the pages.
+    ///
+    /// `cargo test -p victory-gpu --features diagnostics bench_nothing_new -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_the_gap_switch_saves() {
+        /// Places in the big copy that one submission's lists read, and the
+        /// bytes of each (the small copies' `LEN`, four pages).
+        const READS: usize = 4;
+        let small: Vec<(Arc<Shadow>, usize)> = (0..SMALL)
+            .map(|i| {
+                let start = 0x1_0000_0000 + i * EACH;
+                (copy(start, EACH), start + AT)
+            })
+            .collect();
+        let (big_at, big) = (0x7_0000_0000, copy(0x7_0000_0000, BIG));
+        let big_key = Arc::as_ptr(&big) as usize;
+        let mut random = Random(0x9876_5432_1234_5671);
+        println!(
+            "a frame's refresh checks with the gap switch unset and at 16 pages: {SMALL} copies of {} KiB read once a frame, the {} MiB copy read at              {READS} places of four pages a submission",
+            EACH >> 10,
+            BIG >> 20
+        );
+        for (name, gap) in [("unset, one range a copy", usize::MAX), ("16 pages", 16 * crate::watch::PAGE)] {
+            let mut all = Tally::default();
+            for submission in 0..SUBMISSIONS {
+                let picked: Vec<usize> = if submission == 0 {
+                    (0..SMALL).collect()
+                } else {
+                    (0..60).map(|_| random.below(SMALL)).collect()
+                };
+                let each = picked.len().div_ceil(3);
+                for (n, part) in picked.chunks(each).enumerate() {
+                    let mut batch = Batch::default();
+                    batch.gap = gap;
+                    if n == 0 {
+                        for read in 0..READS {
+                            let at = (big_at + read * (BIG / READS)) / crate::watch::PAGE * crate::watch::PAGE;
+                            batch.add(&big, at, LEN);
+                            all.adds += 1;
+                        }
+                    }
+                    for &i in part {
+                        let (shadow, at) = &small[i];
+                        batch.add(shadow, *at, LEN);
+                        all.adds += 1;
+                    }
+                    // (What a flush checks: a copy's ranges, taken apart.)
+                    batch.take_apart();
+                    all.flush(&batch, big_key);
+                }
+            }
+            let spans = all.spans.iter().sum::<u64>();
+            println!(
+                "  {name}: {spans} checks of {} pages ({:.1} a check), the {} MiB copy {} checks of {} pages, about {:.2} ms of checks at the                  measured 311 ns a check and 39 ns a page",
+                all.span_pages,
+                all.span_pages as f64 / spans as f64,
+                BIG >> 20,
+                all.big.0,
+                all.big.1 / all.big.0.max(1),
+                (spans as f64 * 311.0 + all.span_pages as f64 * 39.0) / 1e6
+            );
+        }
+        // What a copy kept apart costs: one `Kept` a copy in the index, and a
+        // `Vec` only for a copy with a second range (the frame's whole heap is
+        // one submission's flush; the other 29 have sixty copies each).
+        let mut batch = Batch::default();
+        batch.gap = 16 * crate::watch::PAGE;
+        for read in 0..READS {
+            let at = (big_at + read * (BIG / READS)) / crate::watch::PAGE * crate::watch::PAGE;
+            batch.add(&big, at, LEN);
+        }
+        for (shadow, at) in &small {
+            batch.add(shadow, *at, LEN);
+        }
+        let kept = &batch.kept;
+        let apart: usize = kept.values().map(|k| k.more.capacity() * std::mem::size_of::<(usize, usize)>()).sum();
+        println!(
+            "  a copy kept apart: `Kept` {} bytes, {} copies in {} entries ({:.0} KiB with keys and control bytes), {} of them with a \
+             second range, {:.0} KiB of those Vecs -- for one submission's flush",
+            std::mem::size_of::<Kept>(),
+            kept.len(),
+            kept.capacity(),
+            (kept.capacity() * (std::mem::size_of::<Kept>() + std::mem::size_of::<usize>() + 1)) as f64 / 1024.0,
+            kept.values().filter(|k| !k.more.is_empty()).count(),
+            apart as f64 / 1024.0
+        );
+    }
+}
+
+/// A fixed, device-free load for the walk that decides what a submission
+/// settles: it cannot be judged from a game run, where the scene moves the
+/// cost more than any change does.
+/// `cargo test -p victory-gpu --features diagnostics stale_walk_bench -- --ignored --nocapture`
+#[cfg(test)]
+mod stale_walk_bench {
+    use super::stale_walk;
+
+    #[test]
+    #[ignore]
+    fn cost_per_step() {
+        for (copies, per_copy, pending_every) in
+            [(900usize, 1usize, 0usize), (900, 1, 900), (450, 2, 0), (450, 2, 450), (300, 3, 0)]
+        {
+            let mut steps: Vec<(usize, usize, usize, usize)> = Vec::new();
+            for c in 0..copies {
+                for k in 0..per_copy {
+                    let from = c * 8192 + k * 512;
+                    steps.push((c, c, from, from + 512));
+                }
+            }
+            let pending = |item: &usize| pending_every > 0 && *item % pending_every == 0;
+            let rounds = 20_000usize;
+            let t = std::time::Instant::now();
+            let mut kept = 0usize;
+            for _ in 0..rounds {
+                kept += stale_walk(steps.iter().copied(), pending).len();
+            }
+            let ns = t.elapsed().as_nanos() as f64 / (rounds as f64 * steps.len() as f64);
+            println!(
+                "copies {copies:>4} x {per_copy} steps, pending every {pending_every:>4}: \
+                 {ns:>6.2} ns a step  ({kept} spans kept)"
+            );
+        }
+    }
+}
+
+/// The same walk, but with the state it asks about written by other threads
+/// throughout — which is what a run does, and what makes the walk cost 70 to
+/// 180 times what the uncontended bench says (440 to 1085 ns a step against 6).
+/// Without this the bench measures a cache nothing is invalidating, and every
+/// conclusion drawn from it is too optimistic.
+/// `cargo test -p victory-gpu --features diagnostics stale_walk_contended -- --ignored --nocapture`
+#[cfg(test)]
+mod stale_walk_contended_bench {
+    use super::stale_walk;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore]
+    fn cost_per_step_while_other_threads_write() {
+        const COPIES: usize = 700;
+        for (writers, label) in [(0usize, "no writer"), (1, "one writer"), (2, "two writers")] {
+            let state: Arc<Vec<AtomicU64>> =
+                Arc::new((0..COPIES).map(|_| AtomicU64::new(0)).collect());
+            let steps: Vec<(usize, usize, usize, usize)> =
+                (0..COPIES).map(|c| (c, c, c * 8192, c * 8192 + 512)).collect();
+            let stop = Arc::new(AtomicBool::new(false));
+            let handles: Vec<_> = (0..writers)
+                .map(|t| {
+                    let state = state.clone();
+                    let stop = stop.clone();
+                    std::thread::spawn(move || {
+                        let mut n = 0u64;
+                        while !stop.load(Ordering::Relaxed) {
+                            n = n.wrapping_add(1);
+                            // Touch the same cache lines the walk reads.
+                            for (i, cell) in state.iter().enumerate() {
+                                if i % 4 == t % 4 {
+                                    cell.store(n, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let rounds = 2_000usize;
+            let started = std::time::Instant::now();
+            let mut seen = 0usize;
+            for _ in 0..rounds {
+                seen += stale_walk(steps.iter().copied(), |item| {
+                    state[*item].load(Ordering::Relaxed) != 0
+                })
+                .len();
+            }
+            let ns = started.elapsed().as_nanos() as f64 / (rounds as f64 * steps.len() as f64);
+            stop.store(true, Ordering::Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            println!("{label:>12}: {ns:>7.2} ns a step ({seen} spans kept, {COPIES} copies)");
+        }
+    }
+}
+
+/// `writes_pending` asks a copy whether it has writes pending, once a step in
+/// the walk: an atomic read, or (as it was) a lock. Under the writers a run
+/// has, the two are not close — this measures both against the same load.
+/// `cargo test -p victory-gpu --features diagnostics writes_pending_lock_or_atomic -- --ignored --nocapture`
+#[cfg(test)]
+mod writes_pending_lock_or_atomic_bench {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const COPIES: usize = 700;
+
+    fn run(writers: usize, lock: bool) -> f64 {
+        let atoms: Arc<Vec<AtomicU64>> = Arc::new((0..COPIES).map(|_| AtomicU64::new(0)).collect());
+        let locks: Arc<Vec<Mutex<Vec<(usize, usize)>>>> =
+            Arc::new((0..COPIES).map(|_| Mutex::new(Vec::new())).collect());
+        let stop = Arc::new(AtomicBool::new(false));
+        let handles: Vec<_> = (0..writers)
+            .map(|t| {
+                let atoms = atoms.clone();
+                let locks = locks.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        n = n.wrapping_add(1);
+                        for i in (0..COPIES).filter(|i| i % 4 == t % 4) {
+                            if lock {
+                                // What `writing`/`copy_back_done` do: change the
+                                // vector under its lock.
+                                let mut v = locks[i].lock().unwrap();
+                                if v.is_empty() {
+                                    v.push((n as usize, n as usize + 512));
+                                } else {
+                                    v.clear();
+                                }
+                            } else {
+                                atoms[i].store(n, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        // The walk itself: one question a step, as `stale_walk` asks.
+        let rounds = 2_000usize;
+        let steps = rounds * COPIES;
+        let started = std::time::Instant::now();
+        let mut seen = 0usize;
+        for _ in 0..rounds {
+            for i in 0..COPIES {
+                let pending = if lock {
+                    !locks[i].lock().unwrap().is_empty()
+                } else {
+                    atoms[i].load(Ordering::Relaxed) != 0
+                };
+                if pending {
+                    seen += 1;
+                }
+            }
+        }
+        let ns = started.elapsed().as_nanos() as f64 / steps as f64;
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            let _ = h.join();
+        }
+        let _ = seen;
+        ns
+    }
+
+    #[test]
+    #[ignore]
+    fn lock_against_atomic() {
+        for writers in [0usize, 1, 2] {
+            let a = run(writers, false);
+            let l = run(writers, true);
+            println!(
+                "writers {writers:>2}: atomic {a:>7.2} ns a step, lock {l:>7.2} ns a step \
+                 ({:.1}x)",
+                l / a
+            );
+        }
+    }
+}
+
+/// How fast this machine can move bytes at all: the floor under "copies in the
+/// card's memory", which a frame puts at 11.4 ms for some 42 MB. Anything above
+/// this floor is bookkeeping and can be attacked; anything at it cannot.
+/// `cargo test -p victory-gpu --features diagnostics memcpy_floor -- --ignored --nocapture`
+#[cfg(test)]
+mod memcpy_floor_bench {
+    #[test]
+    #[ignore]
+    fn bytes_a_second() {
+        for mb in [4usize, 16, 42, 174] {
+            let n = mb * 1024 * 1024;
+            let src = vec![1u8; n];
+            let mut dst = vec![0u8; n];
+            let rounds = 20;
+            // Warm both buffers, then time.
+            std::hint::black_box(&src);
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                dst.copy_from_slice(&src);
+                std::hint::black_box(&dst);
+            }
+            let s = started.elapsed().as_secs_f64() / rounds as f64;
+            println!(
+                "{mb:>4} MB: {:.3} ms a copy, {:.1} GB/s",
+                s * 1000.0,
+                (n as f64 / s) / 1e9
+            );
+        }
+    }
+}
+
+/// What the bookkeeping of "copies in the card's memory" (`Host::submit`,
+/// `host.rs:5808`-`5836`) costs, with no card: per range, per copy, and per
+/// placed copy, against [`memcpy_floor_bench`]'s 42 MB.
+///
+/// The sizes are the ones the logs of a heavy run give, not guesses: 3,421 to
+/// 3,607 copies in the card's memory (`E:\vt\steps-8-1.log`: "3462 copies
+/// 1261 MB"), 637 ranges shaders are declared to write a frame ("shader-
+/// written ranges: 637 steps"), and the ranges a frame sends up — 7,346 with
+/// the default 32-byte gap a send joins over, 97,853 with `VICTORY_SEND_GAP=0`.
+///
+/// `cargo test -p victory-gpu --features diagnostics copies_stage -- --ignored --nocapture`
+#[cfg(test)]
+mod copies_stage_bench {
+    use super::Step;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    /// The copies in the card's memory a heavy frame has.
+    const COPIES: usize = 3_500;
+    /// A frame's bytes sent up, and the average range of them.
+    const BYTES: usize = 42 << 20;
+    const RANGE: usize = 451;
+    /// The ranges shaders are declared to write a frame: `copystat`'s
+    /// "shader-written ranges: 637 steps" (`E:\vt\steps-8-1.log`).
+    const DECLARED: usize = 637;
+
+    /// The ranges of `ranges` over `copies` copies, each named `repeats`
+    /// times: what a copy's declared ranges look like where a dispatch
+    /// declares the same range again (`shadow.rs:3106`: "Dispatches declare
+    /// the same ranges thousands of times").
+    fn ranges(copies: usize, ranges: usize, repeats: usize) -> Vec<Vec<(usize, usize)>> {
+        let mut out = vec![Vec::new(); copies];
+        for i in 0..ranges {
+            out[i % copies].push((i * 64, i * 64 + RANGE));
+        }
+        for list in &mut out {
+            let once = list.clone();
+            for _ in 1..repeats {
+                list.extend(once.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// The best of `rounds` runs: the machine is shared, and what a shape
+    /// costs is the least it took, not what a neighbour's work made it.
+    fn best(rounds: usize, mut run: impl FnMut() -> f64) -> f64 {
+        (0..rounds).map(|_| run()).fold(f64::INFINITY, f64::min)
+    }
+
+    /// As `Shadow::writing` (shadow.rs:3094) is called per range: a lock of
+    /// the copy's `pending`, the linear `contains` (`shadow.rs:3106`), and a
+    /// push. Without the relay there is one lock, with it two
+    /// (`shadow.rs:3103`). The work of one run, with what it took.
+    fn a_lock_a_range_once(per_copy: &[Vec<(usize, usize)>], relay: bool) -> (f64, u64, u64) {
+        let pending: Vec<Mutex<Vec<(usize, usize)>>> = per_copy.iter().map(|_| Mutex::new(Vec::new())).collect();
+        let flights: Vec<Mutex<Vec<(usize, usize)>>> = per_copy.iter().map(|_| Mutex::new(Vec::new())).collect();
+        let total: usize = per_copy.iter().map(Vec::len).sum();
+        let (mut locks, mut compared) = (0u64, 0u64);
+        let began = Instant::now();
+        for (copy, ranges) in per_copy.iter().enumerate() {
+            for &range in ranges {
+                let mut held = pending[copy].lock().unwrap_or_else(|e| e.into_inner());
+                locks += 1;
+                if relay {
+                    flights[copy].lock().unwrap_or_else(|e| e.into_inner()).push(range);
+                    locks += 1;
+                }
+                let mut found = false;
+                for &was in held.iter() {
+                    compared += 1;
+                    if was == range {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    held.push(range);
+                }
+            }
+        }
+        let ns = began.elapsed().as_nanos() as f64 / total.max(1) as f64;
+        (ns, locks, compared)
+    }
+
+    /// [`a_lock_a_range_once`], the best of three runs.
+    fn a_lock_a_range(per_copy: &[Vec<(usize, usize)>], relay: bool) -> (f64, u64, u64) {
+        let mut best = (f64::INFINITY, 0, 0);
+        for _ in 0..3 {
+            let ran = a_lock_a_range_once(per_copy, relay);
+            if ran.0 < best.0 {
+                best = ran;
+            }
+        }
+        best
+    }
+
+    /// What one lock and one traversal a copy would cost instead: the copy's
+    /// ranges in order, deduplicated, and the union with what it holds taken
+    /// by one merge (`pending` stays in order, as a `contains` needs).
+    fn one_lock_a_copy_once(per_copy: &[Vec<(usize, usize)>]) -> (f64, u64, u64) {
+        let pending: Vec<Mutex<Vec<(usize, usize)>>> = per_copy.iter().map(|_| Mutex::new(Vec::new())).collect();
+        let total: usize = per_copy.iter().map(Vec::len).sum();
+        let (mut locks, mut compared) = (0u64, 0u64);
+        let began = Instant::now();
+        for (copy, ranges) in per_copy.iter().enumerate() {
+            let mut fresh = ranges.clone();
+            fresh.sort_unstable();
+            fresh.dedup();
+            let mut held = pending[copy].lock().unwrap_or_else(|e| e.into_inner());
+            locks += 1;
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(held.len() + fresh.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < held.len() || j < fresh.len() {
+                compared += 1;
+                match (held.get(i), fresh.get(j)) {
+                    (Some(a), Some(b)) if a <= b => {
+                        if a == b {
+                            j += 1;
+                        }
+                        merged.push(*a);
+                        i += 1;
+                    }
+                    (Some(a), None) => {
+                        merged.push(*a);
+                        i += 1;
+                    }
+                    _ => {
+                        merged.push(fresh[j]);
+                        j += 1;
+                    }
+                }
+            }
+            *held = merged;
+        }
+        let ns = began.elapsed().as_nanos() as f64 / total.max(1) as f64;
+        (ns, locks, compared)
+    }
+
+    /// [`one_lock_a_copy_once`], the best of three runs.
+    fn one_lock_a_copy(per_copy: &[Vec<(usize, usize)>]) -> (f64, u64, u64) {
+        let mut best = (f64::INFINITY, 0, 0);
+        for _ in 0..3 {
+            let ran = one_lock_a_copy_once(per_copy);
+            if ran.0 < best.0 {
+                best = ran;
+            }
+        }
+        best
+    }
+
+    /// `bytes` moved in runs of `run` bytes, as the bytes a frame sends up are
+    /// moved into the memory of the submission's own (`send::take`'s
+    /// `copy_all`, shadow.rs:720), from one buffer into another. The pages are
+    /// touched first: their faults are not what is measured, and the best of
+    /// five rounds is taken.
+    fn bytes_in_runs(bytes: usize, run: usize) -> f64 {
+        let src = vec![1u8; bytes];
+        let mut dst = vec![0u8; bytes];
+        dst.fill(2);
+        std::hint::black_box((&src, &dst));
+        best(5, || {
+            let began = Instant::now();
+            let mut at = 0;
+            while at < bytes {
+                let n = run.min(bytes - at);
+                // SAFETY: two buffers of `bytes`, the run inside them.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().add(at), dst.as_mut_ptr().add(at), n) };
+                at += n;
+            }
+            std::hint::black_box(&dst);
+            began.elapsed().as_secs_f64() * 1000.0
+        })
+    }
+
+    /// As `Shadow::placed_copy` (shadow.rs:4243) per placed range: the copy's
+    /// `merging` taken alone (`RwLock::write`, shadow.rs:4249), the bytes
+    /// copied, and the range noted (`changed`: another lock when a snapshot is
+    /// kept).
+    fn placed_copies(items: usize) -> f64 {
+        let merging: Vec<std::sync::RwLock<()>> = (0..items.div_ceil(64)).map(|_| std::sync::RwLock::new(())).collect();
+        let kept = AtomicU64::new(0);
+        let src = vec![7u8; RANGE];
+        let mut dst = vec![0u8; items * RANGE];
+        best(3, || {
+            let began = Instant::now();
+            for i in 0..items {
+                let _merging = merging[i % merging.len()].write().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: inside the buffer, which holds `items` runs.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(i * RANGE), RANGE) };
+                kept.fetch_add(1, Ordering::Relaxed);
+            }
+            std::hint::black_box(&dst);
+            began.elapsed().as_secs_f64() * 1000.0
+        })
+    }
+
+    /// As `declared_writes` (host.rs:3897) walks every step of every list a
+    /// submission has: a match a step, and for the steps that declare a range
+    /// a hash set insert and a `Vec` push. (The steps that declare one hold a
+    /// copy, which a test has none of: `declaring` of them pay that part.)
+    fn walk_steps(steps: usize, declaring: usize) -> f64 {
+        use std::collections::{HashMap, HashSet};
+        use std::hash::BuildHasherDefault;
+        let list: Vec<Step> = (0..steps)
+            .map(|i| match i % 3 {
+                0 => Step::Copy(i * 64, i * 64 + 4096, 64),
+                1 => Step::Fill(i * 64, i * 64 + 4096, 256, None),
+                _ => Step::Copy(i * 64, i * 64 + 4096, 16),
+            })
+            .collect();
+        let rounds = 20;
+        let began = Instant::now();
+        let mut found = 0usize;
+        for _ in 0..rounds {
+            let mut back: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+            let mut places: HashMap<usize, usize, BuildHasherDefault<super::AddressHash>> = HashMap::default();
+            let mut seen: HashSet<(usize, usize, usize), BuildHasherDefault<super::AddressHash>> = HashSet::default();
+            for (i, step) in list.iter().enumerate() {
+                // What the walk does with a step that is not a declared write.
+                let _ = match step {
+                    Step::Copy(dst, src, len) => (*dst, *src, *len),
+                    Step::Fill(dst, src, len, _) => (*dst, *src, *len),
+                    _ => (0, 0, 0),
+                };
+                if i < declaring {
+                    let key = (i, i * 64, 64);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let at = *places.entry(i).or_insert_with(|| {
+                        back.push((i, Vec::new()));
+                        back.len() - 1
+                    });
+                    back[at].1.push((key.1, key.1 + key.2));
+                }
+            }
+            found += back.len() + seen.len();
+        }
+        std::hint::black_box(found);
+        began.elapsed().as_secs_f64() * 1000.0 / rounds as f64
+    }
+
+    /// As `crate::shadow::card_dirty` (shadow.rs:625) walks every copy in the
+    /// card's memory a submission: the list's lock, the copy's `touched`, its
+    /// dirty ranges taken, then `joined_over`'s sort and merge
+    /// (shadow.rs:771).
+    fn the_copies_walked(per_copy: &[Vec<(usize, usize)>]) -> f64 {
+        let dirty: Vec<Mutex<Vec<(usize, usize)>>> = per_copy.iter().map(|r| Mutex::new(r.clone())).collect();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        best(3, || {
+            // What the last run took out, back: a submission's walk sees them.
+            for (cell, ranges) in dirty.iter().zip(per_copy) {
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) = ranges.clone();
+            }
+            let began = Instant::now();
+            for cell in &dirty {
+                let mut ranges = {
+                    let mut held = cell.lock().unwrap_or_else(|e| e.into_inner());
+                    std::mem::take(&mut *held)
+                };
+                ranges.sort();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                for (from, to) in ranges {
+                    match merged.last_mut() {
+                        Some(last) if from <= last.1.saturating_add(32) => last.1 = last.1.max(to),
+                        _ => merged.push((from, to)),
+                    }
+                }
+                out.extend(merged);
+            }
+            let took = began.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(&out);
+            out.clear();
+            took
+        })
+    }
+
+    /// The bookkeeping, per range and per frame, against the bytes it moves.
+    #[test]
+    #[ignore]
+    fn copies_stage() {
+        println!("what a copy's ranges cost, by the shape of the stage's work (ns a range, ms a frame)");
+        // (Copy, ranges a frame, times each range is named again.)
+        for (copies, ranges_, repeats) in [
+            (COPIES, 97_853, 1), // `VICTORY_SEND_GAP=0`: no range joined
+            (COPIES, 97_853, 3), // the same, with a dispatch naming ranges again
+            (COPIES, 7_346, 1),  // the default 32-byte gap
+            (COPIES, DECLARED, 1), // what shaders are declared to write
+            (1, 7_024, 1),       // all of one heap's declared ranges in one copy
+        ] {
+            let per_copy = ranges(copies, ranges_, repeats);
+            let total: usize = per_copy.iter().map(Vec::len).sum();
+            let (a, locks_a, compared_a) = a_lock_a_range(&per_copy, false);
+            let (a_relay, _, _) = a_lock_a_range(&per_copy, true);
+            let (b, locks_b, compared_b) = one_lock_a_copy(&per_copy);
+            println!(
+                "  {copies:>5} copies, {total:>7} ranges ({:.1} a copy, {repeats} each): \
+                 (a) {a:>7.2} ns ({:>6.2} ms a frame, {locks_a} locks, {compared_a} compared) · \
+                 (a, relay) {a_relay:>7.2} ns ({:>6.2} ms) · \
+                 (b) {b:>7.2} ns ({:>5.2} ms, {locks_b} locks, {compared_b} compared) · \
+                 saved {:.2} ms a frame",
+                total as f64 / copies as f64,
+                a * total as f64 / 1e6,
+                a_relay * total as f64 / 1e6,
+                b * total as f64 / 1e6,
+                (a - b) * total as f64 / 1e6,
+            );
+        }
+
+        // The bytes: the same 42 MB, in the runs a frame's sends come as.
+        println!("\nthe bytes a frame sends up, moved at the sizes the sends have (against the floor)");
+        for (label, run) in [
+            ("one run", BYTES),
+            ("7,346 ranges of 5.7 KiB", BYTES / 7_346),
+            ("97,853 ranges of 451", RANGE),
+            ("1,000 ranges of 42 KiB", BYTES / 1_000),
+        ] {
+            let calls = BYTES / run;
+            let ms = bytes_in_runs(BYTES, run);
+            println!(
+                "  {label:<24} {ms:>7.3} ms ({:>5.1} GB/s, {calls:>6} calls, {:>5.1} ns a call)",
+                (BYTES as f64 / (ms / 1000.0)) / 1e9,
+                ms * 1e6 / calls as f64,
+            );
+        }
+
+        // One placed copy each: a lock of its own, its bytes, its note.
+        println!("\nplaced copies taken one at a time (shadow.rs:4243)");
+        for items in [2_000usize, 20_000] {
+            let ms = placed_copies(items);
+            println!("  {items:>6} placed: {ms:>6.2} ms a frame ({:>5.1} ns each)", ms * 1e6 / items as f64);
+        }
+
+        // Every copy in the card's memory walked a submission.
+        println!("\nthe copies in the card's memory, walked a submission (shadow.rs:625)");
+        for (copies, ranges_) in [(COPIES, 7_346usize), (COPIES, 97_853), (700, 7_346)] {
+            let per_copy = ranges(copies, ranges_, 1);
+            let ms = the_copies_walked(&per_copy);
+            println!(
+                "  {copies:>5} copies, {ranges_} ranges: {ms:>6.2} ms a submission ({:>5.1} ns a copy) \
+                 -- {:.1} ms a frame at the 6 submissions `bench-baseline-1.log` has",
+                ms * 1e6 / copies as f64,
+                ms * 6.0
+            );
+        }
+
+        // The steps of every list walked for the declared writes: a frame has
+        // 13,822 copies, 19,623 refreshes, 381 runs and 637 declared ranges
+        // (`E:\vt\steps-8-1.log`, "copies per frame" and "shader-written
+        // ranges").
+        println!("\nthe steps of a frame's lists walked (host.rs:3897)");
+        for (steps, declaring) in [(34_500usize, 637usize), (34_500, 0), (100_000, 637)] {
+            let ms = walk_steps(steps, declaring);
+            println!("  {steps:>6} steps, {declaring:>3} declaring: {ms:>6.3} ms a frame");
+        }
+        println!(
+            "\nthe floor under all of it (memcpy_floor_bench): 42 MB in one copy, 3.825 ms measured on this machine"
+        );
+    }
+}

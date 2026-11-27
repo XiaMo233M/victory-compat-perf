@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, flags};
+use super::shader::{Geometry, Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
@@ -78,6 +78,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Geometry: vertices one invocation emits (the stage record's
+    /// `GS_OP_EMIT` count). `None` for every other stage.
+    pub geometry: Option<u32>,
 }
 
 enum Stop {
@@ -131,6 +134,11 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+/// `s_sendmsg`'s message in its low nibble and the geometry operation above it
+/// (`sendmsg(MSG_GS, GS_OP_EMIT)` is `0x22`, `(MSG_GS, GS_OP_CUT)` `0x12`).
+const MSG_GS: u16 = 2;
+const GS_OP_CUT: u16 = 1;
+const GS_OP_EMIT: u16 = 2;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -298,7 +306,10 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
-    exports: HashMap<Site, &'a Export>,
+    exports: HashMap<Site, Vec<&'a Export>>,
+    /// A geometry body's vertices emitted so far: the vertex the record
+    /// writes must be filling, checked against each export (`io`'s ring).
+    gs_emitted: u32,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
@@ -375,6 +386,10 @@ struct Lower<'a> {
     balloting: HashSet<Value>,
     /// Block writing each value.
     def_block: HashMap<Value, usize>,
+    /// Lane-mask values the program reads as data that no ballot gives
+    /// (`mask_data_needs`): their scalar writes are the numbers they are, not
+    /// ballots of the lanes here.
+    mask_needs: HashSet<Value>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1217,6 +1232,95 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+/// Whether a ballot of the lane mask `lo` is the console's mask: the one
+/// [`Lower::mask_dword`] takes, and the one its refusal ([`MASK_ELSEWHERE`])
+/// says it cannot.
+///
+/// The structure pass's `active` holds the masks whose lanes are the ones that
+/// reach the block writing them (`EXEC`, and what is derived from it under a
+/// scalar condition): a ballot there holds exactly those lanes, so it is the
+/// mask. A mask that holds lanes outside EXEC where it is written (the
+/// complement of one, bits packed with a number) is the ballot of the lanes
+/// that are there — all of them, where two exchanging host waves know every
+/// lane runs that block.
+fn ballot_exact(
+    st: &Structured,
+    def_block: &HashMap<Value, usize>,
+    exchange: Option<&(u32, bool, Vec<bool>)>,
+    local: bool,
+    lo: Value,
+) -> bool {
+    st.active.contains(&lo)
+        || (!local
+            && exchange.is_some_and(|(_, _, all)| {
+                def_block
+                    .get(&lo)
+                    .is_none_or(|&b| all.get(b).copied().unwrap_or(false))
+            }))
+}
+
+/// The lane-mask values a program reads as data that no ballot gives
+/// ([`ballot_exact`]), closed over the mask sources of the scalar writes that
+/// make them ([`Lower::sop`] takes those writes as the numbers they are, where
+/// the console writes them).
+///
+/// A scalar write of a lane mask is one number for the whole wave — only the
+/// writes a lane makes are gated by EXEC — so a program that keeps masks and
+/// numbers in the same registers (`s_and_b32 s31, s27, 0x1fffff`,
+/// `s_or_b32 s35, s32, s31`, read at 0xae74 by
+/// `shadowmask:CS_TraceShadowRays_FullAdaptive`) reads that arithmetic back.
+///
+/// A mask whose ballot is exact is not one of them: that ballot and this
+/// arithmetic are the same number, so the mask keeps the ballot (and the wave
+/// operation with it), as every mask read as data did before any mask was
+/// computed here. A mask whose bits are only tested needs no number at all,
+/// and takes no ballot for one: it stays the Bools the structure pass made of
+/// it.
+fn mask_data_needs(
+    p: &Program,
+    st: &Structured,
+    def_block: &HashMap<Value, usize>,
+    exchange: Option<&(u32, bool, Vec<bool>)>,
+    local: bool,
+) -> HashSet<Value> {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let writes: HashMap<Value, &Inst> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .flat_map(|i| i.writes.iter().map(move |&(_, v)| (v, i)))
+        .collect();
+    let mut need = HashSet::new();
+    let mut stack: Vec<Value> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| reads_mask_as_data(st, i))
+        .flat_map(|i| i.reads.iter().filter_map(|&(_, v)| Some(v)))
+        .filter(|&v| is_mask(v))
+        .collect();
+    while let Some(v) = stack.pop() {
+        // Where a ballot gives the mask, that is where its use takes it from
+        // ([`Lower::mask_dword`]); the ballot asks for the lane bits of the
+        // masks it is made of, not for their numbers, so nothing below it is
+        // needed here.
+        let lo = st.highs.get(&v).copied().unwrap_or(v);
+        if ballot_exact(st, def_block, exchange, local, lo) {
+            continue;
+        }
+        if !need.insert(v) {
+            continue;
+        }
+        let Some(inst) = writes.get(&v) else { continue };
+        // Only a scalar write has a number; EXEC's own is the lanes' bits.
+        if !matches!(inst.fields, Fields::Sop { .. }) || inst.write(Reg::S(EXEC)).is_some() {
+            continue;
+        }
+        stack.extend(inst.reads.iter().map(|&(_, x)| x).filter(|&x| is_mask(x)));
+    }
+    need
+}
+
 /// The parameters packing 16-bit rows two per dword and where each lays
 /// its elements out: (first row, [(dword, register, column, columns)]).
 ///
@@ -1383,11 +1487,32 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
-fn unsupported(offset: usize, what: Why) -> Stop {
-    Stop::Fail(ShaderError::Unsupported { offset, what })
+/// The byte offset and dword count of each element a two-address LDS
+/// instruction reads or writes.
+///
+/// `offset0`/`offset1` are *dword* offsets, scaled by the element's size (and
+/// ×64 more for the strided forms): `ds_write2_b32 …, offset0:10 offset1:11`
+/// writes the dwords at bytes 40 and 44. The single-address form's one
+/// `offset` is a byte offset (`ds_read_b32 …, offset:8` reads byte 8, dword
+/// 2), so the byte form `offset0 | offset1 << 8` must not be used here: it
+/// would put a b32 pair's second element on the first one's second dword.
+pub(super) fn ds_pair_offsets(name: &str, offset0: u8, offset1: u8) -> [(u32, u32); 2] {
+    let width = match name.rsplit('_').next() {
+        Some("b64") => 2,
+        Some("b96") => 3,
+        Some("b128") => 4,
+        _ => 1,
+    };
+    let scale = 4 * width * if name.contains("st64") { 64 } else { 1 };
+    [
+        (u32::from(offset0) * scale, width),
+        (u32::from(offset1) * scale, width),
+    ]
 }
 
-impl<'a> Lower<'a> {
+fn unsupported(offset: usize, what: Why) -> Stop {
+    Stop::Fail(ShaderError::Unsupported { offset, what })
+}impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
@@ -1399,6 +1524,7 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        s.geometry = x.geometry.map(|max_vertices| Geometry { max_vertices });
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -1625,6 +1751,22 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // The block writing each value, and whether every lane runs it: what
+        // says where a lane mask's ballot is exact ([`ballot_exact`]).
+        let def_block: HashMap<Value, usize> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                    .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+            })
+            .collect();
+        let local = exchange.is_some() && LOCAL_WAVES.get();
+        let mask_needs = mask_data_needs(p, x.st, &def_block, exchange.as_ref(), local);
         Lower {
             s,
             x,
@@ -1661,7 +1803,14 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            exports: {
+                let mut m: HashMap<Site, Vec<&Export>> = HashMap::new();
+                for e in &x.io.exports {
+                    m.entry(e.site).or_default().push(e);
+                }
+                m
+            },
+            gs_emitted: 0,
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
@@ -1692,7 +1841,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
-            local: exchange.is_some() && LOCAL_WAVES.get(),
+            local,
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
@@ -1724,18 +1873,8 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            mask_needs,
+            def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -2464,7 +2603,11 @@ impl<'a> Lower<'a> {
 
     fn has_done_export(&self, b: usize) -> bool {
         (0..self.x.p.blocks[b].insts.len())
-            .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
+            .any(|i| {
+                self.exports
+                    .get(&(b, i))
+                    .is_some_and(|e| e.iter().any(|e| e.done))
+            })
     }
 
     /// Values of the program's input registers.
@@ -2574,6 +2717,12 @@ impl<'a> Lower<'a> {
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
             }
+            // The vertex stage's items and the ring record are the geometry
+            // interface (`io`'s `GsRing`); reading them as values is what the
+            // ring fold (`Lower::ds`) replaces.
+            Input::GsVertexOffsets => return Val::Missing("a geometry shader's vertex offsets"),
+            Input::GsSystem(_) => return Val::Missing("a geometry shader's system SGPR"),
+            Input::GsAttribute { .. } => return Val::Missing("a geometry shader's item read"),
             _ => return Val::Missing("a pixel system input"),
         };
         let free = self
@@ -2641,16 +2790,21 @@ impl<'a> Lower<'a> {
     }
 
     fn load_input(&mut self, id: usize, col: u8) -> Val {
+        self.load_input_at(id, col, 0)
+    }
+
+    /// [`Self::load_input`] of one vertex of a geometry shader's triangle.
+    fn load_input_at(&mut self, id: usize, col: u8, vertex: u32) -> Val {
         if self.s.inputs[id].half {
             // shortcut: 16-bit vertex inputs (the fetch routine's) are not
             // unpacked; pixel inputs are (`interp`).
             return Val::Missing("a 16-bit input");
         }
-        self.load_any_input(id, col)
+        self.load_any_input(id, col, vertex)
     }
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
-    fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+    fn load_any_input(&mut self, id: usize, col: u8, vertex: u32) -> Val {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -2669,12 +2823,15 @@ impl<'a> Lower<'a> {
             ".f32"
         };
         let entry = self.s.entry;
-        let args = [
-            self.s.m.i32(id as u32),
-            self.s.m.i32(0),
-            self.s.m.i8(col),
-            self.s.m.undef(self.s.t.i32),
-        ];
+        // The vertex of a geometry shader's triangle. Every other stage's
+        // `loadInput` takes `undef` there, and DXIL requires it: a defined
+        // operand is what the validator refuses ("Operand must be defined in
+        // target shader model", which means the opposite).
+        let vertex = match self.s.geometry {
+            Some(_) => self.s.m.i32(vertex),
+            None => self.s.m.undef(self.s.t.i32),
+        };
+        let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), vertex];
         let v = self.s.op(
             entry,
             &format!("loadInput{suffix}"),
@@ -2790,7 +2947,7 @@ impl<'a> Lower<'a> {
         e.row = None;
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
-        self.load_any_input(id, index + 1)
+        self.load_any_input(id, index + 1, 0)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -3049,16 +3206,23 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The title address (low dword, bits from 32 up) of the buffer view
-    /// whose descriptor the scalar load at `site` reads from the start of
-    /// a table entry, as the host tells it when it binds (`shader.rs`
-    /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
+    /// The title address (low dword, bits from 32 up) of the view whose
+    /// descriptor the scalar load at `site` reads, as the host tells it when
+    /// it binds: from user data for an entry of a table (`shader.rs`
+    /// `USER_VIEW_ADDRESS`), from the host's table by heap slot for one the
+    /// program picks from the view heap at an index it computes (`shader.rs`
+    /// `SLOT_VIEW_ADDRESS`); none for anything else. (The console's
     /// descriptor holds more in the second dword, the stride from bit 16
     /// up; code that takes the address masks those away.)
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
         use super::shader::USER_VIEW_ADDRESS;
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
+        // A descriptor picked from the view heap is at no table entry: the host keeps the
+        // address of every slot of the heap, one pair of dwords a slot.
+        if rp.root == RootType::ResourceHeap {
+            return self.heap_view_address(site).ok();
+        }
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
             return None;
         }
@@ -3080,6 +3244,45 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    /// The title address of the view the program picks from the view heap at
+    /// the index its descriptor load at `site` computes: dwords `2i` and
+    /// `2i + 1` of [`super::shader::SLOT_VIEW_ADDRESS`] at heap slot `i`,
+    /// clamped inside the table as [`Self::slot_word`] clamps it. (A slot the
+    /// host knows no address for reads 0, and a program then reads the
+    /// address 0 it is: the index is one the program computes, so no test at
+    /// translation time tells one from the other.)
+    fn heap_view_address(&mut self, site: Site) -> Result<(V, V), Why> {
+        use super::shader::{SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESS};
+        let c = self.cur;
+        let slot = self.heap_index(site, 0, false)?;
+        // Inside the table whatever the index (as `slot_word`: a lane that does not run
+        // computes one too).
+        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+        let h = self.s.root_srv_handle(SLOT_VIEW_ADDRESS);
+        let u = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let mask = self.s.m.i8(3);
+        // The slot's word pair at once: the low half and its bits from 32 up.
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, u, mask, align],
+        );
+        let x = self.s.m.extract(c, r, 0);
+        let lo = self.as_int(x);
+        let x = self.s.m.extract(c, r, 1);
+        let hi = self.as_int(x);
+        Ok((lo, hi))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -3496,19 +3699,20 @@ impl<'a> Lower<'a> {
     }
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
-    /// taken in the block that writes the mask (see [`MaskData`]).
+    /// taken in the block that writes the mask (see [`MaskData`]), where that
+    /// ballot is the mask ([`ballot_exact`]). A mask whose lanes are not the
+    /// ones that reach that block has no ballot ([`MASK_ELSEWHERE`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
         let (lo, high) = match self.x.st.highs.get(&v) {
             Some(&lo) => (lo, true),
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
-        // A mask that holds lanes outside EXEC where it is written (the complement of one,
-        // say) is the ballot of the lanes that are there: all of them, where two exchanging
-        // host waves know every lane runs that block.
-        let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
-        if !self.x.st.active.contains(&lo) && !whole {
+        if !ballot_exact(self.x.st, &self.def_block, self.exchange.as_ref(), self.local, lo) {
+            // (the lanes the mask holds that do not reach the writing block have no
+            // bit there: two exchanging host waves can only give the ballot where that
+            // block runs every lane, which the caller is told to arrange)
+            let made = self.def_block.get(&lo).copied();
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -4364,6 +4568,12 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        // A geometry body runs one invocation per primitive: the prologue
+        // sets EXEC from the group's primitive count, and every invocation
+        // the host starts has work to do, so nothing in the body is masked.
+        if self.s.geometry.is_some() {
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
@@ -4615,6 +4825,11 @@ impl<'a> Lower<'a> {
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
         // do not fit.
+        // The title's own maxima are already the lane count (128/128) where
+        // its signature is wide: 71 mesh programs declare 65 to 71
+        // components, which no maxima reachable here brings under 32 KiB
+        // (`mesh_output_bytes` has the measurements). Those stay refused by
+        // dxil.dll; nothing about the emitted code is wrong there.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
         let (outputs, prims) = (&self.s.outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
@@ -4888,6 +5103,29 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// `s_sendmsg`: a geometry body's `GS_OP_EMIT` appends the vertex the
+    /// export path just filled and `GS_OP_CUT` ends the strip. Every other
+    /// message (and every other stage's) binds nothing the host needs.
+    fn sendmsg(&mut self, imm: u16) -> Result<(), Why> {
+        if self.s.geometry.is_none() || imm & 0xF != MSG_GS {
+            return Ok(());
+        }
+        let stream = self.s.m.i8(0);
+        let c = self.cur;
+        let void = self.s.t.void;
+        match (imm >> 4) & 0xF {
+            GS_OP_EMIT => {
+                self.s.op(c, "emitStream", Attr::NoUnwind, void, 97, &[stream]);
+                self.gs_emitted += 1;
+            }
+            GS_OP_CUT => {
+                self.s.op(c, "cutStream", Attr::NoUnwind, void, 98, &[stream]);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -4997,6 +5235,62 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
         }
+        // A geometry body's LDS accesses are its interface: a read off one of
+        // the three vertices' items is that vertex's input (`loadInput`), and a
+        // write into the ring base is a record the export path stores. Neither
+        // touches LDS on the host.
+        if let Some(ring) = self.x.io.ring.clone() {
+            let at = match addr {
+                Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(*reg)),
+                _ => None,
+            };
+            if let Some(at) = at {
+                if name.starts_with("ds_write") && ring.base == Some(at) {
+                    return Ok(());
+                }
+                if name.starts_with("ds_read")
+                    && let Some(vertex) = ring.vertex_at(at)
+                {
+                    let reg = dst_reg.ok_or("an LDS read result")?;
+                    // A pair's offsets are dword units scaled by the element
+                    // size; a single address's offset is bytes.
+                    let w = match name.rsplit('_').next() {
+                        Some("b64") => 2,
+                        Some("b96") => 3,
+                        Some("b128") => 4,
+                        _ => 1,
+                    };
+                    let paired = name
+                        .split('_')
+                        .any(|t| t.starts_with("read2") || t.starts_with("read2st64"));
+                    let mut elements: Vec<(u32, u32)> = Vec::new();
+                    if paired {
+                        elements.push((u32::from(*offset0) * 4 * w, w));
+                        elements.push((u32::from(*offset1) * 4 * w, w));
+                    } else {
+                        elements.push((offset, w));
+                    }
+                    let mut n = 0u8;
+                    for (off, w) in elements {
+                        for k in 0..w {
+                            let dword = (off / 4 + k) as u8;
+                            let found = self.find_input(dword / 4, dword % 4);
+                            let x = match found {
+                                Some((id, col)) => self.load_input_at(id, col, u32::from(vertex)),
+                                None => Val::Missing("a geometry item component the signature lacks"),
+                            };
+                            let x = match x {
+                                Val::I32(v) => v,
+                                _ => self.s.m.i32(0),
+                            };
+                            self.write(inst, Reg::V(reg + n), x, None);
+                            n += 1;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
         }
@@ -5021,12 +5315,7 @@ impl<'a> Lower<'a> {
         // (byte offset, dwords) per element; read2/write2 scale their two
         // offsets by the element size (×64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
-            let w = width(n);
-            let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
-            vec![
-                (u32::from(*offset0) * scale, w),
-                (u32::from(*offset1) * scale, w),
-            ]
+            ds_pair_offsets(n, *offset0, *offset1).to_vec()
         };
         // Bytes and halves: the dword holding them, and their bit position
         // in it (naturally aligned, so they never straddle dwords).
@@ -5368,7 +5657,7 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
-            Fields::Sopp { .. } => Ok(()),
+            Fields::Sopp { imm, .. } => self.sendmsg(*imm),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
@@ -5385,7 +5674,15 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                // A geometry body's record writes are its exports.
+                let exported = if self.exports.contains_key(&(b, i)) {
+                    self.export(b, i)
+                } else {
+                    Ok(())
+                };
+                exported.and_then(|()| self.ds(inst, b, i))
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -5507,10 +5804,6 @@ impl<'a> Lower<'a> {
             })
     }
 
-    fn is_mask(&self, v: Option<Value>) -> bool {
-        v.is_some_and(|v| self.x.st.masks.contains_key(&v))
-    }
-
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -5522,7 +5815,18 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        // A write of EXEC has no number: which lanes run is only known as the
+        // lanes' own bits. A lane mask's write has one where the program reads
+        // that mask as data and no ballot gives it ([`mask_data_needs`]): the
+        // console's scalar write is one number for the whole wave, so packing
+        // bits of a mask with `s_and_b32`/`s_or_b32` gives back that
+        // arithmetic, not a ballot of the lanes still here. A mask a ballot
+        // gives ([`ballot_exact`]) keeps the ballot, and one only tested for
+        // its bits stays as it was: a program that reads no inexact mask takes
+        // no ballot for one.
+        if inst.write(Reg::S(EXEC)).is_some()
+            || lo.is_some_and(|lo| self.x.st.masks.contains_key(&lo) && !self.mask_needs.contains(&lo))
+        {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -6475,6 +6779,13 @@ impl<'a> Lower<'a> {
                     self.x.res.lane_copied.contains(&site)
                 );
             }
+            // A descriptor the code picks from the view heap by an index it computes and
+            // then reads the words of, for the address of the structure behind it (the
+            // title's `CS_TraceShadowRays`: the base of a BVH it reads title memory at, and
+            // an `image_bvh_intersect_ray` descriptor built from), is answered above from
+            // the host's table of addresses by slot (`heap_view_address`). What is left here
+            // is a load with no address the host tells, or one that is not a view at all:
+            // refused rather than given an address of 0, which reads the wrong structure.
             return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };
@@ -8586,7 +8897,19 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                // A geometry body keeps its lane masks in SGPRs, where the
+                // structure builder cannot follow them: the comparison that
+                // wrote the pair *is* the mask, and its lane bits are exact
+                // per lane. (Other stages keep the atom's EXEC-masked form,
+                // which is what a ballot of it means.)
+                let written = if self.s.geometry.is_some() {
+                    mask.and_then(|m| self.lane_bits.get(&m).copied())
+                } else {
+                    None
+                };
+                let cond = match written {
+                    Some(bits) => bits,
+                    None => match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
@@ -8615,6 +8938,7 @@ impl<'a> Lower<'a> {
                         self.lane_bit(c, lo, hi)
                     }
                     None => return Err(UNTRACKED),
+                    },
                 };
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -10649,7 +10973,7 @@ impl<'a> Lower<'a> {
         }
         e.interp = mode;
         let Eval::Weights { p0, i, j } = eval else {
-            return match self.load_any_input(id, col) {
+            return match self.load_any_input(id, col, 0) {
                 Val::I32(x) => Ok(x),
                 _ => Err("an input"),
             };
@@ -11132,6 +11456,13 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
+                // A level query reads only the coordinates the size divides: the
+                // array slice `cs` may hold past them is out of bounds there, and
+                // DXIL wants an `undef` in its place ("out of bound coord must be
+                // undef"), as dxc emits for an arrayed texture's level query.
+                for slot in cs.iter_mut().skip(spatial) {
+                    *slot = fu;
+                }
                 // The clamped then the unclamped level of detail.
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
@@ -12103,12 +12434,28 @@ impl<'a> Lower<'a> {
     }
 
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
-        let e = *self
+        // A record write of a geometry body exports two dwords of one vertex,
+        // so a site may carry more than one export.
+        let list: Vec<&'a Export> = self
             .exports
             .get(&(b, i))
-            .ok_or("an export I/O raising did not see")?;
+            .ok_or("an export I/O raising did not see")?
+            .clone();
+        for e in list {
+            self.export_one(b, i, e)?;
+        }
+        Ok(())
+    }
+
+    fn export_one(&mut self, b: usize, i: usize, e: &'a Export) -> Result<(), Why> {
         if e.compressed {
             return Err("a compressed export");
+        }
+        // A geometry body's records: `storeOutput` writes the vertex being
+        // filled, and `emitStream` (at each `GS_OP_EMIT`) appends it, so the
+        // exports must arrive in the order the body writes its vertices.
+        if self.s.geometry.is_some() && u32::from(e.vertex) != self.gs_emitted {
+            return Err("a geometry record out of vertex order");
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
@@ -12750,11 +13097,13 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lower, Lowered, Numeric, Parts, buffer_format, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
+    use crate::ir::{Reg, Value};
     use crate::{io, ir, resource, structure};
+    use std::collections::HashMap;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -12909,6 +13258,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
         .map(|_| ())
     }
@@ -12959,6 +13309,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         })
     }
 
@@ -13011,6 +13362,171 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    /// The mask value `code` writes to SGPR `s`, and the program's parts.
+    fn mask_write(
+        words: &[u32],
+        s: u8,
+    ) -> (
+        NativeProgram,
+        ir::Program,
+        structure::Structured,
+        io::Io,
+        resource::Resources,
+        Value,
+    ) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mask = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| i.write(Reg::S(s)))
+            .expect("the mask's write");
+        (native, p, st, io, res, mask)
+    }
+
+    /// [`mask_write`]'s program lowered, and whether the mask's scalar write is
+    /// taken as the number it is (`Lower::mask_needs`) rather than refused so
+    /// that its use takes the mask's ballot.
+    fn mask_lowered(
+        native: &NativeProgram,
+        p: &ir::Program,
+        st: &structure::Structured,
+        io: &io::Io,
+        res: &resource::Resources,
+        mask: Value,
+    ) -> (bool, Result<Lowered, crate::ShaderError>) {
+        let parts = Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            geometry: None,
+        };
+        let bad = HashMap::new();
+        let computed = Lower::new(&parts, &bad).mask_needs.contains(&mask);
+        (computed, lower(&parts))
+    }
+
+    /// A lane mask read as data whose ballot is exact keeps that ballot: its
+    /// scalar write is refused (`LANE_MASK`) and its use takes the ballot of
+    /// the mask's lanes (`mask_dword`), which is the number the console's
+    /// arithmetic gives anyway. Computing the number here instead moves the
+    /// DXIL of every program that reads such a mask — 865 compute programs of
+    /// the title's, all of whose ballots were already the mask.
+    #[test]
+    fn a_mask_read_as_data_with_an_exact_ballot_keeps_the_ballot() {
+        // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0;
+        // v_cmp_gt_u32 vcc_lo, 16, v0 (the mask: lanes below 16);
+        // s_mov_b32 s20, vcc_lo; v_mov_b32 v1, s20 (the mask as a number, at
+        // the top of the program); buffer_store_dword v1, v3, s[8:11], 0;
+        // s_endpgm
+        let words = [
+            0xBE81_0380u32,
+            0xF408_0200,
+            0xFA00_0000,
+            0x7D88_0090,
+            0xBE94_036A,
+            0x7E02_0214,
+            0xE070_1000,
+            0x8002_0103,
+            S_ENDPGM,
+        ];
+        let (native, p, st, io, res, mask) = mask_write(&words, 20);
+        // Every lane that holds a bit of the mask reaches the block that
+        // writes it (`EXEC` there is all lanes): a ballot of it is the mask.
+        assert!(st.active.contains(&mask), "a mask whose ballot is exact");
+        let (computed, out) = mask_lowered(&native, &p, &st, &io, &res, mask);
+        assert!(!computed, "the ballot gives this mask: no number is computed for it");
+        let out = out.expect("a mask whose ballot is exact emits");
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path() {
+            let mut v = crate::emit::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).expect("DXIL validation failed");
+        }
+        assert!(out.dxil.len() > 4);
+    }
+
+    /// A lane mask packed with a number inside a narrower lane region is read
+    /// as the arithmetic the console writes: the mask holds lanes that do not
+    /// reach the block that writes it, so no ballot there is it
+    /// ([`MASK_ELSEWHERE`]), and its scalar write has to be the number
+    /// (`Lower::mask_needs`). `CS_TraceShadowRays_FullAdaptive` keeps lane
+    /// masks and node numbers in the same registers (`s_or_b32 s35, s32, s31`
+    /// at 0x9c84, read at 0xae74) and stopped at the ballot without this.
+    #[test]
+    fn a_mask_no_ballot_gives_is_computed_as_its_number() {
+        // s_mov_b32 s1, 0; s_load_dwordx4 s[8:11], s[0:1], 0;
+        // v_cmp_gt_u32 vcc_lo, 16, v0 (the mask: lanes below 16);
+        // s_mov_b32 s20, vcc_lo; v_cmp_gt_u32 vcc_lo, 8, v0 (the region: lanes
+        // below 8); s_and_saveexec_b32 s21, vcc_lo;
+        // s_and_b32 s23, s20, 0x1fffff (the mask, packed with a number, where
+        // lanes 8-15 do not run); v_mov_b32 v1, s23 (the mask as a number);
+        // buffer_store_dword v1, v3, s[8:11], 0; s_endpgm
+        let words = [
+            0xBE81_0380u32,
+            0xF408_0200,
+            0xFA00_0000,
+            0x7D88_0090,
+            0xBE94_036A,
+            0x7D88_0088,
+            0xBE95_3C6A,
+            0x8717_FF14,
+            0x001F_FFFF,
+            0x7E02_0217,
+            0xE070_1000,
+            0x8002_0103,
+            S_ENDPGM,
+        ];
+        let (native, p, st, io, res, mask) = mask_write(&words, 23);
+        assert!(!st.active.contains(&mask), "a mask holding lanes that are elsewhere");
+        let (computed, out) = mask_lowered(&native, &p, &st, &io, &res, mask);
+        assert!(computed, "no ballot gives this mask: its number is computed");
+        let out = out.expect("a mask no ballot gives still emits");
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path() {
+            let mut v = crate::emit::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut out.dxil.clone()).expect("DXIL validation failed");
+        }
+        assert!(out.dxil.len() > 4);
     }
 
     #[test]
@@ -13129,6 +13645,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            geometry: None,
         }).unwrap();
 
         let container =

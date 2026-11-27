@@ -1,3 +1,19 @@
+## Scope of this repository
+
+This is a **source-only** repository for performance work on a GPL-3.0 Xbox-to-PC
+compatibility layer. It contains the layer's Rust source, its tests, its
+device-free benchmarks, and the measurements behind each change.
+
+It deliberately contains **no game assets, no game code, and no launcher
+scripts**. To run anything you supply your own copy of the software it targets;
+nothing here can be used to obtain it.
+
+Upstream: the layer this works on is a fork of **fxceless/victory-fork**
+(GPL-3.0-or-later), whose ideas several comments attribute by commit hash.
+The Windows build this checkout descends from is distributed by **codec-d/cool_fox**.
+Licensed GPL-3.0-or-later, see [LICENSE](LICENSE).
+
+---
 # VIctory on an RX 7900 XTX
 
 ## Run the codec_d Windows build

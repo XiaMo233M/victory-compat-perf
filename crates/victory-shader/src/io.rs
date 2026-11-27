@@ -70,6 +70,16 @@ pub enum Input {
     MeshGroup,
     /// Mesh: s3, the wave's index in the group in bits 24-27.
     MergedWaveInfo,
+    /// Geometry: `v0` (vertex 0's item offset in its low 16 bits, vertex 1's
+    /// in the high) and `v1` (vertex 2's), each `(dword index) << 2` in the
+    /// LDS ring the vertex stage wrote.
+    GsVertexOffsets,
+    /// Geometry: one of the eight system SGPRs a merged stage starts with.
+    GsSystem(u8),
+    /// Geometry: a value a body loaded from a vertex's LDS item, the
+    /// interface the vertex stage and this one share: the item's register
+    /// (`row`, a row of `ISG1`), the channel, and which vertex (0-2).
+    GsAttribute { row: u8, channel: u8, vertex: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +186,8 @@ pub struct Export {
     pub values: [Option<Value>; 4],
     /// Two f16 values per dword.
     pub compressed: bool,
+    /// Geometry: which of the three vertices emitted the record (0 elsewhere).
+    pub vertex: u8,
     /// The program's last export (for pixels: kills the lanes not in EXEC).
     pub done: bool,
 }
@@ -190,6 +202,13 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// Geometry: vertices one invocation emits, and whether a cut ends the
+    /// strip after them.
+    pub vertices: u32,
+    pub cut: bool,
+    /// Geometry: the LDS ring the body reads its vertices from and writes its
+    /// records into ([`GsRing`]); `lower` folds both.
+    pub(crate) ring: Option<GsRing>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -302,6 +321,19 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             (loaded, &[][..], &ms.outputs[..])
         }
+        // Geometry: the three vertices' item offsets in `v0`/`v1`, and the
+        // system SGPRs a merged stage starts with (s3 bits 8-15: how many
+        // primitives the group holds). The values themselves arrive through
+        // LDS (`GsRing`, below) and leave through the ring record, so no
+        // parameter exports are read from stage data.
+        (StageIo::Gs(_), HwStage::Gs) => {
+            let mut loaded = vec![
+                (Reg::V(0), Input::GsVertexOffsets),
+                (Reg::V(1), Input::GsVertexOffsets),
+            ];
+            loaded.extend((0..8u8).map(|s| (Reg::S(s), Input::GsSystem(s))));
+            (loaded, &[][..], &[][..])
+        }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
     let inputs: Vec<(Value, Input)> = p
@@ -338,8 +370,24 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
             _ => None,
         },
+        vertices: match &native.io {
+            StageIo::Gs(gs) => gs.vertices,
+            _ => 0,
+        },
+        cut: match &native.io {
+            StageIo::Gs(gs) => gs.cut,
+            _ => false,
+        },
+        ring: None,
         ..Io::default()
     };
+    // A geometry body's LDS accesses are its interface: the reads are the
+    // vertex stage's items, the writes into the ring base are its outputs.
+    let ring = match (&native.io, native.stage) {
+        (StageIo::Gs(gs), HwStage::Gs) => GsRing::of(p, gs.vertices),
+        _ => None,
+    };
+    io.ring = ring.clone();
     let defs: std::collections::HashMap<Value, Site> = p
         .blocks
         .iter()
@@ -419,6 +467,12 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     }
                     _ => return Err(unsupported(at, "an interpolation form")),
                 },
+                // A geometry body's interface is in its LDS accesses.
+                Fields::Ds { .. } if ring.is_some() => {
+                    let ring = ring.as_ref().expect("guarded");
+                    ring.take(inst, site, &mut io)
+                        .map_err(|what| unsupported(at, what))?;
+                }
                 Fields::Exp {
                     target,
                     src,
@@ -456,6 +510,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         target,
                         values,
                         compressed: *compr,
+                        vertex: 0,
                         done: *done,
                     });
                 }
@@ -510,6 +565,208 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
     }
     Ok(io)
+}
+
+/// A geometry body's LDS ring, read off its code.
+///
+/// A console geometry body is one lane per primitive: it reads the three
+/// vertices' items out of the ring the vertex stage wrote (their offsets in
+/// `v0`'s low and high 16 bits and in `v1`, each `(dword index) << 2`), and
+/// writes its own three records at `lane * record + ring`, where `record` is
+/// the literal of a `v_mad_u32_u24`. `ds_read*` off an item carries the vertex
+/// stage's outputs and `ds_write2_b32` off the base fills a record, so the two
+/// together are the stage's interface. `ds_write2`'s `offset0`/`offset1` are
+/// dword offsets, `ds_read_b32`'s single `offset` bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GsRing {
+    /// Dwords one vertex's item holds (`record / 4 / vertices`).
+    pub vertex_dwords: u32,
+    /// Each vertex's item address, by vertex.
+    pub items: [Option<Value>; 3],
+    /// The record base.
+    pub base: Option<Value>,
+}
+
+impl GsRing {
+    /// The ring a body lays out, or `None` if its code shows none (then its
+    /// LDS accesses stay LDS).
+    pub(crate) fn of(p: &Program, vertices: u32) -> Option<GsRing> {
+        if vertices == 0 {
+            return None;
+        }
+        let mut defs: std::collections::HashMap<Value, &Inst> = Default::default();
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            for &(_, value) in &inst.writes {
+                defs.insert(value, inst);
+            }
+        }
+        let mut ring = GsRing {
+            vertex_dwords: 0,
+            items: [None; 3],
+            base: None,
+        };
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            // The record: `lane * record + ring`, the record a literal.
+            if inst.name() == "v_mad_u32_u24"
+                && let Fields::Valu(v) = &inst.fields
+                && let Some(Operand::Literal(record)) = v.src.first()
+                && *record > 0
+                && record % (4 * vertices) == 0
+            {
+                ring.vertex_dwords = record / 4 / vertices;
+                ring.base = inst.writes.first().map(|w| w.1);
+            }
+            if let Some((reg, high)) = vertex_of(p, &defs, inst, 4) {
+                let vertex: u8 = match (reg, high) {
+                    (0, false) => 0,
+                    (0, true) => 1,
+                    (1, false) => 2,
+                    _ => continue,
+                };
+                if let Some(w) = inst.writes.first() {
+                    ring.items[usize::from(vertex)] = Some(w.1);
+                }
+            }
+        }
+        (ring.base.is_some() && ring.items.iter().all(Option::is_some)).then_some(ring)
+    }
+
+    /// Which vertex's item `addr` is, if it is one.
+    pub(crate) fn vertex_at(&self, addr: Value) -> Option<u8> {
+        (0..3u8).find(|&k| self.items[usize::from(k)] == Some(addr))
+    }
+
+    /// Records what one LDS instruction says about the interface: the dwords
+    /// it reads off an item are inputs, those it writes into the base are
+    /// outputs of the vertex it lands in.
+    fn take(&self, inst: &Inst, site: Site, io: &mut Io) -> Result<(), &'static str> {
+        let Fields::Ds {
+            dst,
+            addr,
+            data,
+            offset0,
+            offset1,
+            gds,
+        } = &inst.fields
+        else {
+            return Ok(());
+        };
+        // GDS and the strided (×64) forms address something else.
+        if *gds || inst.name().contains("st64") {
+            return Ok(());
+        }
+        let Some(Operand::Vector { reg, .. }) = addr else {
+            return Ok(());
+        };
+        let Some(addr) = inst.read(Reg::V(*reg)) else {
+            return Ok(());
+        };
+        let pair = data.len() == 2
+            || matches!(dst, Some(Operand::Vector { dwords, .. }) if *dwords == 2);
+        // A pair scales its two fields by the element size (four bytes for
+        // b32); a single address takes one offset in bytes.
+        let dword = |k: usize| -> u32 {
+            if pair {
+                u32::from(if k == 0 { *offset0 } else { *offset1 })
+            } else {
+                (u32::from(*offset0) | u32::from(*offset1) << 8) / 4
+            }
+        };
+        if let Some(Operand::Vector { reg, dwords }) = dst {
+            let Some(vertex) = self.vertex_at(addr) else {
+                return Ok(());
+            };
+            for k in 0..u32::from(*dwords) {
+                let Some(value) = inst.write(Reg::V(reg + k as u8)) else {
+                    continue;
+                };
+                let d = dword(k as usize);
+                io.inputs.push((
+                    value,
+                    Input::GsAttribute {
+                        row: (d / 4) as u8,
+                        channel: (d % 4) as u8,
+                        vertex,
+                    },
+                ));
+            }
+            return Ok(());
+        }
+        // A write into the record: one export per dword, for the vertex its
+        // dword lands in.
+        if self.base != Some(addr) {
+            return Ok(());
+        }
+        for (k, op) in data.iter().enumerate() {
+            let Operand::Vector { reg, .. } = op else {
+                continue;
+            };
+            let Some(value) = inst.read(Reg::V(*reg)) else {
+                continue;
+            };
+            let d = dword(k);
+            let vertex = d / self.vertex_dwords.max(1);
+            if vertex >= 3 {
+                return Err("a geometry record outside its three vertices");
+            }
+            let within = d % self.vertex_dwords.max(1);
+            let mut values: [Option<Value>; 4] = [None; 4];
+            values[(within % 4) as usize] = Some(value);
+            io.exports.push(Export {
+                site,
+                target: Target::Param {
+                    usage: Usage::Generic,
+                    row: (within / 4) as u8,
+                },
+                values,
+                compressed: false,
+                vertex: vertex as u8,
+                done: false,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The vertex an item-address computation started from: `v0` (low 16 bits,
+/// or high) or `v1`, through the shifts, masks and moves a body puts it
+/// through (`v_and_b32`, `v_lshlrev_b32` with an SDWA word select,
+/// `v_lshrrev_b32` by 16, `v_mov_b32`).
+fn vertex_of(
+    p: &Program,
+    defs: &std::collections::HashMap<Value, &Inst>,
+    inst: &Inst,
+    depth: u8,
+) -> Option<(u8, bool)> {
+    if depth == 0 {
+        return None;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    let (src, high) = match inst.name() {
+        "v_and_b32" | "v_mov_b32" => (
+            v.src.iter().find(|o| matches!(o, Operand::Vector { .. }))?,
+            false,
+        ),
+        "v_lshlrev_b32" => (v.src.get(1)?, v.sdwa.is_some_and(|s| s.src_sel[1] == 5)),
+        "v_lshrrev_b32" => (
+            v.src.get(1)?,
+            matches!(v.src.first(), Some(Operand::Literal(16))),
+        ),
+        _ => return None,
+    };
+    let Operand::Vector { reg, .. } = src else {
+        return None;
+    };
+    let value = inst.read(Reg::V(*reg))?;
+    if p.inputs
+        .iter()
+        .any(|(r, entry)| *r == Reg::V(*reg) && *entry == value)
+    {
+        return Some((*reg, high));
+    }
+    vertex_of(p, defs, defs.get(&value)?, depth - 1)
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.

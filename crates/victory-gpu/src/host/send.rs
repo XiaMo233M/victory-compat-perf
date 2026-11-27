@@ -41,6 +41,52 @@ pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
     own() && short(at, len)
 }
 
+/// The run of changed bytes a copy in the card's memory sends up comes as
+/// thousands of pieces of a few hundred bytes (`crate::shadow::joined` joins
+/// those that touch): a frame's 42.1 MB went up in 97,853 of them, 451 bytes
+/// each, and each is walked where they are taken, copied or recorded. Pieces
+/// that lie this many bytes apart are sent as one: the bytes between them go
+/// up too, which is what the bound costs (at most this many bytes for each
+/// join it makes) and why it is small.
+///
+/// `VICTORY_SEND_GAP=0`: as before, pieces that touch only. `=256`: the
+/// other trade (see [`SHORT`] for the other cost it is weighed against).
+const SEND_GAP: usize = 32;
+
+/// [`SEND_GAP`], read once.
+pub(crate) fn send_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| gap_from(std::env::var("VICTORY_SEND_GAP").ok().as_deref()))
+}
+
+fn gap_from(setting: Option<&str>) -> usize {
+    match setting {
+        Some(v) => v.trim().parse().unwrap_or(SEND_GAP),
+        None => SEND_GAP,
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{SEND_GAP, SHORT, gap_from};
+
+    /// The bound is 32 bytes, and it is the same trade that puts runs of up
+    /// to 256 bytes in pairs instead of a copy each: a merge adds at most its
+    /// gap in bytes, and takes one piece of work (and one walk of the list it
+    /// is in) away.
+    #[test]
+    fn the_gap_sent_up_over_is_32_bytes_and_may_be_set() {
+        assert_eq!(SEND_GAP, 32);
+        assert_eq!(gap_from(None), 32);
+        assert_eq!(gap_from(Some("0")), 0);
+        assert_eq!(gap_from(Some("256")), 256);
+        assert_eq!(gap_from(Some("not a number")), 32);
+        // (The two bounds are separate: joining over a gap does not change
+        // where a run stops being taken as pairs.)
+        assert_eq!(SHORT, 256);
+    }
+}
+
 /// Whether the title's bytes that go in under flights' writes
 /// (`Shadow::merge_under_writes`) go in by whole words
 /// (`VICTORY_UNDER_WORDS=0`: by the bytes that changed, as before).

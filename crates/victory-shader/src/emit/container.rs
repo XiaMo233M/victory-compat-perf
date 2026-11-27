@@ -120,7 +120,28 @@ pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
-/// and primitive element, times the maxima rounded up to multiples of 32.
+/// and primitive element, times the maxima rounded up to multiples of 32
+/// (`vert_attr_bytes * ALIGN32(n_verts) + prim_attr_bytes * ALIGN32(n_prims)`
+/// in DirectX-Specs' `d3d/MeshShader.md`), component count and maxima as the
+/// shader declares them.
+///
+/// The 4 bytes do not shrink for a 16-bit element: dxc 1.8 (dxil.dll
+/// 1.8.2502.11) still refuses 68 components at 128 vertices 128 primitives
+/// with a genuine `half4` output signature (`-enable-16bit-types`, components
+/// `comp=6` in the container).
+///
+/// 71 of the title's mesh programs exceed the limit *as the console declares
+/// them*: 65 to 71 components at the maxima 128/128 give 33280 to 36352
+/// bytes, against the 32768 the console's own `PSV0` and `OSG1` describe.
+/// Every one of those 71 declares 16-bit elements, and charging 2 bytes for
+/// those alone brings all 71 under (28928 bytes at most), so the console's
+/// container is legal only to a toolchain that packs 16-bit attributes. This
+/// emitter cannot: it declares the title's 16-bit rows 32-bit (see
+/// `signature`), and declaring them `FLOAT16` instead would not help on the
+/// host's validator (above). Lowering the maxima is not an option either:
+/// one lane writes one vertex and one primitive, so they cannot go below the
+/// group's lane count without dropping output. Those 71 are therefore a
+/// property of the console's own declaration, not of this emitter's packing.
 pub(crate) fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
@@ -467,9 +488,9 @@ mod tests {
             wave_size: None,
         });
         recovered[1].interp = 2;
-        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        super::super::declared_interpolation(&psv, false, &mut recovered).unwrap();
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+        assert!(super::super::declared_interpolation(&psv[..psv.len() - 1], false, &mut recovered)
             .is_err());
     }
 

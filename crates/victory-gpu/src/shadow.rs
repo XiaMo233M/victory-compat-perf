@@ -53,6 +53,10 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// How many ranges are in pending, for [Shadow::writes_pending]: a
+    /// lazily read atomic instead of taking that lock, since a frame asks this
+    /// some 20,000 times and the answer is nearly always no.
+    pending_len: std::sync::atomic::AtomicUsize,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -605,9 +609,12 @@ impl SentRuns {
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
-/// last asked: each with the changed offsets, in order and joined where
-/// they touch. The ranges are taken: the caller copies them to the card's
-/// side (`Host::card_before`).
+/// last asked: each with the changed offsets, in order, joined where they
+/// touch and where they lie within [`crate::host::send_gap`] of each other
+/// ([`joined_over`]: a frame's changes come as 97,853 such ranges of 451
+/// bytes, 42.1 MB, and every one of them is walked, copied and recorded).
+/// The ranges are taken: the caller copies them to the card's side
+/// (`Host::card_before`).
 ///
 /// With [`relay`], `sent_as` is the number of the send that takes them
 /// (`crate::host`'s order of the queue): each range is noted with it, in
@@ -629,7 +636,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                // (Sent as one where they lie within the gap a send joins
+                // over: what the gap spans goes up too, and is noted as sent
+                // with the rest, which is what it is by then.)
+                let ranges = joined_over(std::mem::take(&mut *dirty), crate::host::send_gap());
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -744,14 +754,28 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+fn joined(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    joined_over(ranges, 0)
+}
+
+/// Ranges in order, those that overlap, touch, or lie at most `gap` bytes
+/// apart as one. The bytes in a gap go up with the rest, so `gap` bounds
+/// what a merge costs: at most `gap` bytes for each join, over the bytes that
+/// were to go anyway, and each join takes one range away from every walk of
+/// the list (`crate::host::card_before` copies one for each and hashes one
+/// for each).
+///
+/// `gap` is 0 where the ranges are not sent: the copy-back's own runs
+/// (`crate::shadow::put_changed` bounds its own, where it writes into title
+/// memory, which other threads may be writing too).
+fn joined_over(mut ranges: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
         match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            Some(last) if from <= last.1.saturating_add(gap) => last.1 = last.1.max(to),
             _ => out.push((from, to)),
         }
     }
@@ -821,7 +845,7 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_over, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -900,6 +924,37 @@ mod card_tests {
     fn ranges_join_where_they_touch() {
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    /// Ranges are joined over a gap of at most the bound asked for, and no
+    /// more: the bytes in a gap are sent up with the rest, so the bound is
+    /// what a merge may cost in traffic (at most the gap for each join).
+    #[test]
+    fn ranges_join_over_a_gap_of_no_more_than_the_bound() {
+        for gap in [0usize, 32, 256] {
+            // (A gap of exactly the bound joins; one byte more does not.)
+            assert_eq!(joined_over(vec![(0, 100), (100 + gap, 200)], gap), [(0, 200)], "gap {gap}");
+            assert_eq!(joined_over(vec![(0, 100), (101 + gap, 200)], gap), [(0, 100), (101 + gap, 200)], "gap {gap}");
+        }
+        // The bound is the one the copy in the card's memory sends over.
+        // (Pinned: a shell that sets it asks for another, and this says so
+        // only where it is not set.)
+        let gap = if std::env::var_os("VICTORY_SEND_GAP").is_none() {
+            assert_eq!(crate::host::send_gap(), 32);
+            32
+        } else {
+            crate::host::send_gap()
+        };
+        // What a merge adds: the gaps it spans, and nothing else.
+        let ranges = vec![(0, 451), (460, 911), (1200, 1651), (1660, 2111)];
+        let merged = joined_over(ranges.clone(), gap);
+        let grew = merged.iter().map(|r| r.1 - r.0).sum::<usize>() - ranges.iter().map(|r| r.1 - r.0).sum::<usize>();
+        if gap == 32 {
+            assert_eq!(merged, [(0, 911), (1200, 2111)]);
+            assert_eq!(grew, 9 + 9);
+        }
+        // (Nothing was left out of a merged range.)
+        assert_eq!(merged.iter().map(|r| r.1 - r.0).sum::<usize>() - grew, ranges.iter().map(|r| r.1 - r.0).sum::<usize>());
     }
 }
 
@@ -2977,6 +3032,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_len: std::sync::atomic::AtomicUsize::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3055,6 +3111,8 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_len.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+            debug_assert_eq!(self.pending_len.load(std::sync::atomic::Ordering::Relaxed), pending.len());
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3079,6 +3137,8 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+            self.pending_len.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+            debug_assert_eq!(self.pending_len.load(std::sync::atomic::Ordering::Relaxed), pending.len());
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3365,8 +3425,12 @@ impl Shadow {
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
+            self.pending_len.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+            debug_assert_eq!(self.pending_len.load(std::sync::atomic::Ordering::Relaxed), pending.len());
         } else {
             pending.retain(|r| !ranges.contains(r));
+            self.pending_len.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+            debug_assert_eq!(self.pending_len.load(std::sync::atomic::Ordering::Relaxed), pending.len());
         }
         if !pending.is_empty() || self.card.is_some() {
             return;
@@ -3425,7 +3489,7 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.pending_len.load(std::sync::atomic::Ordering::Relaxed) != 0
     }
 
     /// Whether one of those submissions may be writing in title memory
@@ -3731,17 +3795,49 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let entered = std::time::Instant::now();
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        let pending_hit =
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from);
+        #[cfg(feature = "diagnostics")]
+        let after_pending = std::time::Instant::now();
+        if pending_hit {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let after_copied = std::time::Instant::now();
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
-        if same {
-            use crate::copystat::{C, add};
-            add(C::Checked, (to - from) as u64);
-            add(C::Unchanged, (to - from) as u64);
+        {
+            use std::sync::atomic::AtomicU64;
+            // Which of the three parts of a check the time goes to: the
+            // `pending` lock, the `copied` lock, or the bit comparison
+            // ([`crate::watch::nothing_new`]). They have different fixes, so
+            // the split has to be measured rather than guessed.
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            static PENDING_NS: AtomicU64 = AtomicU64::new(0);
+            static COPIED_NS: AtomicU64 = AtomicU64::new(0);
+            static WATCH_NS: AtomicU64 = AtomicU64::new(0);
+            PENDING_NS.fetch_add(after_pending.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+            COPIED_NS.fetch_add(after_copied.duration_since(after_pending).as_nanos() as u64, Ordering::Relaxed);
+            WATCH_NS.fetch_add(after_copied.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % 250_000 == 0 {
+                tracing::info!(
+                    calls = n,
+                    pending_ns = PENDING_NS.swap(0, Ordering::Relaxed),
+                    copied_ns = COPIED_NS.swap(0, Ordering::Relaxed),
+                    watch_ns = WATCH_NS.swap(0, Ordering::Relaxed),
+                    "nothing_new per 250,000 checks: where the time goes (pending lock, copied lock, the bit comparison)"
+                );
+            }
+            if same {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
         }
         same
     }

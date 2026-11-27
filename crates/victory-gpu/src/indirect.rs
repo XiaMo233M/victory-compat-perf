@@ -2666,6 +2666,9 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// small record still runs.
     #[test]
     fn host_list_budget_starts_empty_at_each_submission() {
+        // The budget is read back through the pointer the CPU maps, which is
+        // where it lives only in the mapped mode.
+        crate::host::set_card_budget(Some(false));
         let Some(host) = super::host() else {
             return;
         };
@@ -2716,7 +2719,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     12,
                 );
             }
-            std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), small_ptr, 12);
+            // Its cost (33 groups x 64 = 2,112) exceeds what the records
+            // before it left (BUDGET - 2 x 67,107,840 = 2,048): the clamp
+            // skips a record that does not fit whole, so this one runs empty.
+            std::ptr::copy_nonoverlapping([33u32, 1, 1].as_ptr().cast::<u8>(), small_ptr, 12);
             std::ptr::write_bytes(hits_ptr, 0, 256);
         }
         // SAFETY: a live buffer.
@@ -2759,7 +2765,9 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         list.reset();
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-        assert_eq!(hits, 1, "the budget starts empty at the next submission");
+        // The budget starts empty at each submission: the record's 33 groups
+        // all run (`hits` counts groups, one a run).
+        assert_eq!(hits, 33, "the budget starts empty at the next submission");
     }
 
     /// Records the dispatch records `groups` (three words each, `step`
@@ -3149,13 +3157,25 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// executions is charged for each.
     #[test]
     fn warp_batch_charges_every_execution() {
+        // The budget is read back through the pointer the CPU maps, which is
+        // where it lives only in the mapped mode.
+        crate::host::set_card_budget(Some(false));
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
-        for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
+        // Each case: the executions that read a record (`times`), the records,
+        // how many of them fit (`filled`), and what the budget is charged.
+        // A record whose cost exceeds the whole budget takes nothing and so
+        // charges nothing (`filled` 0, spent 0), not the whole budget.
+        for (times, records, filled, want_spent) in [
+            (1u32, 3u64, 2usize, BUDGET),
+            (2, 1, 1, BUDGET),
+            (1, 1, 1, 1 << 26),
+            (3, 1, 0, 0),
+        ] {
             let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
             let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
             let (back, back_ptr, _) = warp.shared_buffer(1024);
@@ -3192,7 +3212,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            assert_eq!(spent, want_spent, "{times} times {records}");
         }
     }
 
