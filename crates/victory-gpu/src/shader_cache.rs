@@ -85,7 +85,19 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
-    *hash.finalize().as_bytes()
+    let out = *hash.finalize().as_bytes();
+    // The key a translation is stored under: printed once per process so a run
+    // that keeps missing the cache can be compared with the one that filled it.
+    tracing::info!(
+        build = %out.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>(),
+        view_heap = victory_shader::emit::view_heap_limit(),
+        raw_views = victory_shader::emit::raw_views(),
+        loop_limit = victory_shader::emit::loop_limit(),
+        group_sync = victory_shader::emit::group_sync(),
+        shader_opt = victory_shader::emit::shader_opt(),
+        "shader cache key"
+    );
+    out
 }
 
 /// What tells one set of translations from another ([`build`]).

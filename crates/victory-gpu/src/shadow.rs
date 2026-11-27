@@ -130,6 +130,13 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// This copy, for [`DIRTY`]: where its bytes change there is no `Arc` of
+    /// it at hand (a copy cannot hold one of itself).
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// Where this copy is in the order copies were made ([`CARDED`]):
+    /// [`card_dirty`] hands the copies that changed out in it, as walking
+    /// every copy did.
+    slot: AtomicU64,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -313,6 +320,21 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// The copies something was put into since [`card_dirty`] last took what
+/// they had ([`Shadow::card_changed_runs`]): the four a submission sends up,
+/// not the 3,500 copies there are. A copy is put in once until it is taken
+/// (`Card::touched`), and [`card_dirty`] hands them out in the order copies
+/// were made (`Card::slot`), which is the order walking every copy gave.
+///
+/// Locked after a copy's `Card::dirty` ([`Shadow::card_changed_runs`]) and
+/// let go before any is taken again ([`card_dirty`]): never the other way
+/// round.
+static DIRTY: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The place of the next copy in [`CARDED`]'s order: copies are made on the
+/// title's threads, and a copy's place is its (`Card::slot`).
+static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -331,7 +353,13 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = {
+        // (Copies that went are let go of here: nothing walks them all any
+        // more — `card_dirty` takes the ones that changed.)
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|w| w.strong_count() > 0);
+        carded.len() as u64
+    };
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -608,6 +636,25 @@ impl SentRuns {
     }
 }
 
+/// `shadow` is a copy in the card's memory ([`cards`]): it joins [`CARDED`]
+/// with the place copies are made in ([`NEXT_SLOT`]) and keeps a weak
+/// reference to itself, which is what [`Shadow::card_changed_runs`] puts in
+/// [`DIRTY`] for [`card_dirty`] to take.
+fn carded(shadow: &Arc<Shadow>) {
+    let Some(card) = &shadow.card else {
+        return;
+    };
+    let slot = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.push(Arc::downgrade(shadow));
+        // (Under the lock: the order copies are made in is the order a
+        // submission's sends go in.)
+        NEXT_SLOT.fetch_add(1, Ordering::Relaxed)
+    };
+    card.slot.store(slot, Ordering::Relaxed);
+    let _ = card.me.set(Arc::downgrade(shadow));
+}
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order, joined where they
 /// touch and where they lie within [`crate::host::send_gap`] of each other
@@ -616,6 +663,14 @@ impl SentRuns {
 /// The ranges are taken: the caller copies them to the card's side
 /// (`Host::card_before`).
 ///
+/// Only the copies something was put into since the last take are looked at
+/// ([`DIRTY`], filled by [`Shadow::card_changed_runs`]): the four a
+/// submission has, where walking every copy there is (3,500 a frame,
+/// `E:\vt\diag.log`) took 0.15 ms each time, 3.7 ms a frame.
+///
+/// The copies come out in the order copies were made (`Card::slot`), which
+/// is the order walking [`CARDED`] gave.
+///
 /// With [`relay`], `sent_as` is the number of the send that takes them
 /// (`crate::host`'s order of the queue): each range is noted with it, in
 /// the same lock that took it, so that a merge of pieces fetched before
@@ -623,37 +678,151 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // Taken whole, and this lock let go before a copy's is taken: a copy's
+    // bytes changing meanwhile queue it again and take its `dirty` lock
+    // after this one has put them in (`Shadow::card_changed_runs`).
+    let queued = std::mem::take(&mut *DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>, u64)> = Vec::with_capacity(queued.len());
+    for weak in queued {
         let Some(shadow) = weak.upgrade() else {
-            return false;
+            continue;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                // (Sent as one where they lie within the gap a send joins
-                // over: what the gap spans goes up too, and is noted as sent
-                // with the rest, which is what it is by then.)
-                let ranges = joined_over(std::mem::take(&mut *dirty), crate::host::send_gap());
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
+        let Some(card) = shadow.card.as_ref() else {
+            continue;
+        };
+        // (Cleared before the ranges are taken: what is put in while they
+        // are finds it clear, and queues the copy for the next send.)
+        if !card.touched.swap(false, Ordering::AcqRel) {
+            continue;
         }
-        true
+        let (ranges, slot) = {
+            let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            // (Sent as one where they lie within the gap a send joins
+            // over: what the gap spans goes up too, and is noted as sent
+            // with the rest, which is what it is by then.)
+            let ranges = joined_over(std::mem::take(&mut *dirty), crate::host::send_gap());
+            if relay() {
+                let mut sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.forget(fetched);
+                sent.note_joined(sent_as, ranges.clone());
+            }
+            (ranges, card.slot.load(Ordering::Relaxed))
+        };
+        if !ranges.is_empty() {
+            out.push((shadow, ranges, slot));
+        }
+    }
+    // The order walking every copy had: the copies made first first.
+    out.sort_unstable_by_key(|copy| copy.2);
+    out.into_iter().map(|(shadow, ranges, _)| (shadow, ranges)).collect()
+}
+
+/// For `crate::host`'s copies bench: what taking the copies that changed
+/// costs a submission, against walking every copy there is (what
+/// [`card_dirty`] did before [`DIRTY`]). Returns (milliseconds a submission
+/// walking all `copies` and taking the `changed` of them, milliseconds a
+/// submission taking the `changed` from the queue), over `submissions`
+/// submissions.
+#[cfg(test)]
+pub(crate) fn card_dirty_bench(copies: usize, changed: usize, submissions: usize) -> (f64, f64) {
+    use std::time::Instant;
+    /// The least of three runs, in milliseconds a submission.
+    fn best(submissions: usize, mut run: impl FnMut()) -> f64 {
+        let mut least = f64::INFINITY;
+        for _ in 0..3 {
+            let began = Instant::now();
+            run();
+            least = least.min(began.elapsed().as_secs_f64() * 1000.0 / submissions as f64);
+        }
+        least
+    }
+    let mut sides: Vec<Vec<u8>> = (0..copies).map(|_| vec![0u8; 1024]).collect();
+    let mut all: Vec<Arc<Shadow>> = Vec::new();
+    for (i, side) in sides.iter_mut().enumerate() {
+        let copy = Shadow::unbacked(i as u64 * 0x10000, side.as_mut_ptr(), side.len() as u64, true);
+        carded(&copy);
+        all.push(copy);
+    }
+    let weaks: Vec<std::sync::Weak<Shadow>> = all.iter().map(Arc::downgrade).collect();
+    // (a) The walk over every copy: its weak reference upgraded, its ranges
+    // taken, the copies that did not change passed over.
+    let walk = best(submissions, || {
+        for _ in 0..submissions {
+            for copy in all.iter().take(changed) {
+                copy.resend(0, 64);
+            }
+            for weak in &weaks {
+                let Some(shadow) = weak.upgrade() else {
+                    continue;
+                };
+                let Some(card) = shadow.card.as_ref() else {
+                    continue;
+                };
+                if !card.touched.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                std::hint::black_box(joined_over(std::mem::take(&mut *dirty), crate::host::send_gap()));
+            }
+        }
     });
-    out
+    // (b) The queue: the copies that changed, once each, in the order copies
+    // were made.
+    let queue = best(submissions, || {
+        for number in 0..submissions {
+            for copy in all.iter().take(changed) {
+                copy.resend(0, 64);
+            }
+            std::hint::black_box(card_dirty(number as u64 + 1));
+        }
+    });
+    // (A test copy has no buffer behind it: it is never dropped, and the
+    // `Arc`s go with the function.)
+    (walk, queue)
+}
+
+#[cfg(test)]
+mod card_dirty_tests {
+    use super::{Shadow, card_dirty, carded};
+    use std::sync::Arc;
+
+    /// The copies that go up are the ones something was put into since the
+    /// last take, once each, with all their ranges, in the order copies
+    /// were made (the order a walk over every copy gave): what a submission
+    /// sends up and the order it sends it in are what they were.
+    #[test]
+    fn only_the_copies_that_changed_go_up_in_the_order_they_were_made() {
+        let mut sides: Vec<Vec<u8>> = (0..3).map(|_| vec![0u8; 4096]).collect();
+        let mut copies: Vec<Arc<Shadow>> = Vec::new();
+        for (i, side) in sides.iter_mut().enumerate() {
+            let copy = Shadow::unbacked(i as u64 * 0x10_0000, side.as_mut_ptr(), side.len() as u64, true);
+            carded(&copy);
+            copies.push(copy);
+        }
+        // Changed in the reverse of the order they were made.
+        copies[2].resend(0, 64);
+        copies[0].resend(0, 64);
+        let sent = card_dirty(1);
+        assert_eq!(sent.len(), 2);
+        assert!(Arc::ptr_eq(&sent[0].0, &copies[0]), "the copy made first goes first");
+        assert_eq!(sent[0].1, [(0, 64)]);
+        assert!(Arc::ptr_eq(&sent[1].0, &copies[2]), "then the one made last");
+        assert_eq!(sent[1].1, [(0, 64)]);
+        // Taken: nothing goes up twice.
+        assert!(card_dirty(2).is_empty());
+        // One changed twice over is one copy with both ranges, in the place
+        // it was made in; a copy that changed later keeps its own.
+        copies[1].resend(0, 64);
+        copies[1].resend(600, 664);
+        copies[2].resend(0, 8);
+        let sent = card_dirty(3);
+        assert_eq!(sent.len(), 2);
+        assert!(Arc::ptr_eq(&sent[0].0, &copies[1]));
+        assert_eq!(sent[0].1, [(0, 64), (600, 664)]);
+        assert!(Arc::ptr_eq(&sent[1].0, &copies[2]));
+        assert_eq!(sent[1].1, [(0, 8)]);
+    }
 }
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
@@ -729,11 +898,26 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     }
 }
 
+/// Since the last frame line: calls of [`send_copied`], each of which walks
+/// every copy in the card's memory ([`carded_copies`]). Read by
+/// `crate::host`'s copies line: a title copy into a copy in the card's
+/// memory pays that walk.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SEND_COPIED: AtomicU64 = AtomicU64::new(0);
+
+/// [`SEND_COPIED`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_send_copied() -> u64 {
+    SEND_COPIED.swap(0, Ordering::Relaxed)
+}
+
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    SEND_COPIED.fetch_add(1, Ordering::Relaxed);
     for shadow in carded_copies() {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
@@ -4225,8 +4409,15 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
-        // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        // (Under the lock: what takes the list sees it or finds it set, and
+        // a copy is queued for the next send once, when it first changes
+        // after a take — `DIRTY`'s lock is taken under this one, and
+        // `card_dirty` never holds it while it takes a copy's.)
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            DIRTY.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4523,6 +4714,8 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
+                slot: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -4678,7 +4871,9 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
+            touched: Default::default(),
+            me: Default::default(),
+            slot: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5093,7 +5288,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                touched: Default::default(),
+                    touched: Default::default(),
+                    me: Default::default(),
+                    slot: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5118,9 +5315,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        }
+        carded(&shadow);
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
@@ -5322,10 +5517,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
+        slot: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    carded(&shadow);
     Some(shadow)
 }
 
@@ -5411,6 +5608,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                me: Default::default(),
+                slot: Default::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -5428,9 +5627,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-    }
+    carded(&shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)

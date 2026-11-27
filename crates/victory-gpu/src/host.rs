@@ -3934,12 +3934,22 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 mod copies_work {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    /// The blocks, in the order a submission runs them.
+    /// The blocks, in the order a submission runs them: of `Host::card_before`
+    /// (what changed, the before buffers, taken, the list, compare), then the
+    /// three pieces of the stage around it that it does not cover (picked,
+    /// the declared writes, the placed copies).
     pub(super) const WHAT_CHANGED: usize = 0;
     pub(super) const WHOLE_BUFFERS: usize = 1;
     pub(super) const TAKEN: usize = 2;
     pub(super) const THE_LIST: usize = 3;
     pub(super) const COMPARE: usize = 4;
+    /// `crate::picked::declare` and the `Shadow::writing` calls of what it
+    /// found.
+    pub(super) const PICKED: usize = 5;
+    /// `declared_writes`: every step of every list of the submission walked.
+    pub(super) const DECLARED: usize = 6;
+    /// The placed copies drained (`Shadow::placed_copy`, shadow.rs:4243).
+    pub(super) const PLACED: usize = 7;
 
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
@@ -3947,7 +3957,7 @@ mod copies_work {
     /// Nanoseconds of a submission in each block, and the submissions of the
     /// line being counted. (The block that reports starts the next line: a
     /// window is 119 submissions' blocks and one submission's start.)
-    static NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -4063,9 +4073,12 @@ mod copies_work {
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
         let frame = crate::frame::current();
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
-        let ns: [u64; 5] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let ns: [u64; 8] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
         let each = |n: u64| n as f64 / submissions as f64;
         let us = |nanos: u64| each(nanos) / 1e3;
+        // (At the submissions a frame has: what the blocks come to a frame,
+        // where the bytes and the driver's calls are, not the submissions.)
+        let ms_frame = |nanos: u64| (nanos as f64 / 1e3) / frames.max(1) as f64;
         let count = |cell: &AtomicU64| each(cell.swap(0, Relaxed));
         tracing::info!(
             copies_submissions = submissions,
@@ -4075,6 +4088,21 @@ mod copies_work {
             copies_taken_us = us(ns[TAKEN]),
             copies_the_list_us = us(ns[THE_LIST]),
             copies_compare_us = us(ns[COMPARE]),
+            copies_what_changed_ms_frame = ms_frame(ns[WHAT_CHANGED]),
+            copies_whole_ms_frame = ms_frame(ns[WHOLE_BUFFERS]),
+            copies_taken_ms_frame = ms_frame(ns[TAKEN]),
+            copies_the_list_ms_frame = ms_frame(ns[THE_LIST]),
+            copies_compare_ms_frame = ms_frame(ns[COMPARE]),
+            copies_picked_us = us(ns[PICKED]),
+            copies_declared_us = us(ns[DECLARED]),
+            copies_placed_us = us(ns[PLACED]),
+            copies_picked_ms_frame = ms_frame(ns[PICKED]),
+            copies_declared_ms_frame = ms_frame(ns[DECLARED]),
+            copies_placed_ms_frame = ms_frame(ns[PLACED]),
+            // (Not of this stage: what one title copy into a copy in the
+            // card's memory costs it, `shadow::send_copied` walking every
+            // copy there is — 0.04 ms a call on 3,442 copies.)
+            copies_send_copied = crate::shadow::take_send_copied() as f64 / submissions as f64,
             copies_declared_copies = count(&COUNTS.declared_copies),
             copies_declared_ranges = count(&COUNTS.declared_ranges),
             copies_looked = count(&COUNTS.looked),
@@ -4090,9 +4118,9 @@ mod copies_work {
             copies_compare_pieces = count(&COUNTS.pieces),
             copies_compare_passes = count(&COUNTS.compare_passes),
             copies_checks = count(&COUNTS.checks),
-            "copies in the card's memory: microseconds a submission in its blocks (what changed, \
-             the before buffers, taken, the list, compare), and what the blocks worked on in a \
-             submission (one line per 120 submissions)"
+            "copies in the card's memory: microseconds a submission and milliseconds a frame in its \
+             blocks (what changed, the before buffers, taken, the list, compare, and the stage's picked, \
+             declared and placed), and what the blocks worked on in a submission (one line per 120 submissions)"
         );
     }
 }
@@ -6053,17 +6081,29 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        #[cfg(feature = "diagnostics")]
+        let picked_at = std::time::Instant::now();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::PICKED, picked_at);
+        #[cfg(feature = "diagnostics")]
+        let declared_at = std::time::Instant::now();
         let declared = declared_writes(runs);
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::DECLARED, declared_at);
         let card = self.card_before(&declared, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
+        #[cfg(feature = "diagnostics")]
+        let placed_at = std::time::Instant::now();
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::PLACED, placed_at);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -12697,6 +12737,23 @@ mod copies_stage_bench {
                  -- {:.1} ms a frame at the 6 submissions `bench-baseline-1.log` has",
                 ms * 1e6 / copies as f64,
                 ms * 6.0
+            );
+        }
+
+        // What taking the copies that changed costs, against walking every
+        // copy there is (`shadow.rs`'s `DIRTY`): a submission sends up 3.1 to
+        // 4.5 copies of the 3,442 a frame has, 24 submissions a frame
+        // (`E:\vt\diag.log`: "copies_dirty_copies=4.458", "copies_frames=5"
+        // for 120 submissions).
+        println!("\nthe copies in the card's memory, taken a submission (`shadow::card_dirty`)");
+        for (copies, changed) in [(3_442usize, 4usize), (3_442, 1), (700, 4), (3_442, 32)] {
+            let (walk, queue) = crate::shadow::card_dirty_bench(copies, changed, 24);
+            println!(
+                "  {copies:>5} copies, {changed:>2} changed: walking all {walk:>6.3} ms a submission \
+                 ({:>5.1} ms a frame), the queue {queue:>6.3} ms ({:>5.2} ms a frame), saved {:.2} ms a frame",
+                walk * 24.0,
+                queue * 24.0,
+                (walk - queue) * 24.0,
             );
         }
 
