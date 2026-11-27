@@ -3919,12 +3919,14 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 }
 
 /// What a submission's "copies in the card's memory" (`Host::card_before`)
-/// spends its time on, in four blocks, and what each worked on: one line
-/// every 120 submissions (`copies_work::EVERY`). Three of the blocks are the
+/// spends its time on, in blocks, and what each worked on: one line every
+/// 120 submissions (`copies_work::EVERY`). Three of the blocks are the
 /// spans `VICTORY_TIMELINE` writes ("copies in the card's memory: what
 /// changed", ": taken", ": the list"); this counts them whether a timeline
 /// runs or not, and the fourth — the recording of the compare that follows
-/// the submission's lists — has no span of its own.
+/// the submission's lists — has no span of its own. The fifth is the making
+/// of the `before` buffers of copies whose shader writes are declared for
+/// the first time, which sits between the walk and the taking.
 ///
 /// `diagnostics` builds only: without the feature none of this exists, and
 /// what a submission does does not change.
@@ -3934,9 +3936,10 @@ mod copies_work {
 
     /// The blocks, in the order a submission runs them.
     pub(super) const WHAT_CHANGED: usize = 0;
-    pub(super) const TAKEN: usize = 1;
-    pub(super) const THE_LIST: usize = 2;
-    pub(super) const COMPARE: usize = 3;
+    pub(super) const WHOLE_BUFFERS: usize = 1;
+    pub(super) const TAKEN: usize = 2;
+    pub(super) const THE_LIST: usize = 3;
+    pub(super) const COMPARE: usize = 4;
 
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
@@ -3944,7 +3947,7 @@ mod copies_work {
     /// Nanoseconds of a submission in each block, and the submissions of the
     /// line being counted. (The block that reports starts the next line: a
     /// window is 119 submissions' blocks and one submission's start.)
-    static NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -4060,7 +4063,7 @@ mod copies_work {
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
         let frame = crate::frame::current();
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
-        let ns: [u64; 4] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let ns: [u64; 5] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
         let each = |n: u64| n as f64 / submissions as f64;
         let us = |nanos: u64| each(nanos) / 1e3;
         let count = |cell: &AtomicU64| each(cell.swap(0, Relaxed));
@@ -4068,6 +4071,7 @@ mod copies_work {
             copies_submissions = submissions,
             copies_frames = frames,
             copies_what_changed_us = us(ns[WHAT_CHANGED]),
+            copies_whole_us = us(ns[WHOLE_BUFFERS]),
             copies_taken_us = us(ns[TAKEN]),
             copies_the_list_us = us(ns[THE_LIST]),
             copies_compare_us = us(ns[COMPARE]),
@@ -4086,9 +4090,9 @@ mod copies_work {
             copies_compare_pieces = count(&COUNTS.pieces),
             copies_compare_passes = count(&COUNTS.compare_passes),
             copies_checks = count(&COUNTS.checks),
-            "copies in the card's memory: microseconds a submission in its four blocks (what changed, \
-             taken, the list, compare), and what the blocks worked on in a submission (one line per \
-             120 submissions)"
+            "copies in the card's memory: microseconds a submission in its blocks (what changed, \
+             the before buffers, taken, the list, compare), and what the blocks worked on in a \
+             submission (one line per 120 submissions)"
         );
     }
 }
@@ -4563,6 +4567,8 @@ impl Host {
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
+        #[cfg(feature = "diagnostics")]
+        let before_at = std::time::Instant::now();
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
@@ -4577,7 +4583,10 @@ impl Host {
             }
         }
         #[cfg(feature = "diagnostics")]
-        copies_work::whole(whole.len());
+        {
+            copies_work::block(copies_work::WHOLE_BUFFERS, before_at);
+            copies_work::whole(whole.len());
+        }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
