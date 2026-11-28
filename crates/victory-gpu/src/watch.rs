@@ -756,6 +756,30 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
+/// Why [`nothing_new`] answers what it does, for the asking to be told apart: 0 it holds, 1 the
+/// journal does not cover the range (an asking would have to be made), 2 the range is outside the
+/// copy's `copied` counters, 3 a page of it was never taken, 4 a page was written since it was
+/// taken. `diagnostics` builds only: it repeats the checks `nothing_new` makes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn nothing_new_why(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> u8 {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return 1;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return 2;
+    };
+    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+        return 3;
+    }
+    if j.written.range(first..last).any(|(&page, &write)| write > taken[page - first].max(ranged)) {
+        return 4;
+    }
+    0
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.

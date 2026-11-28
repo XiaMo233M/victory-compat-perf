@@ -3134,6 +3134,33 @@ fn refresh_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// Why a refresh could not be proven empty (`diagnostics` only), by kind: 5 the copy is not watched,
+/// 6 a range shaders write lies in it, 1..4 what [`crate::watch::nothing_new_why`] answered (the
+/// journal does not cover it, it is outside the counters, a page was never taken, a page was
+/// written since).
+#[cfg(feature = "diagnostics")]
+static WHY: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+#[cfg(feature = "diagnostics")]
+static WHY_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+fn why(kind: usize) {
+    WHY[kind.min(6)].fetch_add(1, Ordering::Relaxed);
+    let n = WHY_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 250_000 == 0 {
+        let w: Vec<u64> = WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+        tracing::info!(
+            not_watched = w[5],
+            a_range_shaders_write = w[6],
+            journal_does_not_cover = w[1],
+            outside_the_counters = w[2],
+            a_page_never_taken = w[3],
+            written_since = w[4],
+            "refreshes that could not be proven empty, by why (per 250,000 that could not)"
+        );
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3992,6 +4019,8 @@ impl Shadow {
             return true;
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            #[cfg(feature = "diagnostics")]
+            why(5);
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -4002,12 +4031,19 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let after_pending = std::time::Instant::now();
         if pending_hit {
+            #[cfg(feature = "diagnostics")]
+            why(6);
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let after_copied = std::time::Instant::now();
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let ranged = self.ranged(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
+        #[cfg(feature = "diagnostics")]
+        if !same {
+            why(usize::from(crate::watch::nothing_new_why(from, to, start / PAGE, &copied, ranged)));
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::sync::atomic::AtomicU64;
