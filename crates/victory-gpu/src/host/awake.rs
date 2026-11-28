@@ -71,7 +71,7 @@ fn mode() -> Mode {
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
-pub(super) fn sent(device: &ID3D12Device) {
+pub(crate) fn sent(device: &ID3D12Device) {
     if mode() == Mode::Off {
         return;
     }
@@ -192,6 +192,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 }
                 continue;
             }
+            let _queue = crate::host::queue_lock();
             queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
             value += 1;
             result = queue.Signal(&fence, value);

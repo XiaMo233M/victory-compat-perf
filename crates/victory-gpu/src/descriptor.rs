@@ -229,9 +229,20 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // Between the rounds asked for, while submissions come.
             let mut last = std::time::Instant::now();
             loop {
+                // (A submission's lists, run once the round its records wait for is over: this
+                // thread wrote them, so the card's lists follow. In submission order, and their
+                // signal is the submission's fence value, so nothing reorders.)
+                if let Some(send) = take_send() {
+                    drop(send.synced);
+                    let _run = crate::timeline::span("the heaps' thread: running a submission's lists");
+                    if let Err(e) = run(&send.lists, &send.cuts, send.number) {
+                        crate::host::fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                    }
+                    continue;
+                }
                 let mut r = rounds();
                 let mut asked = r.0 != r.1;
-                while !asked {
+                while !asked && !handed(r.1) {
                     let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
                         r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
                         asked = r.0 != r.1;
@@ -245,6 +256,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                     }
                 }
                 drop(r);
+                if !asked {
+                    // (Gone to sleep over a round, and a submission was handed over meanwhile.)
+                    continue;
+                }
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
@@ -281,6 +296,99 @@ impl Drop for SyncedHeaps {
         }
         drop(rounds);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether a submission's closed lists are run by the heaps' thread, once the round its
+/// descriptors wait for is over (`VICTORY_HEAP_SYNC_SEND=1`; off by default).
+///
+/// It saves the submitting thread's wait for that round — 33 a frame of 0.34 ms, 6 to 11 ms
+/// (the preparing line's "at the end … waiting for the heaps' records"). It risks the card
+/// stopping with that thread (no watchdog), and it keeps the order the wait kept: the card
+/// runs the lists only after this thread wrote the descriptors. Unset or `=0` is the way back.
+#[cfg(windows)]
+pub(crate) fn sending() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sync_aside() && std::env::var_os("VICTORY_HEAP_SYNC_SEND").is_some_and(|v| v == "1"))
+}
+
+/// A submission's closed lists, handed over for [`run`]: where another part begins, the value
+/// its signal carries (in submission order), and the wait for the round whose records it needs.
+#[cfg(windows)]
+pub(crate) struct Send {
+    lists: Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>,
+    cuts: Vec<usize>,
+    number: u64,
+    synced: SyncedHeaps,
+}
+
+#[cfg(windows)]
+static SENDS: std::sync::Mutex<Vec<Send>> = std::sync::Mutex::new(Vec::new());
+
+/// Hands `lists` over to the heaps' thread when [`sending`] and their wait is a round: gives
+/// them back, with the wait, when not (the caller runs them, as before).
+#[cfg(windows)]
+type Handed = (Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>, Vec<usize>, SyncedHeaps);
+
+#[cfg(windows)]
+pub(crate) fn defer(lists: Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>>, cuts: Vec<usize>, number: u64, synced: SyncedHeaps) -> Result<(), Handed> {
+    if !sending() || synced.round().is_none() {
+        return Err((lists, cuts, synced));
+    }
+    SENDS.lock().unwrap_or_else(|e| e.into_inner()).push(Send { lists, cuts, number, synced });
+    SYNC_ROUNDS.1.notify_all();
+    Ok(())
+}
+
+/// The oldest handed-over submission whose round is done (the queue is in submission order).
+#[cfg(windows)]
+fn take_send() -> Option<Send> {
+    let done = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1;
+    let mut sends = SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = sends.first()?.synced.round()?;
+    (done >= mine).then(|| sends.remove(0))
+}
+
+/// Whether a submission whose round is `done` has been handed over: the loop must not sleep
+/// on rounds then.
+#[cfg(windows)]
+fn handed(done: u64) -> bool {
+    SENDS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .is_some_and(|s| s.synced.round().is_some_and(|mine| mine <= done))
+}
+
+/// Runs a submission's closed lists on the queue under [`crate::host::queue_lock`]: the card
+/// waits for no descriptor write after this.
+#[cfg(windows)]
+pub(crate) fn run(lists: &[Option<windows::Win32::Graphics::Direct3D12::ID3D12CommandList>], cuts: &[usize], number: u64) -> windows::core::Result<()> {
+    let Some(host) = crate::host::host() else {
+        return Ok(());
+    };
+    // (The slots that waited for a texture's host copy: the submitting thread's work, moved
+    // here with its lists, after the round the sync thread has just done.)
+    make_waiting();
+    let _order = crate::host::queue_lock();
+    // SAFETY: closed lists; the fence is ours.
+    let signalled = unsafe {
+        let mut from = 0;
+        for to in cuts.iter().copied().chain([lists.len()]) {
+            host.queue.ExecuteCommandLists(&lists[from..to]);
+            from = to;
+        }
+        host.queue.Signal(&host.fence, number)
+    };
+    crate::host::awake::sent(&host.device);
+    host.card_sent();
+    signalled
+}
+
+#[cfg(windows)]
+impl SyncedHeaps {
+    /// The round this wait is for (none when the sync was done inline).
+    pub(crate) fn round(&self) -> Option<u64> {
+        self.0
     }
 }
 

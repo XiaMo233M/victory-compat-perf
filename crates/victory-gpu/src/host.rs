@@ -38,8 +38,8 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-    fence: ID3D12Fence,
+    pub(crate) queue: ID3D12CommandQueue,
+    pub(crate) fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -2563,6 +2563,12 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// The queue's lock for a thread that runs lists beside the submitting one
+/// ([`crate::descriptor::sending`], which the relay's fetches take too); none while it is off.
+pub(crate) fn queue_lock() -> Option<std::sync::MutexGuard<'static, u64>> {
+    crate::descriptor::sending().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -3926,17 +3932,14 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 mod copies_work {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    /// The blocks, in the order a submission runs them: of `Host::card_before`
-    /// (what changed, the before buffers, taken, the list, compare), then the
-    /// three pieces of the stage around it that it does not cover (picked,
-    /// the declared writes, the placed copies).
+    /// The blocks, in the order a submission runs them (of `Host::card_before`, then the
+    /// stage's picked, declared writes and placed copies).
     pub(super) const WHAT_CHANGED: usize = 0;
     pub(super) const WHOLE_BUFFERS: usize = 1;
     pub(super) const TAKEN: usize = 2;
     pub(super) const THE_LIST: usize = 3;
     pub(super) const COMPARE: usize = 4;
-    /// `crate::picked::declare` and the `Shadow::writing` calls of what it
-    /// found.
+    /// `picked::declare` and the `Shadow::writing` calls of what it found.
     pub(super) const PICKED: usize = 5;
     /// `declared_writes`: every step of every list of the submission walked.
     pub(super) const DECLARED: usize = 6;
@@ -3946,9 +3949,8 @@ mod copies_work {
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
 
-    /// Nanoseconds of a submission in each block, and the submissions of the
-    /// line being counted. (The block that reports starts the next line: a
-    /// window is 119 submissions' blocks and one submission's start.)
+    /// Nanoseconds a submission in each block; the line's submissions. (A window is 119
+    /// submissions' blocks and one start.)
     static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
@@ -3956,30 +3958,21 @@ mod copies_work {
 
     /// What the blocks worked on, summed over a line's submissions.
     struct Counts {
-        /// Ranges this submission's shaders may write, per copy (after the
-        /// card-copy filter and `picked`'s additions), and ranges only looked
-        /// at.
+        /// Shader-written ranges a copy, and ranges only looked at.
         declared_copies: AtomicU64,
         declared_ranges: AtomicU64,
         looked: AtomicU64,
-        /// The copies in the card's memory walked (`shadow::card_dirty`), the
-        /// ranges they had dirty, and their bytes.
+        /// The copies walked (`card_dirty`), their dirty ranges, their bytes.
         dirty_copies: AtomicU64,
         dirty_ranges: AtomicU64,
         dirty_bytes: AtomicU64,
-        /// Copies sent whole (a shader write was declared for them the first
-        /// time), and submissions that took their bytes into a memory of
-        /// their own (`send`).
+        /// Copies sent whole, and submissions that took their bytes (`send`).
         whole: AtomicU64,
         own: AtomicU64,
-        /// Copies the sending list was recorded for one by one (only without
-        /// `send`'s own memory: what that records is not counted here), and
-        /// the passes over copies the list has.
+        /// Copies the sending list recorded one by one, and its passes.
         up_regions: AtomicU64,
         up_passes: AtomicU64,
-        /// The compare's plan: ranges as the card takes them (spans), the ones
-        /// the card compares, their pieces, the passes recorded, and the
-        /// submissions whose compare list was recorded.
+        /// The compare's plan: spans, compared, pieces, passes, checks.
         spans: AtomicU64,
         compared: AtomicU64,
         pieces: AtomicU64,
@@ -4060,10 +4053,8 @@ mod copies_work {
         COUNTS.checks.fetch_add(checks as u64, Relaxed);
     }
 
-    /// The submitting thread waited `waited` for a round of the heaps' records
-    /// (`descriptor::begin_sync_heaps`'s guard): counted here so this line and the preparing
-    /// line's "waiting for the heaps' records" (the same interval, timed inside the guard) can
-    /// be checked one against the other.
+    /// The submitting thread waited `waited` for a round of the heaps' records (the guard's
+    /// own interval, which the preparing line reports too: they must agree).
     pub(super) fn heaps(waited: std::time::Duration) {
         HEAPS[0].fetch_add(1, Relaxed);
         HEAPS[1].fetch_add(waited.as_nanos() as u64, Relaxed);
@@ -5599,7 +5590,7 @@ impl Host {
     /// Lists of ours just went to the queue: the clock's signal goes
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    pub(crate) fn card_sent(&self) {
         let Some(clock) = self.card_clock() else {
             return;
         };
@@ -6597,6 +6588,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    let _queue = queue_lock();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     #[cfg(feature = "diagnostics")]
                     back_work::block(back_work::RECORD, record_at);
@@ -7339,14 +7331,22 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        #[cfg(feature = "diagnostics")]
-        let heaps_wait = std::time::Instant::now();
-        drop(heaps_synced);
-        #[cfg(feature = "diagnostics")]
-        copies_work::heaps(heaps_wait.elapsed());
+        // (The late path hands the wait to the heaps' thread with its lists; the immediate one
+        // waits here: the descriptors must be written before the lists go to the queue.)
+        let mut heaps_synced = Some(heaps_synced);
+        if !late {
+            #[cfg(feature = "diagnostics")]
+            let heaps_wait = std::time::Instant::now();
+            drop(heaps_synced.take());
+            #[cfg(feature = "diagnostics")]
+            copies_work::heaps(heaps_wait.elapsed());
+        }
         // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
+        // lists that may read them run. (The late path's: after its round,
+        // on the heaps' thread, `descriptor::run`.)
+        if !late {
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7371,21 +7371,24 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            // (The heaps' thread may run them once their descriptors are written
+            // (`VICTORY_HEAP_SYNC_SEND=1`); otherwise here, after that wait.)
+            let synced = heaps_synced.take().unwrap();
+            let signalled = match crate::descriptor::defer(lists, cuts, *submitted, synced) {
+                Ok(()) => None,
+                Err((lists, cuts, synced)) => {
+                    #[cfg(feature = "diagnostics")]
+                    let heaps_wait = std::time::Instant::now();
+                    drop(synced);
+                    #[cfg(feature = "diagnostics")]
+                    copies_work::heaps(heaps_wait.elapsed());
+                    Some(crate::descriptor::run(&lists, &cuts, *submitted))
                 }
-                self.queue.Signal(&self.fence, *submitted)
             };
-            awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
             stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
+            if let Some(Err(e)) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             #[cfg(feature = "diagnostics")]
@@ -7430,6 +7433,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                let _queue = queue_lock();
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
@@ -13849,10 +13853,8 @@ mod memcpy_floor_bench {
 }
 
 /// What the bookkeeping of "copies in the card's memory" costs with no card: per range, per
-/// copy, per placed copy, against [`memcpy_floor_bench`]'s 42 MB. Sizes from the logs of a
-/// heavy run (3,421–3,607 copies; 637 declared ranges; 7,346 ranges a frame, 97,853 with
-/// `VICTORY_SEND_GAP=0`). `cargo test -p victory-gpu --features diagnostics copies_stage --
-/// --ignored --nocapture`
+/// copy, per placed copy, against [`memcpy_floor_bench`]'s 42 MB. Sizes from a heavy run's
+/// logs. `cargo test -p victory-gpu --features diagnostics copies_stage -- --ignored --nocapture`
 #[cfg(test)]
 mod copies_stage_bench {
     use super::Step;
