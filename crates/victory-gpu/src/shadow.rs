@@ -4251,6 +4251,33 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // (How many runs and how big: an average of a few hundred bytes against a memcpy rate of
+        // 4 GB/s says the copies are cut too fine and ought to be coalesced.)
+        #[cfg(feature = "diagnostics")]
+        {
+            static RUNS: AtomicU64 = AtomicU64::new(0);
+            static SHORT: AtomicU64 = AtomicU64::new(0);
+            static RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+            RUNS.fetch_add(runs.len() as u64, Ordering::Relaxed);
+            SHORT.fetch_add(runs.iter().filter(|r| r.1 - r.0 < 0x1000).count() as u64, Ordering::Relaxed);
+            RUN_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+            static LINES: AtomicU64 = AtomicU64::new(0);
+            if LINES.fetch_add(1, Ordering::Relaxed) % 4096 == 4095 {
+                let n = RUNS.swap(0, Ordering::Relaxed);
+                let short = SHORT.swap(0, Ordering::Relaxed);
+                let run_bytes = RUN_BYTES.swap(0, Ordering::Relaxed);
+                if n > 0 {
+                    tracing::info!(
+                        runs = n,
+                        runs_under_4k = short,
+                        runs_under_4k_share = short as f64 / n as f64,
+                        runs_mb = run_bytes as f64 / 1e6,
+                        bytes_a_run = run_bytes as f64 / n as f64,
+                        "refreshed runs per 4,096 refreshes: how many, how small"
+                    );
+                }
+            }
+        }
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);

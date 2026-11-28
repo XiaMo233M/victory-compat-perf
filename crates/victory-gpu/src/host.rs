@@ -3947,11 +3947,25 @@ mod refresh_repeat {
     static REPEATS: AtomicU64 = AtomicU64::new(0);
     static BYTES: AtomicU64 = AtomicU64::new(0);
     static REPEAT_BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Asks by size: under 4 KiB, to 64 KiB, to 1 MiB, to 16 MiB, larger.
+    static SIZE_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static SIZE_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     /// A refresh of `[from, to)` of `shadow` is about to run.
     pub(super) fn note(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let len = to.saturating_sub(from);
         BYTES.fetch_add(len as u64, Relaxed);
+        // How big the asks are: a few huge ones would say the cost is whole buffers asked for, not
+        // the bytes that changed.
+        let bucket = match len {
+            0..0x1000 => 0,
+            0x1000..0x1_0000 => 1,
+            0x1_0000..0x10_0000 => 2,
+            0x10_0000..0x100_0000 => 3,
+            _ => 4,
+        };
+        SIZE_CALLS[bucket].fetch_add(1, Relaxed);
+        SIZE_BYTES[bucket].fetch_add(len as u64, Relaxed);
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let set = seen.get_or_insert_with(std::collections::HashSet::new);
         let key = (shadow as *const crate::shadow::Shadow as usize, from, len);
@@ -3980,6 +3994,16 @@ mod refresh_repeat {
             refresh_mb_window = bytes as f64 / 1e6,
             refresh_repeat_mb_window = repeat_bytes as f64 / 1e6,
             refresh_skips_window = crate::shadow::take_skipped(),
+            refresh_asks_under_4k = SIZE_CALLS[0].swap(0, Relaxed),
+            refresh_asks_4k_to_64k = SIZE_CALLS[1].swap(0, Relaxed),
+            refresh_asks_64k_to_1m = SIZE_CALLS[2].swap(0, Relaxed),
+            refresh_asks_1m_to_16m = SIZE_CALLS[3].swap(0, Relaxed),
+            refresh_asks_over_16m = SIZE_CALLS[4].swap(0, Relaxed),
+            refresh_asks_under_4k_mb = SIZE_BYTES[0].swap(0, Relaxed) as f64 / 1e6,
+            refresh_asks_4k_to_64k_mb = SIZE_BYTES[1].swap(0, Relaxed) as f64 / 1e6,
+            refresh_asks_64k_to_1m_mb = SIZE_BYTES[2].swap(0, Relaxed) as f64 / 1e6,
+            refresh_asks_1m_to_16m_mb = SIZE_BYTES[3].swap(0, Relaxed) as f64 / 1e6,
+            refresh_asks_over_16m_mb = SIZE_BYTES[4].swap(0, Relaxed) as f64 / 1e6,
             "refreshes of the window that just ended: how many asked for a range it had already asked for"
         );
     }
