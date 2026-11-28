@@ -2917,82 +2917,38 @@ impl HostHeap {
             let views = views.as_mut()?;
             if views.recording != recording {
                 views.recording = recording;
-                // (What this list noted of each record: what it made is kept across lists.)
                 views.made.clear();
-                #[cfg(feature = "diagnostics")]
-                {
-                    views.clears += 1;
-                    LISTED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
             }
             let twins = self.twins.get(index as usize).is_some();
-            // (A record this thread made a descriptor for, in this list or another: its staged
-            // slot still holds it, so this list copies it instead of making it again. The key
-            // names the resource and its generation (`words[1]`, `words[2]`), so a view
-            // destroyed and made again is another record, not this one copied.)
-            let built = match views.built.get(&words).cloned() {
-                Some(built) => {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        views.hits += 1;
-                        LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        LISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    built
+            if !views.made.contains_key(&words) {
+                let view = super::view_at(words[1], words[2])?;
+                let at = 2 * views.made.len() as u32;
+                // (A constant buffer's bytes are copied for each draw.)
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                    return None;
                 }
-                None => {
-                    let view = super::view_at(words[1], words[2])?;
-                    if views.next + 2 > ListViews::SLOTS {
-                        // (The heap of made descriptors is the cache's bound: it starts again,
-                        // and the resources these held are let go with it.)
-                        views.built.clear();
-                        views.next = 0;
-                    }
-                    let at = views.next;
-                    // (A constant buffer's bytes are copied for each draw.)
-                    if matches!(view, View::Constant(..)) {
-                        return None;
-                    }
-                    let twin = twinned(&view);
-                    let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                    views.next = at + 2;
-                    let built = std::sync::Arc::new(Built {
-                        at,
-                        twin,
-                        stride_word: view_stride_word(&view),
-                        address: slot_address(&view),
-                        kept,
-                        kind: crate::draw::view_kind(&view),
-                        texture: is_texture_view(&view),
-                        view,
-                    });
-                    views.built.insert(words, built.clone());
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        views.misses += 1;
-                        LISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    built
-                }
-            };
-            let listed = match views.made.get(&words) {
-                Some(&noted) => noted,
-                None => {
-                    let fresh = Listed { kind: built.kind, texture: built.texture, ready: (0, 0, false), tabled: None };
-                    views.made.insert(words, fresh);
-                    fresh
-                }
-            };
-            self.copy_from(index, views.slot(built.at));
-            if built.twin && twins {
-                self.copy_from(self.raw + index, views.slot(built.at + 1));
+                let twin = twinned(&view);
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let stride_word = view_stride_word(&view);
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: is_texture_view(&view),
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+            }
+            let made = &views.made[&words];
+            self.copy_from(index, views.slot(made.at));
+            if made.twin && twins {
+                self.copy_from(self.raw + index, views.slot(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_slot(index, built.stride_word, built.address);
-            self.keep_ref(index, &built.kept);
-            Some(listed)
+            self.write_slot(index, made.stride_word, slot_address(&made.view));
+            self.keep(index, made.kept.clone());
+            Some(made.listed)
         })
     }
 
@@ -3004,11 +2960,6 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
-        // (A bind's entries go in one call, `BindCopies`: `from` is a slot of a thread's own
-        // heap, made once and not written again.)
-        if batch_copy(self.cpu(to), from, false) {
-            return;
-        }
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
@@ -3018,9 +2969,8 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            let at = batch_staged(false).unwrap_or_else(|| self.at(index));
-            null_view(at);
-            self.put_from(index, at);
+            null_view(self.at(index));
+            self.put(index);
             self.write_slot(index, 0, 0);
         }
         self.clear_twin(index);
@@ -3070,25 +3020,6 @@ impl HostHeap {
         };
         // A running submission may still read the old resource through
         // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
-        }
-    }
-
-    /// As [`HostHeap::keep`], from a reference: the clone only where the slot takes it (a
-    /// record's descriptor copied again is not an AddRef a draw).
-    fn keep_ref(&self, index: u32, resource: &Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.clone())
-        };
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
@@ -3273,32 +3204,10 @@ impl HostHeap {
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
-    /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot `index`.
+    /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
+    /// `index`.
     fn put(&self, index: u32) {
-        if let Some(at) = staged(self.sampler, 0) {
-            self.put_from(index, at);
-        }
-    }
-
-    /// The descriptor made at `at` goes to slot `index`: gathered in the bind's batch when one
-    /// is gathering, copied at once when not.
-    fn put_from(&self, index: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-        #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(index as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-        }
-        let dest = self.cpu(index);
-        if dest.ptr == at.ptr || batch_copy(dest, at, self.sampler) {
-            return;
-        }
-        let Some(host) = host() else { return };
-        let kind = if self.sampler {
-            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-        } else {
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-        };
-        // SAFETY: a slot of our heap, and one of this thread's heap slots.
-        unsafe { host.device.CopyDescriptorsSimple(1, dest, at, kind) };
+        self.copy_to(index, 0);
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
@@ -3502,19 +3411,16 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            // (A slot of this bind's batch, so its entries can go in one call; the thread's one
-            // slot 0 when no bind is gathering.)
-            let at = batch_staged(self.sampler).unwrap_or_else(|| self.at(index));
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, at, self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
-                null_for(&view, at);
+                null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
-                self.put_from(index, at);
+                self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
@@ -3648,7 +3554,7 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                 unsafe {
                     host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
-                        NumDescriptors: SLOTS * THREADS,
+                        NumDescriptors: 2 * THREADS,
                         ..Default::default()
                     })
                 }
@@ -3671,264 +3577,8 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     let place = PLACE.try_with(|p| p.0).ok().flatten()?;
     let kind = usize::from(sampler);
     Some(D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: stage.starts[kind] + (SLOTS * place + which) as usize * stage.steps[kind],
+        ptr: stage.starts[kind] + (2 * place + which) as usize * stage.steps[kind],
     })
-}
-
-/// Slots each thread has in the staged heaps: 0 the one a descriptor is made in, 1 its twin,
-/// and 2.. the ones a draw's table entries are made in, one each, so that one `CopyDescriptors`
-/// can carry them all ([`BindCopies`]); a batch that fills them flushes.
-const SLOTS: u32 = 18;
-
-/// Whether a draw's table entries are copied in one `CopyDescriptors` (`VICTORY_BIND_BATCH=0`:
-/// each copied as it is made, as before).
-fn batch_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_BATCH").is_none_or(|v| v != "0"))
-}
-
-/// The table entries one bind writes, gathered so that a run of them goes to the queue in one
-/// [`CopyDescriptors`] call: a staged slot per entry makes the sources distinct and stable until
-/// the flush, and the slots written, and their order, are the ones each entry would have had on
-/// its own.
-///
-/// [`CopyDescriptors`]: windows::Win32::Graphics::Direct3D12::ID3D12Device::CopyDescriptors
-/// Nanoseconds in `BindCopies::flush`: the runs' grouping, the `CopyDescriptors`
-/// calls, then how many flushes and how many calls they made (diagnostics).
-#[cfg(feature = "diagnostics")]
-pub(crate) static COPY_NS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// Those four, taken: the runs' nanoseconds, the calls', the flushes and the
-/// calls themselves.
-#[cfg(feature = "diagnostics")]
-pub(crate) fn take_copy_ns() -> [u64; 4] {
-    std::array::from_fn(|i| COPY_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
-}
-
-#[derive(Default)]
-pub(crate) struct BindCopies {
-    /// Staged slots of this bind in use (after the two of [`staged`]).
-    used: u32,
-    /// (destination handle, source handle, heap type) in the order they were asked for.
-    entries: Vec<(usize, usize, u8)>,
-    /// Calls made since the bind began, flushes in the middle included.
-    calls: u32,
-    /// Entries carried by them.
-    done: u32,
-}
-
-thread_local! {
-    /// The bind this thread is gathering table entries for (`None`: none, or batching off).
-    static BATCH: std::cell::RefCell<Option<BindCopies>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The runs `entries` make for one `CopyDescriptors` call: entries of one heap type, in the
-/// order they were asked for (each run becomes one call).
-fn runs(entries: &[(usize, usize, u8)]) -> Vec<Vec<(usize, usize, u8)>> {
-    entries.chunk_by(|a, b| a.2 == b.2).map(<[(usize, usize, u8)]>::to_vec).collect()
-}
-
-impl BindCopies {
-    /// Starts gathering this bind's table entries.
-    pub(crate) fn begin() {
-        BATCH.with(|b| *b.borrow_mut() = batch_on().then(BindCopies::default));
-    }
-
-    /// Ends it: what is gathered goes at once; (calls, entries) tell what it took.
-    pub(crate) fn end() -> (u32, u32) {
-        let Some(mut me) = BATCH.with(|b| b.borrow_mut().take()) else {
-            return (0, 0);
-        };
-        me.flush();
-        (me.calls, me.done)
-    }
-
-    fn flush(&mut self) {
-        #[cfg(feature = "diagnostics")]
-        let runs_at = std::time::Instant::now();
-        let runs = runs(&self.entries);
-        #[cfg(feature = "diagnostics")]
-        {
-            COPY_NS[0].fetch_add(runs_at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            COPY_NS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.entries.clear();
-        self.used = 0;
-        let Some(host) = host() else {
-            return;
-        };
-        #[cfg(feature = "diagnostics")]
-        let calls_at = std::time::Instant::now();
-        for run in runs {
-            let dest: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> =
-                run.iter().map(|&(to, _, _)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to }).collect();
-            let src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> =
-                run.iter().map(|&(_, at, _)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at }).collect();
-            let ones = vec![1u32; run.len()];
-            let kind = if run[0].2 == 0 {
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-            } else {
-                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-            };
-            // SAFETY: slots of our heaps and of this thread's staged ones, each range one.
-            unsafe {
-                host.device.CopyDescriptors(run.len() as u32, dest.as_ptr(), Some(ones.as_ptr()), run.len() as u32, src.as_ptr(), Some(ones.as_ptr()), kind);
-            }
-            self.calls += 1;
-            self.done += run.len() as u32;
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            COPY_NS[1].fetch_add(calls_at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            COPY_NS[3].fetch_add(self.calls as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.entries.clear();
-        self.used = 0;
-    }
-}
-
-/// A staged slot of this thread's to make the next table entry in: `None` when batching is off
-/// or no bind is gathering (the descriptor is made where it was and copied at once).
-pub(crate) fn batch_staged(sampler: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-    BATCH.with(|b| {
-        let mut b = b.borrow_mut();
-        let me = b.as_mut()?;
-        if me.used + 2 > SLOTS {
-            me.flush();
-        }
-        let slot = me.used;
-        me.used += 1;
-        staged(sampler, 2 + slot)
-    })
-}
-
-/// Slot `to` takes the descriptor made at `at`: gathered when a bind is gathering (`true`),
-/// copied at once when not (`false`).
-pub(crate) fn batch_copy(to: D3D12_CPU_DESCRIPTOR_HANDLE, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) -> bool {
-    BATCH.with(|b| {
-        let mut b = b.borrow_mut();
-        let Some(me) = b.as_mut() else {
-            return false;
-        };
-        let kind = u8::from(sampler);
-        // A slot written twice, or another heap type, ends the run: the last write wins, as it
-        // did one call at a time, and a run holds one type.
-        if me.entries.last().is_some_and(|&(_, _, k)| k != kind) || me.entries.iter().any(|&(d, _, _)| d == to.ptr) {
-            me.flush();
-        }
-        me.entries.push((to.ptr, at.ptr, kind));
-        if me.entries.len() + 2 >= SLOTS as usize {
-            me.flush();
-        }
-        true
-    })
-}
-
-#[cfg(test)]
-mod bind_batch_tests {
-    use super::*;
-
-    fn handle(slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 + 32 * slot }
-    }
-
-    fn dest(slot: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x8000 + 32 * slot }
-    }
-
-    fn gathered() -> Vec<(usize, usize)> {
-        BATCH.with(|b| {
-            b.borrow()
-                .as_ref()
-                .map(|me| me.entries.iter().map(|&(d, s, _)| (d, s)).collect())
-                .unwrap_or_default()
-        })
-    }
-
-    /// The entries a bind gathers are the ones it was asked for, in that order, one run each.
-    #[test]
-    fn a_binds_entries_are_gathered_in_the_order_they_were_asked_for() {
-        if !batch_on() {
-            return; // (batching off: nothing gathered, each copied as it is made)
-        }
-        BindCopies::begin();
-        for i in 0..4 {
-            assert!(batch_copy(dest(i), handle(i), false));
-        }
-        assert_eq!(gathered(), (0..4).map(|i| (dest(i).ptr, handle(i).ptr)).collect::<Vec<_>>());
-        // (Left gathered, as a bind that returns early leaves them: the next `begin` clears.)
-        BindCopies::begin();
-        assert!(gathered().is_empty());
-        // (Not `end`: that would copy into handles no heap has here.)
-        for i in 0..2 {
-            assert!(batch_copy(dest(i), handle(i), true));
-        }
-        assert_eq!(gathered(), (0..2).map(|i| (dest(i).ptr, handle(i).ptr)).collect::<Vec<_>>());
-        BindCopies::begin(); // (clears: no driver here)
-    }
-
-    /// Runs are one heap type each, in order, so the calls they make are too.
-    #[test]
-    fn runs_hold_one_heap_type_each() {
-        let entries = [
-            (0x10, 0x20, 0u8),
-            (0x18, 0x28, 0),
-            (0x20, 0x30, 1),
-            (0x28, 0x38, 1),
-            (0x30, 0x40, 0),
-        ];
-        let runs = runs(&entries);
-        assert_eq!(runs.len(), 3);
-        assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
-        assert_eq!(runs[0], entries[..2].to_vec());
-        assert_eq!(runs[1], entries[2..4].to_vec());
-        assert_eq!(runs[2], entries[4..].to_vec());
-    }
-
-    /// What gathering a draw's 15 entries costs with no card, and the calls they come to; the
-    /// driver's own 2–3 µs a call is not timed here (no card), only the host side is.
-    #[test]
-    #[ignore]
-    fn bind_batch_bench() {
-        if !batch_on() {
-            println!("batching is off (VICTORY_BIND_BATCH=0)");
-            return;
-        }
-        let best = |f: &mut dyn FnMut()| {
-            let mut best = u128::MAX;
-            for _ in 0..500 {
-                let at = std::time::Instant::now();
-                f();
-                best = best.min(at.elapsed().as_nanos());
-            }
-            best
-        };
-        let mut gather = || {
-            // What a draw does: begin, one push an entry, then the runs the flush would copy
-            // (the copy itself needs a card: its 2–3 µs is what the batching saves).
-            BindCopies::begin();
-            for i in 0..15 {
-                assert!(batch_copy(dest(i * 3), handle(i), false));
-            }
-            let entries = BATCH.with(|b| b.borrow().as_ref().map_or(0, |me| me.entries.len()));
-            std::hint::black_box(runs(&[(0usize, 0usize, 0u8); 0]));
-            std::hint::black_box(entries);
-            BindCopies::begin();
-        };
-        let mut singles = || {
-            // The shape without a batch: each entry its own `CopyDescriptorsSimple` (host side
-            // only: the calls themselves need a device).
-            for i in 0..15 {
-                std::hint::black_box((dest(i * 3), handle(i)));
-            }
-        };
-        println!(
-            "\n15 entries gathered and split: {} ns, one call; 15 entries one at a time: {} ns of host time, 15 calls",
-            best(&mut gather),
-            best(&mut singles)
-        );
-    }
 }
 
 /// Logs `what` the first time it happens.
@@ -3937,64 +3587,6 @@ macro_rules! once {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
-}
-
-#[cfg(test)]
-mod listed_cache_tests {
-    use super::*;
-
-    /// A record's words name the resource and its generation: another generation is another
-    /// record, so a view destroyed and made again is never the one copied.
-    #[test]
-    fn a_records_words_carry_its_generation() {
-        let first = [7u32, 0x1234, 5];
-        let again = [7u32, 0x1234, 6];
-        assert_ne!(first, again, "a rebuilt view is another key, and is made anew");
-        assert_eq!(first, [7u32, 0x1234, 5], "the same record is the same key");
-    }
-
-    /// With no card there is no descriptor to compare, so what is timed is the cache's own
-    /// work: a hit (a lookup and the shared entry) against a list that cleared what was noted
-    /// and inserted its entries again. Making a descriptor (`make_twinned`: Create*View alpha)
-    /// is what a hit skips, and it needs a card.
-    #[test]
-    #[ignore]
-    fn listed_cache_bench() {
-        use std::collections::HashMap;
-        use std::hash::BuildHasherDefault;
-        let words: Vec<[u32; 3]> = (0..200).map(|i| [VIEW_TAG, i, 1]).collect();
-        let mut built: HashMap<[u32; 3], std::sync::Arc<u32>, BuildHasherDefault<crate::host::AddressHash>> = Default::default();
-        for (i, &w) in words.iter().enumerate() {
-            built.insert(w, std::sync::Arc::new(i as u32));
-        }
-        let best = |f: &mut dyn FnMut()| {
-            let mut best = u128::MAX;
-            for _ in 0..500 {
-                let at = std::time::Instant::now();
-                f();
-                best = best.min(at.elapsed().as_nanos());
-            }
-            best
-        };
-        let mut hits = || {
-            for &w in &words {
-                std::hint::black_box(built.get(&w).cloned());
-            }
-        };
-        let mut cold = || {
-            // What a new list did: the per-list notes went, and each entry was inserted again.
-            let mut made: HashMap<[u32; 3], u32, BuildHasherDefault<crate::host::AddressHash>> = Default::default();
-            for (i, &w) in words.iter().enumerate() {
-                made.insert(w, i as u32);
-            }
-            std::hint::black_box(made.len());
-        };
-        println!(
-            "\n200 entries: cache hits {} ns (lookup + shared entry); a list clearing and inserting them again {} ns (the Create*View a hit skips is not timed here)",
-            best(&mut hits),
-            best(&mut cold)
-        );
-    }
 }
 
 /// A view description from its words, with the format as the host has it.
@@ -6389,27 +5981,18 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
-/// A host descriptor this thread made for a record, in the staged heap of [`ListViews`], kept
-/// across the lists that name the same record: a new list copies it rather than making it again
-/// (`HostHeap::make_listed`). The record's words name the resource and its generation, so a
-/// view destroyed and made again is another record, and the entry is never copied for it.
-struct Built {
-    /// Its descriptor's slot in the heap; its raw twin's is the next.
+struct ListView {
+    view: View,
+    /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
     stride_word: u32,
-    /// What the stride and the view-address tables show for it.
-    address: u64,
-    kept: Option<ID3D12Resource>,
-    kind: Option<victory_shader::native::ResourceType>,
-    texture: bool,
-    view: View,
+    kept: Kept,
+    listed: Listed,
 }
 
-/// The descriptors a thread made for its lists, by the record they were made from, in a heap
-/// the card does not see: each is made once however many lists name it ([`Built`]), and what
-/// the list being recorded noted of it ([`Listed`]: read at this epoch, tested, tabled) is
-/// cleared for each list.
+/// The descriptors a thread made for one recording of a list, by the record
+/// they were made from, in a heap the card does not see.
 ///
 /// The title's culling and lighting dispatches each bind a table of their own
 /// that differs in one constant buffer, and the same thirty views beside it:
@@ -6417,26 +6000,13 @@ struct Built {
 /// dispatch, some 2,500 indirect dispatches in the one recording job the
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor; a later list copies the same one.
+/// copies its descriptor.
 struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    /// What the list being recorded noted of each record it named.
-    made: std::collections::HashMap<[u32; 3], Listed, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The descriptors made for records, kept across lists.
-    built: std::collections::HashMap<[u32; 3], std::sync::Arc<Built>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// The next free two slots of the heap (a descriptor and its twin).
-    next: u32,
-    /// With diagnostics: the lists that cleared what was noted, and the descriptors copied
-    /// from [`built`] beside those made for the first time.
-    #[cfg(feature = "diagnostics")]
-    clears: u64,
-    #[cfg(feature = "diagnostics")]
-    hits: u64,
-    #[cfg(feature = "diagnostics")]
-    misses: u64,
+    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
@@ -6456,21 +6026,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews {
-                recording: 0,
-                heap,
-                step,
-                start,
-                made: Default::default(),
-                built: Default::default(),
-                next: 0,
-                #[cfg(feature = "diagnostics")]
-                clears: 0,
-                #[cfg(feature = "diagnostics")]
-                hits: 0,
-                #[cfg(feature = "diagnostics")]
-                misses: 0,
-            })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
 
@@ -6484,19 +6040,12 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// With diagnostics: of the descriptors `make_listed` was asked for, the ones copied from
-/// [`built`] (a record another list made) and the lists that cleared what was noted; the whole
-/// process's, for the frame line.
-#[cfg(feature = "diagnostics")]
-pub(crate) static LISTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words)?;
-        views.built.get(&words).map(|b| b.view.clone())
+        views.made.get(&words).map(|m| m.view.clone())
     })
 }
 
@@ -6506,7 +6055,7 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
             && let Some(made) = views.made.get_mut(&words)
         {
-            *made = listed;
+            made.listed = listed;
         }
     });
 }
