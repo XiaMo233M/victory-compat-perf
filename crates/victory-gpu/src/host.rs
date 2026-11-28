@@ -3979,6 +3979,7 @@ mod refresh_repeat {
             refresh_repeat_share = repeats as f64 / calls as f64,
             refresh_mb_window = bytes as f64 / 1e6,
             refresh_repeat_mb_window = repeat_bytes as f64 / 1e6,
+            refresh_skips_window = crate::shadow::take_skipped(),
             "refreshes of the window that just ended: how many asked for a range it had already asked for"
         );
     }

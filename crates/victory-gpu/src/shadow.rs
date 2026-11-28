@@ -3119,6 +3119,21 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Refreshes skipped because nothing new could be in them (`VICTORY_REFRESH_SKIP=1`).
+pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// How many refreshes were skipped since the last asking.
+pub(crate) fn take_skipped() -> u64 {
+    SKIPPED.swap(0, Ordering::Relaxed)
+}
+
+/// Whether a refresh that would find nothing new is skipped (`VICTORY_REFRESH_SKIP=1`: yes; off by
+/// default, as a refresh that is skipped wrongly reads old bytes on the card).
+fn refresh_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SKIP").is_some_and(|v| v == "1"))
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -4036,6 +4051,12 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // (`VICTORY_REFRESH_SKIP=1`, off: a refresh that would find nothing new costs nothing,
+        // asked before `watch::writes` makes the vector of written pages it would read.)
+        if refresh_skip() && self.nothing_new(from, to - from) {
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
