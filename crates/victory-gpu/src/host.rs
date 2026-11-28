@@ -3918,18 +3918,10 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
-/// What a submission's "copies in the card's memory" (`Host::card_before`)
-/// spends its time on, in blocks, and what each worked on: one line every
-/// 120 submissions (`copies_work::EVERY`). Three of the blocks are the
-/// spans `VICTORY_TIMELINE` writes ("copies in the card's memory: what
-/// changed", ": taken", ": the list"); this counts them whether a timeline
-/// runs or not, and the fourth — the recording of the compare that follows
-/// the submission's lists — has no span of its own. The fifth is the making
-/// of the `before` buffers of copies whose shader writes are declared for
-/// the first time, which sits between the walk and the taking.
-///
-/// `diagnostics` builds only: without the feature none of this exists, and
-/// what a submission does does not change.
+/// What a submission's "copies in the card's memory" (`Host::card_before`) spends its time
+/// on, and what each block worked on: one line every 120 submissions. The first three are the
+/// spans `VICTORY_TIMELINE` writes; the compare's recording and the before buffers have none.
+/// `diagnostics` builds only.
 #[cfg(feature = "diagnostics")]
 mod copies_work {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -4068,6 +4060,16 @@ mod copies_work {
         COUNTS.checks.fetch_add(checks as u64, Relaxed);
     }
 
+    /// The submitting thread waited `waited` for a round of the heaps' records
+    /// (`descriptor::begin_sync_heaps`'s guard): counted here so this line and the preparing
+    /// line's "waiting for the heaps' records" (the same interval, timed inside the guard) can
+    /// be checked one against the other.
+    pub(super) fn heaps(waited: std::time::Duration) {
+        HEAPS[0].fetch_add(1, Relaxed);
+        HEAPS[1].fetch_add(waited.as_nanos() as u64, Relaxed);
+    }
+    static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
     /// The line, and the counters start again.
     fn report() {
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
@@ -4118,6 +4120,8 @@ mod copies_work {
             copies_compare_pieces = count(&COUNTS.pieces),
             copies_compare_passes = count(&COUNTS.compare_passes),
             copies_checks = count(&COUNTS.checks),
+            copies_heaps_waits = count(&HEAPS[0]),
+            copies_heaps_wait_us = us(HEAPS[1].swap(0, Relaxed)),
             "copies in the card's memory: microseconds a submission and milliseconds a frame in its \
              blocks (what changed, the before buffers, taken, the list, compare, and the stage's picked, \
              declared and placed), and what the blocks worked on in a submission (one line per 120 submissions)"
@@ -7335,7 +7339,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        #[cfg(feature = "diagnostics")]
+        let heaps_wait = std::time::Instant::now();
         drop(heaps_synced);
+        #[cfg(feature = "diagnostics")]
+        copies_work::heaps(heaps_wait.elapsed());
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -13840,17 +13848,11 @@ mod memcpy_floor_bench {
     }
 }
 
-/// What the bookkeeping of "copies in the card's memory" (`Host::submit`,
-/// `host.rs:5808`-`5836`) costs, with no card: per range, per copy, and per
-/// placed copy, against [`memcpy_floor_bench`]'s 42 MB.
-///
-/// The sizes are the ones the logs of a heavy run give, not guesses: 3,421 to
-/// 3,607 copies in the card's memory (`E:\vt\steps-8-1.log`: "3462 copies
-/// 1261 MB"), 637 ranges shaders are declared to write a frame ("shader-
-/// written ranges: 637 steps"), and the ranges a frame sends up — 7,346 with
-/// the default 32-byte gap a send joins over, 97,853 with `VICTORY_SEND_GAP=0`.
-///
-/// `cargo test -p victory-gpu --features diagnostics copies_stage -- --ignored --nocapture`
+/// What the bookkeeping of "copies in the card's memory" costs with no card: per range, per
+/// copy, per placed copy, against [`memcpy_floor_bench`]'s 42 MB. Sizes from the logs of a
+/// heavy run (3,421–3,607 copies; 637 declared ranges; 7,346 ranges a frame, 97,853 with
+/// `VICTORY_SEND_GAP=0`). `cargo test -p victory-gpu --features diagnostics copies_stage --
+/// --ignored --nocapture`
 #[cfg(test)]
 mod copies_stage_bench {
     use super::Step;
@@ -14188,11 +14190,8 @@ mod copies_stage_bench {
             );
         }
 
-        // What taking the copies that changed costs, against walking every
-        // copy there is (`shadow.rs`'s `DIRTY`): a submission sends up 3.1 to
-        // 4.5 copies of the 3,442 a frame has, 24 submissions a frame
-        // (`E:\vt\diag.log`: "copies_dirty_copies=4.458", "copies_frames=5"
-        // for 120 submissions).
+        // Taking the copies that changed against walking every copy (`shadow.rs`'s `DIRTY`):
+        // 3.1–4.5 copies of the 3,442 a frame has, 24 submissions a frame (`E:\vt\diag.log`).
         println!("\nthe copies in the card's memory, taken a submission (`shadow::card_dirty`)");
         for (copies, changed) in [(3_442usize, 4usize), (3_442, 1), (700, 4), (3_442, 32)] {
             let (walk, queue) = crate::shadow::card_dirty_bench(copies, changed, 24);
