@@ -4760,29 +4760,9 @@ mod split6_work {
     }
 }
 
-/// What `Batch::refresh_front` (`host.rs:9524`) spends its per-call 418 µs and
-/// its 16.7 ms a frame on, segment by segment: the walk of every list's steps,
-/// `front_spans`, the width counts, the two halves of `ahead_and_pending` (the
-/// `ahead` inserts and the checks), the write-watch asking, the copies on the
-/// threads, and the flush's accounting — plus a residual for anything between
-/// the timers, and the `SPLIT[6]` window itself so the two lines can be
-/// cross-checked.
-///
-/// Two things it is built to settle without depending on a divisor that may be
-/// wrong:
-///
-/// - **the share** of each segment of the whole function. Shares are exact
-///   ratios of the same nanoseconds, so `share × the frame line's refreshes`
-///   gives each segment's milliseconds a frame whatever the frame count is;
-/// - **the residual**: `front_call_us` − the segments. A residual near the
-///   whole would mean a segment has no timer; the segments were chosen so that
-///   it is near nothing.
-///
-/// `front_span_us` is the `SPLIT[6]` window (`started` to the end), which is
-/// what `split6_work::front` measures: the two must agree, and where they do
-/// not, the one to trust is this one (`front_call_us` holds the walk too).
-///
-/// `diagnostics` builds only: without the feature none of this exists.
+/// `Batch::refresh_front`'s per-call time, segment by segment, with **the share**
+/// of each of the whole call (exact, so `share × the frame line's refreshes` cannot
+/// be wrong however the frame count is) and a residual for anything between.
 #[cfg(feature = "diagnostics")]
 mod front_work {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -4919,23 +4899,8 @@ mod front_work {
     }
 }
 
-/// What the refreshes' real byte movement comes to: `Self::update` of each
-/// span `Batch::refresh_front` hands to the threads (`host.rs:9830`) — the
-/// bytes it was asked to move (`to − from`), the sizes those calls come in,
-/// and the bandwidth they make against this machine's floor
-/// ([`memcpy_floor_bench`]: 42 MB in 3.825 ms, 11.5 GB/s).
-///
-/// The bytes are the *requested* ones: [`crate::shadow::Shadow::update`]
-/// (shadow.rs:3929) cuts a span around the ranges shaders are writing and may
-/// copy less (its `update_free` parts). `PREPARING[1]` — which every refresh
-/// path adds its copied bytes to — is printed beside them as a cross-check.
-///
-/// The durations are **summed over the threads**, so `copy_bytes_gbps` is a
-/// per-thread throughput, which is what the floor is: one memcpy on one
-/// thread. `copy_bytes_parallel` is that sum over the wall time, the number of
-/// copies in flight.
-///
-/// `diagnostics` builds only: without the feature none of this exists.
+/// The refreshes' real byte movement: `Self::update` of each span — the bytes
+/// asked for, their sizes and the per-thread bandwidth against the 15 GB/s floor.
 #[cfg(feature = "diagnostics")]
 mod copy_bytes_work {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -5071,34 +5036,10 @@ mod copy_bytes_work {
     }
 }
 
-/// What "copying back" spends its per-frame 25.6 ms on: [`Host::card_back`]
-/// (`host.rs:6299`) — the pieces the compare on the card found written, fetched
-/// and merged into title memory — and what those pieces are.
-///
-/// A submission's blocks, in order:
-///
-/// - `pick`: `plan.picked_found` and the per-range, per-piece scan of the
-///   compare's flags, with the dedupe (`seen`);
-/// - `alloc`: the memory the fetched bytes come down in, when it has to be
-///   made (`shared_buffer`);
-/// - `record`: the fetching list — one `CopyBufferRegion` a piece, `Close`,
-///   `ExecuteCommandLists`;
-/// - `wait`: `Signal`, `SetEventOnCompletion`, **`WaitForSingleObject(INFINITE)`**
-///   — the round trip to the card and back, which no bookkeeping can shorten;
-/// - `merge`: `Shadow::card_merge` of each piece into title memory, on eight
-///   threads when there are eight pieces or more (`wide_merge`);
-/// - `tail`: the bookkeeping (`COPY_BACK[1]`, `copystat`).
-///
-/// The bytes are counted twice on purpose: what was **fetched** (the pieces'
-/// bytes, `back_fetched_*`) and what was **merged** into title memory (the sum
-/// of `written`, which is what `COPY_BACK[1]` adds and the frame line prints as
-/// "copying back ... MB"). `back_copy_back_frame_mb` is `COPY_BACK[1]`'s own
-/// growth over the window and `back_bytes_ratio` is the merged count over it:
-/// a ratio away from 1 means the probe counts something else, which is how
-/// t10's byte count was caught (3,636 MB a frame against the frame line's
-/// 65.1).
-///
-/// `diagnostics` builds only: without the feature none of this exists.
+/// "Copying back"'s blocks (`Host::card_back`), the pieces and their sizes, the
+/// bytes fetched beside the bytes merged (`COPY_BACK[1]`'s growth, for the
+/// cross-check), and the fetch round trips by path: the relay's (one a landing,
+/// over every flight in it) and `card_back`'s (one a submission with pieces).
 #[cfg(feature = "diagnostics")]
 mod back_work {
     use super::COPY_BACK;
@@ -5138,9 +5079,29 @@ mod back_work {
     static BUCKET_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    /// The fetch round trips, by the path that made them: [`RELAY`] is
+    /// [`Host::relay_card_back`]'s (one a landing, over every flight in it),
+    /// [`SYNC`] is [`Host::card_back`]'s (one a submission that has pieces).
+    pub(super) const RELAY: usize = 0;
+    pub(super) const SYNC: usize = 1;
+    static ROUND_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ROUND_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ROUND_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ROUND_EXEC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static ROUND_WAIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     /// `COPY_BACK[1]` when the window opened, for its growth over it.
     static COPY_BACK_BASE: AtomicU64 = AtomicU64::new(0);
     static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    /// One fetch round trip: `pieces` of `bytes`, `execute` its nanoseconds up
+    /// to the signal, `wait` those of the wait itself.
+    pub(super) fn roundtrip(kind: usize, pieces: usize, bytes: u64, execute: u64, wait: u64) {
+        ROUND_CALLS[kind].fetch_add(1, Relaxed);
+        ROUND_PIECES[kind].fetch_add(pieces as u64, Relaxed);
+        ROUND_BYTES[kind].fetch_add(bytes, Relaxed);
+        ROUND_EXEC[kind].fetch_add(execute, Relaxed);
+        ROUND_WAIT[kind].fetch_add(wait, Relaxed);
+    }
 
     fn bucket(len: usize) -> usize {
         BUCKETS.iter().position(|&most| len <= most).unwrap_or(BUCKETS.len())
@@ -5212,6 +5173,12 @@ mod back_work {
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
         let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
         let ns: [u64; 7] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        // (The fetch round trips, by path, and their two halves.)
+        let round_calls: [u64; 2] = std::array::from_fn(|i| ROUND_CALLS[i].swap(0, Relaxed));
+        let round_pieces: [u64; 2] = std::array::from_fn(|i| ROUND_PIECES[i].swap(0, Relaxed));
+        let round_bytes: [u64; 2] = std::array::from_fn(|i| ROUND_BYTES[i].swap(0, Relaxed));
+        let round_exec: [u64; 2] = std::array::from_fn(|i| ROUND_EXEC[i].swap(0, Relaxed));
+        let round_wait: [u64; 2] = std::array::from_fn(|i| ROUND_WAIT[i].swap(0, Relaxed));
         // (What the frame line's "copying back" is made of: `COPY_BACK[1]`'s
         // growth over this window. Read, not taken, so the frame line keeps it.)
         let now = COPY_BACK[1].load(Relaxed);
@@ -5287,13 +5254,24 @@ mod back_work {
             back_pick_share = share(PICK),
             back_gbps = if ns[MERGE] > 0 { merged as f64 / ns[MERGE] as f64 } else { 0.0 },
             back_floor_ms_frame = if ok { (merged as f64 / frames as f64) / (FLOOR * 1e9) * 1e3 } else { 0.0 },
-            "copying back (Host::card_back): a submission's microseconds in its blocks (picking the \
-             pieces out of the compare, the fetch memory, the fetching list's recording, the wait for \
-             the card, the merge into title memory, the bookkeeping) and the share of the whole; the \
-             pieces a call and a frame, their size buckets, the bytes fetched and merged, \
-             COPY_BACK[1]'s own growth and the ratio of the merged bytes to it; the merge's GB/s \
-             against this machine's 15 GB/s floor (one line per 120 submissions; per frame only where \
-             back_ok is 1)"
+            fetch_roundtrips_frame = if ok { (round_calls[0] + round_calls[1]) as f64 / frames as f64 } else { 0.0 },
+            fetch_mb_frame = if ok { (round_bytes[0] + round_bytes[1]) as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_pieces_frame = if ok { (round_pieces[0] + round_pieces[1]) as f64 / frames as f64 } else { 0.0 },
+            fetch_wait_ms_frame = if ok { (round_wait[0] + round_wait[1]) as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_execute_ms_frame = if ok { (round_exec[0] + round_exec[1]) as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_roundtrip_us = (round_wait[0] + round_wait[1] + round_exec[0] + round_exec[1]) as f64
+                / (round_calls[0] + round_calls[1]).max(1) as f64
+                / 1e3,
+            fetch_relay_roundtrips_frame = if ok { round_calls[0] as f64 / frames as f64 } else { 0.0 },
+            fetch_sync_roundtrips_frame = if ok { round_calls[1] as f64 / frames as f64 } else { 0.0 },
+            fetch_relay_wait_ms_frame = if ok { round_wait[0] as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_sync_wait_ms_frame = if ok { round_wait[1] as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_relay_mb_frame = if ok { round_bytes[0] as f64 / 1e6 / frames as f64 } else { 0.0 },
+            fetch_sync_mb_frame = if ok { round_bytes[1] as f64 / 1e6 / frames as f64 } else { 0.0 },
+            "…the fetch round trips by path: fetch_roundtrips_frame is what the frame line's \"more \
+             waits for the card\" counts, split into the relay's landings (one round trip a landing, \
+             over every flight in it) and card_back's (one a submission with pieces), with their \
+             pieces, bytes, execute and wait milliseconds (a line every 120 submissions)"
         );
     }
 }
@@ -6252,6 +6230,8 @@ impl Host {
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let copy_queue = f.queue.clone();
         let waiting = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut execute_ns, mut wait_ns) = (0u64, 0u64);
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
         let ahead = match copy_queue {
@@ -6275,10 +6255,17 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
+                    #[cfg(feature = "diagnostics")]
+                    let wait_at = std::time::Instant::now();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     WaitForSingleObject(event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        execute_ns = wait_at.duration_since(waiting).as_nanos() as u64;
+                        wait_ns = wait_at.elapsed().as_nanos() as u64;
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6290,10 +6277,17 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
+                #[cfg(feature = "diagnostics")]
+                let wait_at = std::time::Instant::now();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
                 WaitForSingleObject(event, INFINITE);
+                #[cfg(feature = "diagnostics")]
+                {
+                    execute_ns = wait_at.duration_since(waiting).as_nanos() as u64;
+                    wait_ns = wait_at.elapsed().as_nanos() as u64;
+                }
                 Ok(after)
             })()
         };
@@ -6303,6 +6297,8 @@ impl Host {
         };
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        back_work::roundtrip(back_work::RELAY, pieces.len(), total, execute_ns, wait_ns);
         {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
@@ -6582,6 +6578,8 @@ impl Host {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
             let waiting = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let (mut execute_ns, mut wait_ns) = (0u64, 0u64);
             let (allocator, list) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
@@ -6607,12 +6605,17 @@ impl Host {
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
                     #[cfg(feature = "diagnostics")]
-                    back_work::block(back_work::WAIT, wait_at);
+                    {
+                        execute_ns = wait_at.duration_since(waiting).as_nanos() as u64;
+                        wait_ns = back_work::block(back_work::WAIT, wait_at);
+                    }
                     stood(waiting);
                     working(was_working);
                     Ok(())
                 })()
             };
+            #[cfg(feature = "diagnostics")]
+            back_work::roundtrip(back_work::SYNC, pieces.len(), total, execute_ns, wait_ns);
             if let Err(e) = ran {
                 fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
             }

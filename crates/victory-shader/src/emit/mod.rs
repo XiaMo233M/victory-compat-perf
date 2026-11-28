@@ -590,19 +590,19 @@ pub fn emit(
         // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
+        // validated wave32 PSOs on RTX. Explicit policy wins: their digests are all it takes,
+        // the switch is not consulted (and must not be able to close them).
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-            );
+            && SCENE_KERNELS.contains(&c.digest);
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
-        let driver_loop = wide_option.is_none()
-            && c.part(FourCC::DXIL).is_none()
+        //
+        // This used to be switched off by `VICTORY_WAVE_WIDE`, so that an explicit request
+        // for the wide form won over it. The switch now opens only [`WIDE_GROUPS`], so a
+        // program this route translates keeps it either way.
+        let driver_loop = c.part(FourCC::DXIL).is_none()
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
@@ -732,13 +732,43 @@ pub fn emit(
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
 }
 
+/// The two archived scene kernels' containers, by the digest each carries at 0x04
+/// (`dxbc.rs:61`): one logical wave per thread group, validated wave32 PSOs on RTX. Their
+/// digests alone let the wave-wide form in, whether `VICTORY_WAVE_WIDE` is set or not, and
+/// the switch cannot close them.
+const SCENE_KERNELS: &[[u8; 16]] = &[
+    [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
+    [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c],
+];
+
+/// The containers the wave-wide form of [`widen`] is opened for, and only with
+/// `VICTORY_WAVE_WIDE=1`. Their cross-lane code sits in a lane-branch region with LDS reads
+/// and writes (`lower.rs:1005`), which no other form translates. The key is the container's
+/// own digest, the 16 bytes at 0x04 of the file (`dxbc.rs:61`), not the blake3 hash a run's
+/// log names a shader by: `#02384a60fda6f2d0` is that hash of the one `vfx_triangleClip:
+/// CS_DefragHeap_ComputeRelocations_9e6def81_Wrapped`.
+///
+/// The switch alone opens nothing: with every thread group let through, the pack's
+/// translation removed the host device on an RTX 5070 Ti after 37 submissions (`host GPU
+/// device removed`, t13), as runs 121-124 lost the card to it before. Nothing may be added
+/// on a validator's word alone — a validated translation still hung the host — so each entry
+/// needs a game run with `VICTORY_WAVE_WIDE=1`; being listed here is the only way in. (The
+/// [`SCENE_KERNELS`] are the other, separate, always-on list.)
+const WIDE_GROUPS: &[[u8; 16]] = &[
+    // `#02384a60fda6f2d0`, `CS_DefragHeap_ComputeRelocations`, 128 threads: emits and
+    // validates (t13). (The other kernel of the pair, `#6b82bc7d22016cb5`, does not: its
+    // shared memory is the host's 32 KiB before the split's 132 bytes.)
+    [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6],
+];
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
 /// it translates or a branch cannot be widened. Only where a thread group is one console
 /// wave: with several, the waves of a group would decide differently and a barrier inside
-/// such a branch would wait for threads that never come.
+/// such a branch would wait for threads that never come — unless the container is one of
+/// [`WIDE_GROUPS`] and `VICTORY_WAVE_WIDE=1` asks for it.
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -750,15 +780,45 @@ fn widen(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
+    // `VICTORY_WAVE_WIDE=1` asks for the wave-wide form; what it opens is [`WIDE_GROUPS`],
+    // nothing else: the switch with every thread group let through removed the host device
+    // (t13). The archived [`SCENE_KERNELS`] keep their form by digest in either state.
+    let asked = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+    let listed = WIDE_GROUPS.contains(&c.digest);
+    if asked && !listed && !SCENE_KERNELS.contains(&c.digest) {
+        if why {
+            eprintln!(
+                "WAVE64-WIDE refused: VICTORY_WAVE_WIDE=1, this container is in neither WIDE_GROUPS nor SCENE_KERNELS (digest {:02x?})",
+                c.digest
+            );
+        }
+        return Err(NOT);
+    }
     match native.io {
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs) => {
+            // A thread group of several console waves: each wave decides its own branches, so
+            // a group barrier inside one taken wave-wide waits for threads that never come
+            // (runs 121-124 lost the card in a submission of two programs that had just moved
+            // to this form). Only a container listed in [`WIDE_GROUPS`], and only with
+            // `VICTORY_WAVE_WIDE=1`, gets here.
             if why {
-                eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
+                eprintln!(
+                    "WAVE64-WIDE {}: thread groups of {:?}, container digest {:02x?}",
+                    if asked {
+                        "tried (VICTORY_WAVE_WIDE=1, opened: a barrier in a widened branch waits for threads that never come)"
+                    } else {
+                        "not tried (VICTORY_WAVE_WIDE is not 1)"
+                    },
+                    cs.threads,
+                    c.digest
+                );
             }
-            return Err(NOT);
+            if !asked {
+                return Err(NOT);
+            }
         }
         _ => return Err(NOT),
     }
