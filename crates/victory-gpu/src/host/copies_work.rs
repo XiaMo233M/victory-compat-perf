@@ -1,0 +1,196 @@
+//! What a submission's "copies in the card's memory" (`Host::card_before`) spends
+//! its time on, and what each block worked on: one line every 120 submissions.
+
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The blocks, in the order a submission runs them (of `Host::card_before`, then the
+    /// stage's picked, declared writes and placed copies).
+    pub(super) const WHAT_CHANGED: usize = 0;
+    pub(super) const WHOLE_BUFFERS: usize = 1;
+    pub(super) const TAKEN: usize = 2;
+    pub(super) const THE_LIST: usize = 3;
+    pub(super) const COMPARE: usize = 4;
+    /// `picked::declare` and the `Shadow::writing` calls of what it found.
+    pub(super) const PICKED: usize = 5;
+    /// `declared_writes`: every step of every list of the submission walked.
+    pub(super) const DECLARED: usize = 6;
+    /// The placed copies drained (`Shadow::placed_copy`, shadow.rs:4243).
+    pub(super) const PLACED: usize = 7;
+    /// The part no other block covers: the declared Vec and `picked::with`, the looked Vec, and
+    /// the queue's order lock, from a submission's start to its first block.
+    pub(super) const PRE: usize = 8;
+
+    /// How many submissions one line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    /// Nanoseconds a submission in each block; the line's submissions. (A window is 119
+    /// submissions' blocks and one start.)
+    static NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    /// The frame of the last line, for the frames a line covers.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+    /// What the blocks worked on, summed over a line's submissions.
+    struct Counts {
+        /// Shader-written ranges a copy, and ranges only looked at.
+        declared_copies: AtomicU64,
+        declared_ranges: AtomicU64,
+        looked: AtomicU64,
+        /// The copies walked (`card_dirty`), their dirty ranges, their bytes.
+        dirty_copies: AtomicU64,
+        dirty_ranges: AtomicU64,
+        dirty_bytes: AtomicU64,
+        /// Copies sent whole, and submissions that took their bytes (`send`).
+        whole: AtomicU64,
+        own: AtomicU64,
+        /// Copies the sending list recorded one by one, and its passes.
+        up_regions: AtomicU64,
+        up_passes: AtomicU64,
+        /// The compare's plan: spans, compared, pieces, passes, checks.
+        spans: AtomicU64,
+        compared: AtomicU64,
+        pieces: AtomicU64,
+        compare_passes: AtomicU64,
+        checks: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        declared_copies: AtomicU64::new(0),
+        declared_ranges: AtomicU64::new(0),
+        looked: AtomicU64::new(0),
+        dirty_copies: AtomicU64::new(0),
+        dirty_ranges: AtomicU64::new(0),
+        dirty_bytes: AtomicU64::new(0),
+        whole: AtomicU64::new(0),
+        own: AtomicU64::new(0),
+        up_regions: AtomicU64::new(0),
+        up_passes: AtomicU64::new(0),
+        spans: AtomicU64::new(0),
+        compared: AtomicU64::new(0),
+        pieces: AtomicU64::new(0),
+        compare_passes: AtomicU64::new(0),
+        checks: AtomicU64::new(0),
+    };
+
+    /// A submission of copies in the card's memory begins.
+    pub(super) fn submission() {
+        if (SUBMISSIONS.fetch_add(1, Relaxed) + 1) % EVERY == 0 {
+            report();
+        }
+    }
+
+    /// Block `which` ended; `since` is when it began.
+    pub(super) fn block(which: usize, since: std::time::Instant) {
+        NS[which].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// The ranges this submission declares, and those it only looks at.
+    pub(super) fn declared(copies: usize, ranges: usize, looked: usize) {
+        COUNTS.declared_copies.fetch_add(copies as u64, Relaxed);
+        COUNTS.declared_ranges.fetch_add(ranges as u64, Relaxed);
+        COUNTS.looked.fetch_add(looked as u64, Relaxed);
+    }
+
+    /// The copies walked for what changed, their ranges, their bytes.
+    pub(super) fn dirty(copies: usize, ranges: usize, bytes: u64) {
+        COUNTS.dirty_copies.fetch_add(copies as u64, Relaxed);
+        COUNTS.dirty_ranges.fetch_add(ranges as u64, Relaxed);
+        COUNTS.dirty_bytes.fetch_add(bytes, Relaxed);
+    }
+
+    /// Copies sent whole.
+    pub(super) fn whole(copies: usize) {
+        COUNTS.whole.fetch_add(copies as u64, Relaxed);
+    }
+
+    /// Whether the submission took its bytes into a memory of its own.
+    pub(super) fn own(used: bool) {
+        COUNTS.own.fetch_add(u64::from(used), Relaxed);
+    }
+
+    /// Copies the sending list was recorded for one by one.
+    pub(super) fn regions(count: usize) {
+        COUNTS.up_regions.fetch_add(count as u64, Relaxed);
+    }
+
+    /// Passes over copies the sending list has.
+    pub(super) fn passes_up(count: usize) {
+        COUNTS.up_passes.fetch_add(count as u64, Relaxed);
+    }
+
+    /// The compare's plan and the recording of it.
+    pub(super) fn compare(spans: usize, compared: usize, pieces: u64, passes: usize, checks: usize) {
+        COUNTS.spans.fetch_add(spans as u64, Relaxed);
+        COUNTS.compared.fetch_add(compared as u64, Relaxed);
+        COUNTS.pieces.fetch_add(pieces, Relaxed);
+        COUNTS.compare_passes.fetch_add(passes as u64, Relaxed);
+        COUNTS.checks.fetch_add(checks as u64, Relaxed);
+    }
+
+    /// The submitting thread waited `waited` for a round of the heaps' records (the guard's
+    /// own interval, which the preparing line reports too: they must agree).
+    pub(super) fn heaps(waited: std::time::Duration) {
+        HEAPS[0].fetch_add(1, Relaxed);
+        HEAPS[1].fetch_add(waited.as_nanos() as u64, Relaxed);
+    }
+    static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// The line, and the counters start again.
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let ns: [u64; 9] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let each = |n: u64| n as f64 / submissions as f64;
+        let us = |nanos: u64| each(nanos) / 1e3;
+        // (At the submissions a frame has: what the blocks come to a frame,
+        // where the bytes and the driver's calls are, not the submissions.)
+        let ms_frame = |nanos: u64| (nanos as f64 / 1e3) / frames.max(1) as f64;
+        let count = |cell: &AtomicU64| each(cell.swap(0, Relaxed));
+        tracing::info!(
+            copies_submissions = submissions,
+            copies_frames = frames,
+            copies_what_changed_us = us(ns[WHAT_CHANGED]),
+            copies_whole_us = us(ns[WHOLE_BUFFERS]),
+            copies_taken_us = us(ns[TAKEN]),
+            copies_the_list_us = us(ns[THE_LIST]),
+            copies_compare_us = us(ns[COMPARE]),
+            copies_what_changed_ms_frame = ms_frame(ns[WHAT_CHANGED]),
+            copies_whole_ms_frame = ms_frame(ns[WHOLE_BUFFERS]),
+            copies_taken_ms_frame = ms_frame(ns[TAKEN]),
+            copies_the_list_ms_frame = ms_frame(ns[THE_LIST]),
+            copies_compare_ms_frame = ms_frame(ns[COMPARE]),
+            copies_picked_us = us(ns[PICKED]),
+            copies_declared_us = us(ns[DECLARED]),
+            copies_placed_us = us(ns[PLACED]),
+            copies_picked_ms_frame = ms_frame(ns[PICKED]),
+            copies_declared_ms_frame = ms_frame(ns[DECLARED]),
+            copies_placed_ms_frame = ms_frame(ns[PLACED]),
+            copies_pre_us = us(ns[PRE]),
+            copies_pre_ms_frame = ms_frame(ns[PRE]),
+            // (Not of this stage: what one title copy into a copy in the
+            // card's memory costs it, `shadow::send_copied` walking every
+            // copy there is — 0.04 ms a call on 3,442 copies.)
+            copies_send_copied = crate::shadow::take_send_copied() as f64 / submissions as f64,
+            copies_declared_copies = count(&COUNTS.declared_copies),
+            copies_declared_ranges = count(&COUNTS.declared_ranges),
+            copies_looked = count(&COUNTS.looked),
+            copies_dirty_copies = count(&COUNTS.dirty_copies),
+            copies_dirty_ranges = count(&COUNTS.dirty_ranges),
+            copies_dirty_bytes = count(&COUNTS.dirty_bytes),
+            copies_whole = count(&COUNTS.whole),
+            copies_own = count(&COUNTS.own),
+            copies_up_regions = count(&COUNTS.up_regions),
+            copies_up_passes = count(&COUNTS.up_passes),
+            copies_spans = count(&COUNTS.spans),
+            copies_compared = count(&COUNTS.compared),
+            copies_compare_pieces = count(&COUNTS.pieces),
+            copies_compare_passes = count(&COUNTS.compare_passes),
+            copies_checks = count(&COUNTS.checks),
+            copies_heaps_waits = count(&HEAPS[0]),
+            copies_heaps_wait_us = us(HEAPS[1].swap(0, Relaxed)),
+            "copies in the card's memory: microseconds a submission and milliseconds a frame in its \
+             blocks (what changed, the before buffers, taken, the list, compare, and the stage's picked, \
+             declared and placed), and what the blocks worked on in a submission (one line per 120 submissions)"
+        );
+    }
