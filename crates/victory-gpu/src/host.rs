@@ -4125,6 +4125,1179 @@ mod copies_work {
     }
 }
 
+/// What a flush of refreshes spends the lists' steps' 13.8 ms a frame on, in
+/// blocks, and what the blocks worked on: one line every 120 flushes
+/// (`refresh_work::EVERY`).
+///
+/// A flush in front of a submission's steps (`Batch::refresh_front`) is
+/// measured in: the walk of every list's steps that collects the refreshes
+/// (`front_steps`), the checks that say a range has nothing to copy and the
+/// keeping of the others (`front_nothing` for the checks alone, `front_insert`
+/// for the rest of `ahead_and_pending`), the one write-watch asking for the
+/// kept ranges (`front_ask`), the copies on the threads (`front_copy`), and
+/// the flush's own accounting (`front_book`).
+///
+/// A flush at a title write (`Batch::flush`, `Batch::flush_all`) is measured
+/// in: taking the batch apart and clearing its index (`pending_apart`), the
+/// checks in the `retain` that drops what copies nothing (`pending_nothing`),
+/// the asking (`pending_ask`), the copies (`pending_copy`), and the rest —
+/// the `retain`'s own moving of the vector and the accounting
+/// (`pending_book`) —, and one copy's pending refresh before shaders write it
+/// (`Batch::flush_one`) in `one`, its checks in `one_nothing`.
+///
+/// The checks are also added up apart from the flushes they belong to: those
+/// that found nothing to copy (`nothing_dropped`, which is where the 4,597 a
+/// frame go) and those that found bytes (`nothing_kept`). What a check walks
+/// is counted as well: the number of checks, of those that found nothing, and
+/// the pages they covered (`crate::watch::nothing_new`: about 39 ns a page,
+/// `watch::bench_nothing_new`).
+///
+/// `diagnostics` builds only: without the feature none of this exists, and
+/// what a flush does does not change.
+#[cfg(feature = "diagnostics")]
+mod refresh_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The blocks of a flush in front of a submission's steps.
+    pub(super) const FRONT_STEPS: usize = 0;
+    pub(super) const FRONT_NOTHING: usize = 1;
+    pub(super) const FRONT_INSERT: usize = 2;
+    pub(super) const FRONT_ASK: usize = 3;
+    pub(super) const FRONT_COPY: usize = 4;
+    pub(super) const FRONT_BOOK: usize = 5;
+    /// The blocks of a flush at a title write.
+    pub(super) const PENDING_APART: usize = 6;
+    pub(super) const PENDING_NOTHING: usize = 7;
+    pub(super) const PENDING_ASK: usize = 8;
+    pub(super) const PENDING_COPY: usize = 9;
+    pub(super) const PENDING_BOOK: usize = 10;
+    /// One copy's pending refresh before shaders write it.
+    pub(super) const ONE: usize = 11;
+    pub(super) const ONE_NOTHING: usize = 12;
+    /// The checks, by what they found: nothing to copy, or bytes.
+    pub(super) const NOTHING_DROPPED: usize = 13;
+    pub(super) const NOTHING_KEPT: usize = 14;
+
+    /// The flushes a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    /// Which flush a check was of.
+    pub(super) const FRONT: u8 = 0;
+    pub(super) const PENDING: u8 = 1;
+    pub(super) const ONE_PATH: u8 = 2;
+
+    /// Nanoseconds of the flushes in each block, and the flushes of the line
+    /// being counted.
+    static NS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+    static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    /// The frame of the last line, for the frames a line covers.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+    /// What the blocks worked on, summed over a line's flushes.
+    struct Counts {
+        /// Spans a flush in front of the steps made, and those the checks
+        /// dropped (nothing to copy).
+        spans: AtomicU64,
+        dropped: AtomicU64,
+        /// Refreshes a flush at a title write took, and those the checks
+        /// dropped, and the calls of [`Batch::flush_one`].
+        pending: AtomicU64,
+        pending_dropped: AtomicU64,
+        one: AtomicU64,
+        /// The checks, of all three kinds, of those that found nothing, and
+        /// the pages the latter covered.
+        checks: AtomicU64,
+        checks_dropped: AtomicU64,
+        checks_pages_dropped: AtomicU64,
+        /// Copies refreshed on the threads, and one at a time.
+        copy_wide: AtomicU64,
+        copy_serial: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        spans: AtomicU64::new(0),
+        dropped: AtomicU64::new(0),
+        pending: AtomicU64::new(0),
+        pending_dropped: AtomicU64::new(0),
+        one: AtomicU64::new(0),
+        checks: AtomicU64::new(0),
+        checks_dropped: AtomicU64::new(0),
+        checks_pages_dropped: AtomicU64::new(0),
+        copy_wide: AtomicU64::new(0),
+        copy_serial: AtomicU64::new(0),
+    };
+
+    /// What came since `at` was taken is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Block `i` took `ns` (for a block already timed, whose parts are also
+    /// noted).
+    pub(super) fn took(i: usize, ns: u64) {
+        NS[i].fetch_add(ns, Relaxed);
+    }
+
+    /// Nanoseconds since `at`, without noting them.
+    pub(super) fn since(at: Instant) -> u64 {
+        at.elapsed().as_nanos() as u64
+    }
+
+    /// One `Shadow::nothing_new` of `[from, to)`, of `path`, which found
+    /// nothing to copy or bytes to copy.
+    pub(super) fn check(at: Instant, dropped: bool, path: u8, from: usize, to: usize) {
+        let ns = at.elapsed().as_nanos() as u64;
+        let slot = match path {
+            FRONT => FRONT_NOTHING,
+            PENDING => PENDING_NOTHING,
+            _ => ONE_NOTHING,
+        };
+        NS[slot].fetch_add(ns, Relaxed);
+        NS[if dropped { NOTHING_DROPPED } else { NOTHING_KEPT }].fetch_add(ns, Relaxed);
+        COUNTS.checks.fetch_add(1, Relaxed);
+        if dropped {
+            let page = crate::watch::PAGE;
+            COUNTS.checks_dropped.fetch_add(1, Relaxed);
+            COUNTS.checks_pages_dropped.fetch_add(to.div_ceil(page).saturating_sub(from / page) as u64, Relaxed);
+        }
+    }
+
+    /// A flush in front of the steps: `spans` made, `dropped` of them with
+    /// nothing to copy.
+    pub(super) fn front(spans: usize, dropped: usize) {
+        COUNTS.spans.fetch_add(spans as u64, Relaxed);
+        COUNTS.dropped.fetch_add(dropped as u64, Relaxed);
+    }
+
+    /// A flush at a title write: `refreshes` to check, `dropped` of them with
+    /// nothing to copy.
+    pub(super) fn pending(refreshes: usize, dropped: usize) {
+        COUNTS.pending.fetch_add(refreshes as u64, Relaxed);
+        COUNTS.pending_dropped.fetch_add(dropped as u64, Relaxed);
+    }
+
+    /// Copies refreshed on the threads, or one at a time.
+    pub(super) fn copies(count: usize, wide: bool) {
+        let cell = if wide { &COUNTS.copy_wide } else { &COUNTS.copy_serial };
+        cell.fetch_add(count as u64, Relaxed);
+    }
+
+    /// One copy's pending refresh before shaders write it.
+    pub(super) fn one() {
+        COUNTS.one.fetch_add(1, Relaxed);
+    }
+
+    /// A flush ended: one line every [`EVERY`].
+    pub(super) fn flushed() {
+        if (FLUSHES.fetch_add(1, Relaxed) + 1) % EVERY == 0 {
+            report();
+        }
+    }
+
+    /// Per flush and per frame, and what the blocks worked on; the counters
+    /// start again.
+    fn report() {
+        let flushes = FLUSHES.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed)).max(1);
+        let ns: [u64; 15] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let us = |nanos: u64| nanos as f64 / flushes as f64 / 1e3;
+        let ms_frame = |nanos: u64| nanos as f64 / 1e3 / frames as f64;
+        let count = |cell: &AtomicU64| cell.swap(0, Relaxed) as f64 / flushes as f64;
+        tracing::info!(
+            refresh_flushes = flushes,
+            refresh_frames = frames,
+            refresh_front_steps_us = us(ns[FRONT_STEPS]),
+            refresh_front_steps_ms_frame = ms_frame(ns[FRONT_STEPS]),
+            refresh_front_nothing_us = us(ns[FRONT_NOTHING]),
+            refresh_front_nothing_ms_frame = ms_frame(ns[FRONT_NOTHING]),
+            refresh_front_insert_us = us(ns[FRONT_INSERT]),
+            refresh_front_insert_ms_frame = ms_frame(ns[FRONT_INSERT]),
+            refresh_front_ask_us = us(ns[FRONT_ASK]),
+            refresh_front_ask_ms_frame = ms_frame(ns[FRONT_ASK]),
+            refresh_front_copy_us = us(ns[FRONT_COPY]),
+            refresh_front_copy_ms_frame = ms_frame(ns[FRONT_COPY]),
+            refresh_front_book_us = us(ns[FRONT_BOOK]),
+            refresh_front_book_ms_frame = ms_frame(ns[FRONT_BOOK]),
+            refresh_pending_apart_us = us(ns[PENDING_APART]),
+            refresh_pending_apart_ms_frame = ms_frame(ns[PENDING_APART]),
+            refresh_pending_nothing_us = us(ns[PENDING_NOTHING]),
+            refresh_pending_nothing_ms_frame = ms_frame(ns[PENDING_NOTHING]),
+            refresh_pending_ask_us = us(ns[PENDING_ASK]),
+            refresh_pending_ask_ms_frame = ms_frame(ns[PENDING_ASK]),
+            refresh_pending_copy_us = us(ns[PENDING_COPY]),
+            refresh_pending_copy_ms_frame = ms_frame(ns[PENDING_COPY]),
+            refresh_pending_book_us = us(ns[PENDING_BOOK]),
+            refresh_pending_book_ms_frame = ms_frame(ns[PENDING_BOOK]),
+            refresh_one_us = us(ns[ONE]),
+            refresh_one_ms_frame = ms_frame(ns[ONE]),
+            refresh_one_nothing_us = us(ns[ONE_NOTHING]),
+            refresh_one_nothing_ms_frame = ms_frame(ns[ONE_NOTHING]),
+            refresh_nothing_dropped_us = us(ns[NOTHING_DROPPED]),
+            refresh_nothing_dropped_ms_frame = ms_frame(ns[NOTHING_DROPPED]),
+            refresh_nothing_kept_us = us(ns[NOTHING_KEPT]),
+            refresh_nothing_kept_ms_frame = ms_frame(ns[NOTHING_KEPT]),
+            refresh_spans = count(&COUNTS.spans),
+            refresh_dropped = count(&COUNTS.dropped),
+            refresh_pending = count(&COUNTS.pending),
+            refresh_pending_dropped = count(&COUNTS.pending_dropped),
+            refresh_one_calls = count(&COUNTS.one),
+            refresh_checks = count(&COUNTS.checks),
+            refresh_checks_dropped = count(&COUNTS.checks_dropped),
+            refresh_checks_pages_dropped = count(&COUNTS.checks_pages_dropped),
+            refresh_copy_wide = count(&COUNTS.copy_wide),
+            refresh_copy_serial = count(&COUNTS.copy_serial),
+            "refreshes: microseconds a flush and milliseconds a frame in each block (front: the steps' \
+             walk, the checks, the rest of ahead_and_pending, the asking, the copies, the accounting; \
+             pending: taking apart, the checks, the asking, the copies, the rest; one: a copy's pending \
+             refresh), the checks by what they found (nothing to copy, bytes), and what a flush worked \
+             on (one line per 120 flushes)"
+        );
+    }
+}
+
+/// What [`Batch::add`] spends the lists' steps' 15.4 ms a frame on: the
+/// collection of a submission's refreshes (`HostList::run_deferred`'s
+/// `Step::Refresh`, one `add` a refresh), in blocks, and what the blocks
+/// worked on. One line every 120 submissions (`add_work::EVERY`).
+///
+/// A call is: the `ahead` lookup that may end it (the copy was refreshed in
+/// front of the steps, [`Batch::refresh_front`]), then — the gap switch unset,
+/// as it is — the `index` lookup (`ByCopy`: a `HashMap` with [`AddressHash`],
+/// no lock), then either the `min`/`max` of a copy already in the flush or
+/// `index`'s insert and a `refreshes` push (with an `Arc::clone`, the only
+/// atomic a call makes). With the switch set, the `kept` path instead.
+///
+/// The whole call is added up by what it found (first, repeat, done ahead) as
+/// well, and the collection loop of a submission (`add_work::pass`) apart from
+/// the calls: what is not an `add` in it (the step match, `taken`, the other
+/// arms) is the `collection` block minus the calls.
+///
+/// **A per-frame number must show its divisor.** `add_submissions`,
+/// `add_frames` and `add_window_ms` are the window's own counts; `add_fps` is
+/// what they make of a frame rate, and it has to sit by the frame line's fps
+/// before `*_ms_frame` means anything. When they disagree —
+/// `add_frame_ratio_ok` is 0 — the per-frame fields are printed as 0 rather
+/// than as a ratio of things that were never counted together.
+///
+/// `diagnostics` builds only: without the feature none of this exists, and
+/// what a call does does not change.
+#[cfg(feature = "diagnostics")]
+mod add_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The blocks of one call.
+    pub(super) const LOOKUP: usize = 0;
+    pub(super) const INDEX: usize = 1;
+    pub(super) const MERGE: usize = 2;
+    pub(super) const PUSH: usize = 3;
+    pub(super) const KEPT: usize = 4;
+    /// A whole call, by what it found: the copy's first range, another of its
+    /// ranges, or nothing (refreshed in front already).
+    pub(super) const FIRST: usize = 5;
+    pub(super) const REPEAT: usize = 6;
+    pub(super) const AHEAD: usize = 7;
+    /// The collection loop of a submission, all its lists.
+    pub(super) const COLLECTION: usize = 8;
+
+    /// The submissions a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    /// Submissions counted, and the lists their collections ran over.
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    static LISTS: AtomicU64 = AtomicU64::new(0);
+    /// The frame of the last line, and the ticks of the window it covered.
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_NS: AtomicU64 = AtomicU64::new(0);
+
+    struct Counts {
+        calls: AtomicU64,
+        firsts: AtomicU64,
+        repeats: AtomicU64,
+        done_ahead: AtomicU64,
+        kept: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        calls: AtomicU64::new(0),
+        firsts: AtomicU64::new(0),
+        repeats: AtomicU64::new(0),
+        done_ahead: AtomicU64::new(0),
+        kept: AtomicU64::new(0),
+    };
+
+    /// What came since `at` was taken is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// One call that found the copy's first range.
+    pub(super) fn first(call_at: Instant) {
+        NS[FIRST].fetch_add(call_at.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS.calls.fetch_add(1, Relaxed);
+        COUNTS.firsts.fetch_add(1, Relaxed);
+    }
+
+    /// One call that found another range of a copy the flush has.
+    pub(super) fn repeat(call_at: Instant) {
+        NS[REPEAT].fetch_add(call_at.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS.calls.fetch_add(1, Relaxed);
+        COUNTS.repeats.fetch_add(1, Relaxed);
+    }
+
+    /// One call the front refresh had done already.
+    pub(super) fn done_ahead(call_at: Instant) {
+        NS[AHEAD].fetch_add(call_at.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS.calls.fetch_add(1, Relaxed);
+        COUNTS.done_ahead.fetch_add(1, Relaxed);
+    }
+
+    /// One call of the gap switch's path.
+    pub(super) fn kept() {
+        COUNTS.kept.fetch_add(1, Relaxed);
+    }
+
+    /// The collection loop of a submission over `lists` lists: one line every
+    /// [`EVERY`] submissions.
+    pub(super) fn pass(at: Instant, lists: usize) {
+        let ns = at.elapsed().as_nanos() as u64;
+        NS[COLLECTION].fetch_add(ns, Relaxed);
+        WINDOW_NS.fetch_add(ns, Relaxed);
+        LISTS.fetch_add(lists as u64, Relaxed);
+        let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            // (The window's own start: the frame counter's absolute value must
+            // not stand in for its frames.)
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    /// Per call, per submission and per frame — the last only where the
+    /// window's own counts say what a frame is.
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let lists = LISTS.swap(0, Relaxed) as f64 / submissions as f64;
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW_NS.swap(0, Relaxed);
+        let ns: [u64; 9] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let calls = COUNTS.calls.swap(0, Relaxed);
+        let per_call = |nanos: u64| nanos as f64 / calls.max(1) as f64 / 1e3;
+        // What the calls came to, and what the blocks leave unexplained.
+        let whole = ns[FIRST] + ns[REPEAT] + ns[AHEAD] + ns[KEPT];
+        let blocks = ns[LOOKUP] + ns[INDEX] + ns[MERGE] + ns[PUSH] + ns[KEPT];
+        let other = whole.saturating_sub(blocks);
+        let firsts = COUNTS.firsts.swap(0, Relaxed);
+        let repeats = COUNTS.repeats.swap(0, Relaxed);
+        let done_ahead = COUNTS.done_ahead.swap(0, Relaxed);
+        // (A frame is what `frames` counted it to be only if it is the same
+        // window the frame line has: at least one submission a frame, and not
+        // more than a submission every 16 ms could hold. The frame line's fps
+        // multiplies out to `add_fps` where the two agree.)
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = submissions as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        let ms_frame = |nanos: u64| if ok { nanos as f64 / 1e6 / frames as f64 } else { 0.0 };
+        tracing::info!(
+            add_submissions = submissions,
+            add_frames = frames,
+            add_window_ms = window as f64 / 1e6,
+            add_fps = fps,
+            add_submissions_per_frame = per_frame,
+            add_frame_ratio_ok = u8::from(ok),
+            add_lists = lists,
+            add_calls = calls,
+            add_calls_per_submission = calls as f64 / submissions as f64,
+            add_firsts = firsts,
+            add_repeats = repeats,
+            add_done_ahead = done_ahead,
+            add_kept_calls = COUNTS.kept.swap(0, Relaxed),
+            add_lookup_us = per_call(ns[LOOKUP]),
+            add_index_us = per_call(ns[INDEX]),
+            add_merge_us = per_call(ns[MERGE]),
+            add_push_us = per_call(ns[PUSH]),
+            add_kept_us = per_call(ns[KEPT]),
+            add_other_us = per_call(other),
+            add_call_us = per_call(whole),
+            add_first_us = ns[FIRST] as f64 / firsts.max(1) as f64 / 1e3,
+            add_repeat_us = ns[REPEAT] as f64 / repeats.max(1) as f64 / 1e3,
+            add_ahead_us = ns[AHEAD] as f64 / done_ahead.max(1) as f64 / 1e3,
+            add_collection_us = ns[COLLECTION] as f64 / submissions as f64 / 1e3,
+            add_calls_ms_frame = ms_frame(whole),
+            add_lookup_ms_frame = ms_frame(ns[LOOKUP]),
+            add_index_ms_frame = ms_frame(ns[INDEX]),
+            add_merge_ms_frame = ms_frame(ns[MERGE]),
+            add_push_ms_frame = ms_frame(ns[PUSH]),
+            add_collection_ms_frame = ms_frame(ns[COLLECTION]),
+            "refreshes collected (Batch::add): microseconds a call in its blocks (the ahead lookup, \
+             the index lookup, the merge of a repeat, the push of a first, the gap switch's path, \
+             the rest), by what a call found, the collection loop a submission, and per frame only \
+             where add_fps sits by the frame line's fps (add_frame_ratio_ok; one line per 120 \
+             submissions)"
+        );
+    }
+}
+
+/// What the frame line's "refreshes" (`SPLIT[6]`) is made of. It is added to
+/// by four places, and only three of them are a flush:
+///
+/// - `Batch::check` (`host.rs:9215`): one copy's pending ranges before shaders
+///   are given it (`Batch::flush_one`) — the one the frame line already calls
+///   "one at a time ... before shader writes" (`SPLIT[9]`/`[10]`);
+/// - `Batch::refresh_front` (`9273`): the refreshes in front of a submission's
+///   steps, one flush a submission — `refresh_work`'s `front_*` blocks are its
+///   parts;
+/// - **`Batch::refresh_ahead`** (`9410`): the same in front of the steps, for
+///   the submissions `refresh_front` does not take (the switch unset and no
+///   joins asked): its `SPLIT[6]` is the copies it hands to the threads — t6
+///   never instrumented this one, which is the first thing to look at when the
+///   four do not come to the frame line's number;
+/// - `Batch::flush` (`9499`): the flush at a title write, `refresh_work`'s
+///   `pending_*` blocks its parts.
+///
+/// So: `SPLIT[6]` = `check` + `refresh_front` + `refresh_ahead` + `flush`.
+/// `flush_one` adds nothing of its own to it (only the `check` it calls does),
+/// so its whole time is counted apart here, not in the sum.
+///
+/// **A per-frame number must show its divisor.** `split6_submissions`,
+/// `split6_frames` and `split6_window_ms` are the window's own counts;
+/// `split6_fps` is what they make of a frame rate, and it has to sit by the
+/// frame line's fps before `*_ms_frame` means anything. When they disagree —
+/// `split6_ok` is 0 — the per-frame fields are printed as 0.
+///
+/// A second level comes with it for the two branches whose inside is thin
+/// enough to split here: `check` into its checks and its copies, and
+/// `flush_one` into its index work and its bookkeeping. For `refresh_front`
+/// and `flush` the second level is `refresh_work`'s (`front_*`, `pending_*`).
+///
+/// `diagnostics` builds only: without the feature none of this exists, and
+/// what a flush does does not change.
+#[cfg(feature = "diagnostics")]
+mod split6_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The four places `SPLIT[6]` is added to.
+    pub(super) const CHECK: usize = 0;
+    pub(super) const FRONT: usize = 1;
+    pub(super) const AHEAD: usize = 2;
+    pub(super) const FLUSH: usize = 3;
+    /// `flush_one` whole (it adds none of its own to `SPLIT[6]`), and its parts
+    /// beside the `check` it calls.
+    pub(super) const ONE: usize = 4;
+    pub(super) const ONE_INDEX: usize = 5;
+    pub(super) const ONE_BOOK: usize = 6;
+    /// `check`'s parts: the checks of its ranges, and the copies.
+    pub(super) const CHECK_NOTHING: usize = 7;
+    pub(super) const CHECK_UPDATE: usize = 8;
+    /// `refresh_ahead`'s parts: the walk of the steps (outside `SPLIT[6]`), the
+    /// ranges it keeps, and the copies it hands to the threads (its `SPLIT[6]`).
+    pub(super) const AHEAD_WALK: usize = 9;
+    pub(super) const AHEAD_DUE: usize = 10;
+
+    /// The submissions a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    /// When the window's first submission began: the wall time the frames of
+    /// the window are counted over.
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    struct Counts {
+        check: AtomicU64,
+        front: AtomicU64,
+        ahead: AtomicU64,
+        flush: AtomicU64,
+        one: AtomicU64,
+    }
+
+    static COUNTS: Counts = Counts {
+        check: AtomicU64::new(0),
+        front: AtomicU64::new(0),
+        ahead: AtomicU64::new(0),
+        flush: AtomicU64::new(0),
+        one: AtomicU64::new(0),
+    };
+
+    /// `nanos` went to block `i`.
+    pub(super) fn took(i: usize, nanos: u64) {
+        NS[i].fetch_add(nanos, Relaxed);
+    }
+
+    /// What came since `at` was taken is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// A branch ran.
+    fn ran(cell: &AtomicU64) {
+        cell.fetch_add(1, Relaxed);
+    }
+
+    /// A `check` ended, its `nanos` taken, `nothing` of it the checks and
+    /// `update` the copies.
+    pub(super) fn check(nanos: u64, nothing: u64, update: u64) {
+        NS[CHECK].fetch_add(nanos, Relaxed);
+        NS[CHECK_NOTHING].fetch_add(nothing, Relaxed);
+        NS[CHECK_UPDATE].fetch_add(update, Relaxed);
+        ran(&COUNTS.check);
+    }
+
+    /// A `refresh_front` ended, its `nanos` the ones it added to `SPLIT[6]`.
+    pub(super) fn front(nanos: u64) {
+        NS[FRONT].fetch_add(nanos, Relaxed);
+        ran(&COUNTS.front);
+    }
+
+    /// A `refresh_ahead` ended, its `nanos` the ones it added to `SPLIT[6]`.
+    pub(super) fn ahead(nanos: u64) {
+        NS[AHEAD].fetch_add(nanos, Relaxed);
+        ran(&COUNTS.ahead);
+    }
+
+    /// A `flush` ended, its `nanos` the ones it added to `SPLIT[6]`.
+    pub(super) fn flush(nanos: u64) {
+        NS[FLUSH].fetch_add(nanos, Relaxed);
+        ran(&COUNTS.flush);
+    }
+
+    /// A `flush_one` ended: `nanos` whole, `index` of it the copy's place in
+    /// the flush and `book` the rest beside the `check` it called.
+    pub(super) fn one(nanos: u64, index: u64, book: u64) {
+        NS[ONE].fetch_add(nanos, Relaxed);
+        NS[ONE_INDEX].fetch_add(index, Relaxed);
+        NS[ONE_BOOK].fetch_add(book, Relaxed);
+        ran(&COUNTS.one);
+    }
+
+    /// A submission's steps ran: one line every [`EVERY`] submissions.
+    pub(super) fn submission() {
+        let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            // (The window's own start: the frame counter's absolute value must
+            // not stand in for its frames — a line divided by that reads
+            // several times too small, which is what t6's first line did.)
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    /// Per branch: a call, a submission and a frame — the last only where the
+    /// window's own counts say what a frame is.
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 11] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let calls: [u64; 5] = [
+            COUNTS.check.swap(0, Relaxed),
+            COUNTS.front.swap(0, Relaxed),
+            COUNTS.ahead.swap(0, Relaxed),
+            COUNTS.flush.swap(0, Relaxed),
+            COUNTS.one.swap(0, Relaxed),
+        ];
+        // (A frame is what `frames` counted it to be only if it is the same
+        // window the frame line has: at least one submission a frame, and not
+        // more than a submission every 16 ms could hold. The frame line's fps
+        // multiplies out to `split6_fps` where the two agree.)
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = submissions as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        let us = |nanos: u64, calls: u64| nanos as f64 / calls.max(1) as f64 / 1e3;
+        let ms_frame = |nanos: u64| if ok { nanos as f64 / 1e6 / frames as f64 } else { 0.0 };
+        let calls_frame = |calls: u64| calls as f64 / frames.max(1) as f64;
+        let sum = ns[CHECK] + ns[FRONT] + ns[AHEAD] + ns[FLUSH];
+        tracing::info!(
+            split6_submissions = submissions,
+            split6_frames = frames,
+            split6_window_ms = window as f64 / 1e6,
+            split6_fps = fps,
+            split6_subs_per_frame = per_frame,
+            split6_ok = u8::from(ok),
+            split6_check_us = us(ns[CHECK], calls[0]),
+            split6_check_calls_frame = calls_frame(calls[0]),
+            split6_check_ms_frame = ms_frame(ns[CHECK]),
+            split6_front_us = us(ns[FRONT], calls[1]),
+            split6_front_calls_frame = calls_frame(calls[1]),
+            split6_front_ms_frame = ms_frame(ns[FRONT]),
+            split6_ahead_us = us(ns[AHEAD], calls[2]),
+            split6_ahead_calls_frame = calls_frame(calls[2]),
+            split6_ahead_ms_frame = ms_frame(ns[AHEAD]),
+            split6_flush_us = us(ns[FLUSH], calls[3]),
+            split6_flush_calls_frame = calls_frame(calls[3]),
+            split6_flush_ms_frame = ms_frame(ns[FLUSH]),
+            split6_one_us = us(ns[ONE], calls[4]),
+            split6_one_calls_frame = calls_frame(calls[4]),
+            split6_one_ms_frame = ms_frame(ns[ONE]),
+            split6_one_index_us = us(ns[ONE_INDEX], calls[4]),
+            split6_one_book_us = us(ns[ONE_BOOK], calls[4]),
+            split6_check_nothing_us = us(ns[CHECK_NOTHING], calls[0]),
+            split6_check_update_us = us(ns[CHECK_UPDATE], calls[0]),
+            split6_ahead_walk_us = us(ns[AHEAD_WALK], calls[2]),
+            split6_ahead_due_us = us(ns[AHEAD_DUE], calls[2]),
+            split6_ahead_walk_ms_frame = ms_frame(ns[AHEAD_WALK]),
+            split6_ahead_due_ms_frame = ms_frame(ns[AHEAD_DUE]),
+            split6_sum_us = sum as f64 / submissions as f64 / 1e3,
+            split6_sum_ms_frame = ms_frame(sum),
+            "refreshes (SPLIT[6]): the four places it is added to — check, refresh_front, \
+             refresh_ahead, flush — a call, a submission and a frame each (flush_one whole, \
+             check's own parts and refresh_ahead's walk and ranges beside them), and the four \
+             summed as the frame line's number should have it (one line per 120 submissions; per \
+             frame only where split6_fps sits by the frame line's fps)"
+        );
+    }
+}
+
+/// What `Batch::refresh_front` (`host.rs:9524`) spends its per-call 418 µs and
+/// its 16.7 ms a frame on, segment by segment: the walk of every list's steps,
+/// `front_spans`, the width counts, the two halves of `ahead_and_pending` (the
+/// `ahead` inserts and the checks), the write-watch asking, the copies on the
+/// threads, and the flush's accounting — plus a residual for anything between
+/// the timers, and the `SPLIT[6]` window itself so the two lines can be
+/// cross-checked.
+///
+/// Two things it is built to settle without depending on a divisor that may be
+/// wrong:
+///
+/// - **the share** of each segment of the whole function. Shares are exact
+///   ratios of the same nanoseconds, so `share × the frame line's refreshes`
+///   gives each segment's milliseconds a frame whatever the frame count is;
+/// - **the residual**: `front_call_us` − the segments. A residual near the
+///   whole would mean a segment has no timer; the segments were chosen so that
+///   it is near nothing.
+///
+/// `front_span_us` is the `SPLIT[6]` window (`started` to the end), which is
+/// what `split6_work::front` measures: the two must agree, and where they do
+/// not, the one to trust is this one (`front_call_us` holds the walk too).
+///
+/// `diagnostics` builds only: without the feature none of this exists.
+#[cfg(feature = "diagnostics")]
+mod front_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const WALK: usize = 0;
+    pub(super) const SPANS: usize = 1;
+    pub(super) const WIDTH: usize = 2;
+    pub(super) const INSERT: usize = 3;
+    pub(super) const NOTHING: usize = 4;
+    pub(super) const ASK: usize = 5;
+    pub(super) const COPY: usize = 6;
+    pub(super) const BOOK: usize = 7;
+    /// The `SPLIT[6]` window: `started` to the end of the call.
+    pub(super) const SPAN: usize = 8;
+    /// The whole call, walk included.
+    pub(super) const WHOLE: usize = 9;
+    /// The walk's parts: the step loop, `front_spans`, and the collect that
+    /// takes each copy out of the map.
+    pub(super) const WALK_STEPS: usize = 10;
+    pub(super) const WALK_SPANS: usize = 11;
+    pub(super) const WALK_COLLECT: usize = 12;
+
+    /// The submissions a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static NS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    /// What came since `at` was taken is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// `ns` went to block `i`.
+    pub(super) fn add(i: usize, ns: u64) {
+        NS[i].fetch_add(ns, Relaxed);
+    }
+
+    /// Nanoseconds since `at`, noted in block `i`, and returned.
+    pub(super) fn took(i: usize, at: Instant) -> u64 {
+        let ns = at.elapsed().as_nanos() as u64;
+        NS[i].fetch_add(ns, Relaxed);
+        ns
+    }
+
+    /// One call of the whole function ended, `whole` its nanoseconds, `span`
+    /// the part of it that `SPLIT[6]` counts.
+    pub(super) fn call(whole: u64, span: u64) {
+        NS[WHOLE].fetch_add(whole, Relaxed);
+        NS[SPAN].fetch_add(span, Relaxed);
+        CALLS.fetch_add(1, Relaxed);
+    }
+
+    /// A submission's steps ran: one line every [`EVERY`] submissions.
+    pub(super) fn submission() {
+        let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            // (The window's own start: the frame counter's absolute value must
+            // not stand in for its frames — a line divided by that reads
+            // several times too small, which is what t6's first line did.)
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let calls = CALLS.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 13] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let us = |nanos: u64| nanos as f64 / calls as f64 / 1e3;
+        let whole = ns[WHOLE].max(1);
+        let share = |nanos: u64| nanos as f64 / whole as f64;
+        let sum = ns[WALK] + ns[SPANS] + ns[WIDTH] + ns[INSERT] + ns[NOTHING] + ns[ASK] + ns[COPY] + ns[BOOK];
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = submissions as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        let ms_frame = |nanos: u64| if ok { nanos as f64 / 1e6 / frames as f64 } else { 0.0 };
+        tracing::info!(
+            front_submissions = submissions,
+            front_frames = frames,
+            front_window_ms = window as f64 / 1e6,
+            front_fps = fps,
+            front_subs_per_frame = per_frame,
+            front_ok = u8::from(ok),
+            front_calls = calls,
+            front_calls_frame = calls as f64 / frames.max(1) as f64,
+            front_call_us = us(ns[WHOLE]),
+            front_span_us = us(ns[SPAN]),
+            front_walk_us = us(ns[WALK]),
+            front_walk_share = share(ns[WALK]),
+            front_walk_ms_frame = ms_frame(ns[WALK]),
+            front_steps_us = us(ns[WALK_STEPS]),
+            front_spans_us = us(ns[WALK_SPANS]),
+            front_collect_us = us(ns[WALK_COLLECT]),
+            front_fspans_us = us(ns[SPANS]),
+            front_fspans_share = share(ns[SPANS]),
+            front_fspans_ms_frame = ms_frame(ns[SPANS]),
+            front_width_us = us(ns[WIDTH]),
+            front_width_share = share(ns[WIDTH]),
+            front_insert_us = us(ns[INSERT]),
+            front_insert_share = share(ns[INSERT]),
+            front_insert_ms_frame = ms_frame(ns[INSERT]),
+            front_nothing_us = us(ns[NOTHING]),
+            front_nothing_share = share(ns[NOTHING]),
+            front_nothing_ms_frame = ms_frame(ns[NOTHING]),
+            front_ask_us = us(ns[ASK]),
+            front_ask_share = share(ns[ASK]),
+            front_ask_ms_frame = ms_frame(ns[ASK]),
+            front_copy_us = us(ns[COPY]),
+            front_copy_share = share(ns[COPY]),
+            front_copy_ms_frame = ms_frame(ns[COPY]),
+            front_book_us = us(ns[BOOK]),
+            front_book_share = share(ns[BOOK]),
+            front_book_ms_frame = ms_frame(ns[BOOK]),
+            front_residual_us = us(ns[WHOLE].saturating_sub(sum)),
+            front_residual_share = share(ns[WHOLE].saturating_sub(sum)),
+            front_sum_share = share(sum),
+            "refresh_front: microseconds a call and the share of the whole call in each segment (the \
+             walk of the steps — its loop, front_spans and the collect —, the width counts, the \
+             ahead inserts, the checks, the asking, the copies, the accounting), the residual, and \
+             the SPLIT[6] window beside the whole call; per frame only where front_fps sits by the \
+             frame line's fps (one line per 120 submissions)"
+        );
+    }
+}
+
+/// What the refreshes' real byte movement comes to: `Self::update` of each
+/// span `Batch::refresh_front` hands to the threads (`host.rs:9830`) — the
+/// bytes it was asked to move (`to − from`), the sizes those calls come in,
+/// and the bandwidth they make against this machine's floor
+/// ([`memcpy_floor_bench`]: 42 MB in 3.825 ms, 11.5 GB/s).
+///
+/// The bytes are the *requested* ones: [`crate::shadow::Shadow::update`]
+/// (shadow.rs:3929) cuts a span around the ranges shaders are writing and may
+/// copy less (its `update_free` parts). `PREPARING[1]` — which every refresh
+/// path adds its copied bytes to — is printed beside them as a cross-check.
+///
+/// The durations are **summed over the threads**, so `copy_bytes_gbps` is a
+/// per-thread throughput, which is what the floor is: one memcpy on one
+/// thread. `copy_bytes_parallel` is that sum over the wall time, the number of
+/// copies in flight.
+///
+/// `diagnostics` builds only: without the feature none of this exists.
+#[cfg(feature = "diagnostics")]
+mod copy_bytes_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The sizes a call comes in: at most these bytes. (A copy's span is the
+    /// least to the most of everything the submission read of it, so a small
+    /// one means the title read a little of that copy this submission.)
+    const BUCKETS: [usize; 4] = [1 << 10, 1 << 12, 1 << 14, 1 << 16];
+    const NAMES: [&str; 5] = ["le1k", "le4k", "le16k", "le64k", "over64k"];
+
+    /// The machine's floor (`memcpy_floor_bench`): 42 MB in 3.825 ms.
+    const FLOOR_BYTES_PER_NS: f64 = 11.5;
+
+    /// The submissions a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    /// The durations of the calls, summed over the threads.
+    static NS_SUM: AtomicU64 = AtomicU64::new(0);
+    /// The wall time the copies of a submission took (`wall`).
+    static NS_WALL: AtomicU64 = AtomicU64::new(0);
+    /// Calls and bytes by size bucket ([`BUCKETS`], then larger).
+    static BUCKET_CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static BUCKET_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static MOST: AtomicU64 = AtomicU64::new(0);
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    fn bucket(len: usize) -> usize {
+        BUCKETS.iter().position(|&most| len <= most).unwrap_or(BUCKETS.len())
+    }
+
+    /// One `Self::update` of `bytes`, which took `at`'s nanoseconds. (Called on
+    /// the threads the copies run on.)
+    pub(super) fn one(at: Instant, bytes: usize) {
+        let ns = at.elapsed().as_nanos() as u64;
+        let b = bucket(bytes);
+        CALLS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(bytes as u64, Relaxed);
+        NS_SUM.fetch_add(ns, Relaxed);
+        BUCKET_CALLS[b].fetch_add(1, Relaxed);
+        BUCKET_BYTES[b].fetch_add(bytes as u64, Relaxed);
+        MOST.fetch_max(bytes as u64, Relaxed);
+    }
+
+    /// The wall time of a submission's copies.
+    pub(super) fn wall(at: Instant) {
+        NS_WALL.fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// A submission's steps ran: one line every [`EVERY`] submissions.
+    pub(super) fn submission() {
+        let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let calls = CALLS.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        let ns_sum = NS_SUM.swap(0, Relaxed);
+        let ns_wall = NS_WALL.swap(0, Relaxed);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let counts: [u64; 5] = std::array::from_fn(|i| BUCKET_CALLS[i].swap(0, Relaxed));
+        let bucket_bytes: [u64; 5] = std::array::from_fn(|i| BUCKET_BYTES[i].swap(0, Relaxed));
+        let most = MOST.swap(0, Relaxed);
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = submissions as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        let ms_frame = |nanos: u64| if ok { nanos as f64 / 1e6 / frames as f64 } else { 0.0 };
+        // (The bucket that holds the middle call, of the five.)
+        let half = calls / 2;
+        let median = counts.iter().scan(0u64, |was, &n| {
+            *was += n;
+            Some(*was)
+        }).position(|seen| seen > half).unwrap_or(0) as u8;
+        let bytes_frame = if ok { bytes as f64 / frames as f64 } else { 0.0 };
+        let gbps = if ns_sum > 0 { bytes as f64 / ns_sum as f64 } else { 0.0 };
+        let floor_ms = if ok { bytes_frame / (FLOOR_BYTES_PER_NS * 1e9) * 1e3 } else { 0.0 };
+        let called = |i: usize| counts[i] as f64 / submissions as f64;
+        let called_bytes = |i: usize| bucket_bytes[i] as f64 / submissions as f64;
+        tracing::info!(
+            copy_bytes_submissions = submissions,
+            copy_bytes_frames = frames,
+            copy_bytes_window_ms = window as f64 / 1e6,
+            copy_bytes_fps = fps,
+            copy_bytes_subs_per_frame = per_frame,
+            copy_bytes_ok = u8::from(ok),
+            copy_bytes_calls = calls,
+            copy_bytes_calls_frame = if ok { calls as f64 / frames as f64 } else { 0.0 },
+            copy_bytes_calls_submission = calls as f64 / submissions as f64,
+            copy_bytes_total_mb = bytes as f64 / 1e6,
+            copy_bytes_frame_mb = bytes_frame / 1e6,
+            copy_bytes_mean = bytes as f64 / calls.max(1) as f64,
+            copy_bytes_median_bucket = median,
+            copy_bytes_median_name = NAMES[median as usize],
+            copy_bytes_most = most,
+            copy_bytes_us_call = ns_sum as f64 / calls.max(1) as f64 / 1e3,
+            copy_bytes_us_wall = ns_wall as f64 / submissions as f64 / 1e3,
+            copy_bytes_ms_frame = ms_frame(ns_wall),
+            copy_bytes_gbps = gbps,
+            copy_bytes_parallel = if ns_wall > 0 { ns_sum as f64 / ns_wall as f64 } else { 0.0 },
+            copy_bytes_floor_ms_frame = floor_ms,
+            copy_bytes_ratio = if floor_ms > 0.0 { ms_frame(ns_wall) / floor_ms } else { 0.0 },
+            copy_bytes_le1k_calls = called(0),
+            copy_bytes_le1k_bytes = called_bytes(0),
+            copy_bytes_le4k_calls = called(1),
+            copy_bytes_le4k_bytes = called_bytes(1),
+            copy_bytes_le16k_calls = called(2),
+            copy_bytes_le16k_bytes = called_bytes(2),
+            copy_bytes_le64k_calls = called(3),
+            copy_bytes_le64k_bytes = called_bytes(3),
+            copy_bytes_over64k_calls = called(4),
+            copy_bytes_over64k_bytes = called_bytes(4),
+            "refreshes' copies (Self::update of each span refresh_front hands out): a submission's \
+             calls and the bytes each was asked for, the size buckets (le1k / le4k / le16k / le64k / \
+             over64k, calls and bytes per submission), the summed thread microseconds and the wall \
+             milliseconds, the per-thread GB/s against this machine's 11.5 GB/s floor, the floor's \
+             own milliseconds and the ratio, and the copies in flight (one line per 120 \
+             submissions; per frame only where copy_bytes_ok is 1)"
+        );
+    }
+}
+
+/// What "copying back" spends its per-frame 25.6 ms on: [`Host::card_back`]
+/// (`host.rs:6299`) — the pieces the compare on the card found written, fetched
+/// and merged into title memory — and what those pieces are.
+///
+/// A submission's blocks, in order:
+///
+/// - `pick`: `plan.picked_found` and the per-range, per-piece scan of the
+///   compare's flags, with the dedupe (`seen`);
+/// - `alloc`: the memory the fetched bytes come down in, when it has to be
+///   made (`shared_buffer`);
+/// - `record`: the fetching list — one `CopyBufferRegion` a piece, `Close`,
+///   `ExecuteCommandLists`;
+/// - `wait`: `Signal`, `SetEventOnCompletion`, **`WaitForSingleObject(INFINITE)`**
+///   — the round trip to the card and back, which no bookkeeping can shorten;
+/// - `merge`: `Shadow::card_merge` of each piece into title memory, on eight
+///   threads when there are eight pieces or more (`wide_merge`);
+/// - `tail`: the bookkeeping (`COPY_BACK[1]`, `copystat`).
+///
+/// The bytes are counted twice on purpose: what was **fetched** (the pieces'
+/// bytes, `back_fetched_*`) and what was **merged** into title memory (the sum
+/// of `written`, which is what `COPY_BACK[1]` adds and the frame line prints as
+/// "copying back ... MB"). `back_copy_back_frame_mb` is `COPY_BACK[1]`'s own
+/// growth over the window and `back_bytes_ratio` is the merged count over it:
+/// a ratio away from 1 means the probe counts something else, which is how
+/// t10's byte count was caught (3,636 MB a frame against the frame line's
+/// 65.1).
+///
+/// `diagnostics` builds only: without the feature none of this exists.
+#[cfg(feature = "diagnostics")]
+mod back_work {
+    use super::COPY_BACK;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const PICK: usize = 0;
+    pub(super) const ALLOC: usize = 1;
+    pub(super) const RECORD: usize = 2;
+    pub(super) const WAIT: usize = 3;
+    pub(super) const MERGE: usize = 4;
+    pub(super) const TAIL: usize = 5;
+    /// What the stage does after `card_back`: `picked::with`, `hand_back` and
+    /// `card_done` (the wait for the plan's lists).
+    pub(super) const DONE: usize = 6;
+
+    /// The pieces' sizes: at most these bytes.
+    const BUCKETS: [usize; 4] = [256, 1 << 10, 1 << 12, 1 << 14];
+    const NAMES: [&str; 5] = ["le256", "le1k", "le4k", "le16k", "over16k"];
+
+    /// This machine's floor under any byte movement (`memcpy_floor_bench`:
+    /// 42 MB in 3.825 ms, and 2.75–3.13 ms when warmed).
+    const FLOOR: f64 = 15.0;
+
+    /// The submissions a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static NS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static PIECES: AtomicU64 = AtomicU64::new(0);
+    static FETCHED: AtomicU64 = AtomicU64::new(0);
+    static MERGED: AtomicU64 = AtomicU64::new(0);
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static WIDE: AtomicU64 = AtomicU64::new(0);
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    static BUCKET_PIECES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static BUCKET_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    /// `COPY_BACK[1]` when the window opened, for its growth over it.
+    static COPY_BACK_BASE: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    fn bucket(len: usize) -> usize {
+        BUCKETS.iter().position(|&most| len <= most).unwrap_or(BUCKETS.len())
+    }
+
+    /// What came since `at` is block `i`, its nanoseconds returned.
+    pub(super) fn block(i: usize, at: Instant) -> u64 {
+        let ns = at.elapsed().as_nanos() as u64;
+        NS[i].fetch_add(ns, Relaxed);
+        ns
+    }
+
+    /// One `card_back` of a submission that had ranges to fetch.
+    pub(super) fn call() {
+        CALLS.fetch_add(1, Relaxed);
+    }
+
+    /// The pieces the compare flagged, their sizes, and their bytes.
+    pub(super) fn pieces(sizes: impl Iterator<Item = usize>) {
+        for len in sizes {
+            let b = bucket(len);
+            PIECES.fetch_add(1, Relaxed);
+            BUCKET_PIECES[b].fetch_add(1, Relaxed);
+            BUCKET_BYTES[b].fetch_add(len as u64, Relaxed);
+        }
+    }
+
+    /// The bytes to fetch, whether the memory had to be made, and one merge of
+    /// each kind.
+    pub(super) fn fetched(bytes: u64) {
+        FETCHED.fetch_add(bytes, Relaxed);
+    }
+
+    pub(super) fn allocation() {
+        ALLOCS.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn merged(wide: bool, bytes: u64) {
+        MERGED.fetch_add(bytes, Relaxed);
+        let cell = if wide { &WIDE } else { &SERIAL };
+        cell.fetch_add(1, Relaxed);
+    }
+
+    /// A submission's steps ran: one line every [`EVERY`] submissions.
+    pub(super) fn submission() {
+        let n = SUBMISSIONS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+            COPY_BACK_BASE.store(COPY_BACK[1].load(Relaxed), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
+        let calls = CALLS.swap(0, Relaxed);
+        let pieces = PIECES.swap(0, Relaxed);
+        let fetched = FETCHED.swap(0, Relaxed);
+        let merged = MERGED.swap(0, Relaxed);
+        let allocs = ALLOCS.swap(0, Relaxed);
+        let wide = WIDE.swap(0, Relaxed);
+        let serial = SERIAL.swap(0, Relaxed);
+        let counts: [u64; 5] = std::array::from_fn(|i| BUCKET_PIECES[i].swap(0, Relaxed));
+        let bucket_bytes: [u64; 5] = std::array::from_fn(|i| BUCKET_BYTES[i].swap(0, Relaxed));
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 7] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        // (What the frame line's "copying back" is made of: `COPY_BACK[1]`'s
+        // growth over this window. Read, not taken, so the frame line keeps it.)
+        let now = COPY_BACK[1].load(Relaxed);
+        let copy_back = now.saturating_sub(COPY_BACK_BASE.swap(now, Relaxed));
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = submissions as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        let ms_frame = |nanos: u64| if ok { nanos as f64 / 1e6 / frames as f64 } else { 0.0 };
+        let mb_frame = |bytes: u64| if ok { bytes as f64 / 1e6 / frames as f64 } else { 0.0 };
+        let whole = ns.iter().sum::<u64>().max(1);
+        let half = pieces / 2;
+        let median = counts.iter().scan(0u64, |was, &n| {
+            *was += n;
+            Some(*was)
+        }).position(|seen| seen > half).unwrap_or(0) as u8;
+        let call = |i: usize| ns[i] as f64 / calls.max(1) as f64 / 1e3;
+        let share = |i: usize| ns[i] as f64 / whole as f64;
+        let frame_of = |i: usize| ms_frame(ns[i]);
+        let bucket_pieces = |i: usize| counts[i] as f64 / calls.max(1) as f64;
+        let bucket_mb = |i: usize| bucket_bytes[i] as f64 / calls.max(1) as f64;
+        tracing::info!(
+            back_submissions = submissions,
+            back_frames = frames,
+            back_window_ms = window as f64 / 1e6,
+            back_fps = fps,
+            back_subs_per_frame = per_frame,
+            back_ok = u8::from(ok),
+            back_calls = calls,
+            back_calls_frame = if ok { calls as f64 / frames as f64 } else { 0.0 },
+            back_pieces = pieces,
+            back_pieces_frame = if ok { pieces as f64 / frames as f64 } else { 0.0 },
+            back_pieces_call = pieces as f64 / calls.max(1) as f64,
+            back_piece_mean = fetched as f64 / pieces.max(1) as f64,
+            back_piece_median_bucket = median,
+            back_piece_median_name = NAMES[median as usize],
+            back_le256_pieces = bucket_pieces(0),
+            back_le256_bytes = bucket_mb(0),
+            back_le1k_pieces = bucket_pieces(1),
+            back_le1k_bytes = bucket_mb(1),
+            back_le4k_pieces = bucket_pieces(2),
+            back_le4k_bytes = bucket_mb(2),
+            back_le16k_pieces = bucket_pieces(3),
+            back_le16k_bytes = bucket_mb(3),
+            back_over16k_pieces = bucket_pieces(4),
+            back_over16k_bytes = bucket_mb(4),
+            back_fetched_mb = fetched as f64 / 1e6,
+            back_fetched_frame_mb = mb_frame(fetched),
+            back_merged_mb = merged as f64 / 1e6,
+            back_merged_frame_mb = mb_frame(merged),
+            back_copy_back_frame_mb = mb_frame(copy_back),
+            back_bytes_ratio = if copy_back > 0 { merged as f64 / copy_back as f64 } else { 0.0 },
+            back_allocations = allocs,
+            back_allocations_frame = if ok { allocs as f64 / frames as f64 } else { 0.0 },
+            back_wide_merges = wide,
+            back_serial_merges = serial,
+            back_pick_us = call(PICK),
+            back_pick_ms_frame = frame_of(PICK),
+            back_alloc_us = call(ALLOC),
+            back_alloc_ms_frame = frame_of(ALLOC),
+            back_record_us = call(RECORD),
+            back_record_ms_frame = frame_of(RECORD),
+            back_wait_us = call(WAIT),
+            back_wait_ms_frame = frame_of(WAIT),
+            back_merge_us = call(MERGE),
+            back_merge_ms_frame = frame_of(MERGE),
+            back_tail_us = call(TAIL),
+            back_tail_ms_frame = frame_of(TAIL),
+            back_done_us = call(DONE),
+            back_done_ms_frame = frame_of(DONE),
+            back_wait_share = share(WAIT),
+            back_merge_share = share(MERGE),
+            back_record_share = share(RECORD),
+            back_pick_share = share(PICK),
+            back_gbps = if ns[MERGE] > 0 { merged as f64 / ns[MERGE] as f64 } else { 0.0 },
+            back_floor_ms_frame = if ok { (merged as f64 / frames as f64) / (FLOOR * 1e9) * 1e3 } else { 0.0 },
+            "copying back (Host::card_back): a submission's microseconds in its blocks (picking the \
+             pieces out of the compare, the fetch memory, the fetching list's recording, the wait for \
+             the card, the merge into title memory, the bookkeeping) and the share of the whole; the \
+             pieces a call and a frame, their size buckets, the bytes fetched and merged, \
+             COPY_BACK[1]'s own growth and the ratio of the merged bytes to it; the merge's GB/s \
+             against this machine's 15 GB/s floor (one line per 120 submissions; per frame only where \
+             back_ok is 1)"
+        );
+    }
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs
@@ -5370,6 +6543,8 @@ impl Host {
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        #[cfg(feature = "diagnostics")]
+        let pick_at = std::time::Instant::now();
         plan.picked_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
@@ -5384,12 +6559,25 @@ impl Host {
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            back_work::block(back_work::PICK, pick_at);
+            back_work::call();
+            back_work::pieces(pieces.iter().map(|&(_, lo, hi, _)| hi - lo));
+            back_work::fetched(total);
+        }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let alloc_at = std::time::Instant::now();
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                #[cfg(feature = "diagnostics")]
+                back_work::allocation();
             }
+            #[cfg(feature = "diagnostics")]
+            back_work::block(back_work::ALLOC, alloc_at);
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -5401,17 +6589,25 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let record_at = std::time::Instant::now();
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    #[cfg(feature = "diagnostics")]
+                    back_work::block(back_work::RECORD, record_at);
                     self.card_sent();
                     *submitted += 1;
+                    #[cfg(feature = "diagnostics")]
+                    let wait_at = std::time::Instant::now();
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(feature = "diagnostics")]
+                    back_work::block(back_work::WAIT, wait_at);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -5427,7 +6623,10 @@ impl Host {
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            if wide_merge() && pieces.len() >= 8 {
+            #[cfg(feature = "diagnostics")]
+            let merge_at = std::time::Instant::now();
+            let wide = wide_merge() && pieces.len() >= 8;
+            if wide {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.
                 let fetched = *data;
@@ -5469,7 +6668,14 @@ impl Host {
                     written[i] += merged;
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                back_work::block(back_work::MERGE, merge_at);
+                back_work::merged(wide, written.iter().map(|&w| w as u64).sum());
+            }
         }
+        #[cfg(feature = "diagnostics")]
+        let tail_at = std::time::Instant::now();
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             let (from, to) = r.declared;
@@ -5477,6 +6683,8 @@ impl Host {
             crate::copystat::compared(from, to - from, written);
             let _ = (from, to);
         }
+        #[cfg(feature = "diagnostics")]
+        back_work::block(back_work::TAIL, tail_at);
     }
 
     /// Runs closed lists and waits for them, and with [`late`] for
@@ -6042,6 +7250,8 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        #[cfg(feature = "diagnostics")]
+        let collection_at = std::time::Instant::now();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -6050,6 +7260,18 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // (The collection of the refreshes, the flush not among it: the flush
+        // is `batch.fill` and `batch.flush` below.)
+        #[cfg(feature = "diagnostics")]
+        add_work::pass(collection_at, runs.len());
+        #[cfg(feature = "diagnostics")]
+        split6_work::submission();
+        #[cfg(feature = "diagnostics")]
+        front_work::submission();
+        #[cfg(feature = "diagnostics")]
+        copy_bytes_work::submission();
+        #[cfg(feature = "diagnostics")]
+        back_work::submission();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -6288,10 +7510,14 @@ impl Host {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
         let back = crate::picked::with(declared, &picked.written);
+        #[cfg(feature = "diagnostics")]
+        let done_at = std::time::Instant::now();
         hand_back(&back);
         if let Some(card) = card {
             self.card_done(card);
         }
+        #[cfg(feature = "diagnostics")]
+        back_work::block(back_work::DONE, done_at);
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
             crate::copystat::add(crate::copystat::C::BackSubmissions, 1);
@@ -8592,32 +9818,70 @@ impl Batch {
     /// from a gap of about ten pages, hence the 16-page value the switch is
     /// meant to be given.
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        let call_at = std::time::Instant::now();
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         // (What a refresh in front of the steps already did of this copy is
         // done: an add inside that one range needs nothing, an add that reaches
         // past it does — the range is contiguous, so it covers what lies
         // between any of the copy's ranges too.)
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        #[cfg(feature = "diagnostics")]
+        let lookup_at = std::time::Instant::now();
+        let done = self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to);
+        #[cfg(feature = "diagnostics")]
+        add_work::block(add_work::LOOKUP, lookup_at);
+        if done {
+            #[cfg(feature = "diagnostics")]
+            add_work::done_ahead(call_at);
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let index_at = std::time::Instant::now();
         if self.gap == usize::MAX {
             // The switch is unset: a copy is one range, as it always was.
             match self.index.get(&key) {
                 Some(&at) => {
+                    #[cfg(feature = "diagnostics")]
+                    add_work::block(add_work::INDEX, index_at);
+                    #[cfg(feature = "diagnostics")]
+                    let merge_at = std::time::Instant::now();
                     let r = &mut self.refreshes[at];
                     (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add_work::block(add_work::MERGE, merge_at);
+                        add_work::repeat(call_at);
+                    }
                 }
                 None => {
+                    #[cfg(feature = "diagnostics")]
+                    add_work::block(add_work::INDEX, index_at);
+                    #[cfg(feature = "diagnostics")]
+                    let push_at = std::time::Instant::now();
                     self.index.insert(key, self.refreshes.len());
                     self.refreshes.push((shadow.clone(), address, end));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        add_work::block(add_work::PUSH, push_at);
+                        add_work::first(call_at);
+                    }
                 }
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            add_work::block(add_work::INDEX, index_at);
+            add_work::kept();
+        }
+        #[cfg(feature = "diagnostics")]
+        let kept_at = std::time::Instant::now();
         let Some(kept) = self.kept.get_mut(&key) else {
             self.kept.insert(key, Kept { at: self.refreshes.len(), more: Vec::new() });
             self.refreshes.push((shadow.clone(), address, end));
+            #[cfg(feature = "diagnostics")]
+            add_work::block(add_work::KEPT, kept_at);
             return;
         };
         let at = kept.at;
@@ -8703,20 +9967,28 @@ impl Batch {
         (self.refreshes[at].1, self.refreshes[at].2) = after[0];
         kept.more.clear();
         kept.more.extend_from_slice(&after[1..count]);
+        #[cfg(feature = "diagnostics")]
+        add_work::block(add_work::KEPT, kept_at);
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refreshes are done — the one range it has, or every range it was read
     /// at with `VICTORY_REFRESH_GAP` set — and the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        #[cfg(feature = "diagnostics")]
+        let whole_at = std::time::Instant::now();
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
             self.ahead.remove(&key);
         }
+        #[cfg(feature = "diagnostics")]
+        let index_at = std::time::Instant::now();
         if self.gap == usize::MAX {
             let Some(at) = self.index.remove(&key) else {
+                #[cfg(feature = "diagnostics")]
+                split6_work::one(whole_at.elapsed().as_nanos() as u64, index_at.elapsed().as_nanos() as u64, 0);
                 return;
             };
             let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -8724,12 +9996,22 @@ impl Batch {
             if let Some(moved) = self.refreshes.get(at) {
                 self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
             }
+            #[cfg(feature = "diagnostics")]
+            let (index, check_at) = (index_at.elapsed().as_nanos() as u64, std::time::Instant::now());
             self.check(&shadow, &[(from, to)]);
+            #[cfg(feature = "diagnostics")]
+            {
+                let check = check_at.elapsed().as_nanos() as u64;
+                let whole = whole_at.elapsed().as_nanos() as u64;
+                split6_work::one(whole, index, whole.saturating_sub(index + check));
+            }
             return;
         }
         // The switch is set: every range the copy's refreshes are kept apart
         // in is checked here, one after the other.
         let Some(kept) = self.kept.remove(&key) else {
+            #[cfg(feature = "diagnostics")]
+            split6_work::one(whole_at.elapsed().as_nanos() as u64, index_at.elapsed().as_nanos() as u64, 0);
             return;
         };
         let last = self.refreshes.len() - 1;
@@ -8748,7 +10030,15 @@ impl Batch {
             ranges[n] = (f, t);
             n += 1;
         }
+        #[cfg(feature = "diagnostics")]
+        let (index, check_at) = (index_at.elapsed().as_nanos() as u64, std::time::Instant::now());
         self.check(shadow, &ranges[..n]);
+        #[cfg(feature = "diagnostics")]
+        {
+            let check = check_at.elapsed().as_nanos() as u64;
+            let whole = whole_at.elapsed().as_nanos() as u64;
+            split6_work::one(whole, index, whole.saturating_sub(index + check));
+        }
     }
 
     /// Checks the ranges of a copy and brings those with bytes to copy up to
@@ -8760,18 +10050,39 @@ impl Batch {
         ranges.iter().for_each(|&(from, to)| note_width(from, to));
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut nothing_ns, mut update_ns) = (0u64, 0u64);
         let light = crate::watch::light();
         for &(from, to) in ranges {
-            if !(light && shadow.nothing_new(from, to - from)) {
+            #[cfg(feature = "diagnostics")]
+            let checked = std::time::Instant::now();
+            let nothing = light && shadow.nothing_new(from, to - from);
+            #[cfg(feature = "diagnostics")]
+            {
+                let took = checked.elapsed().as_nanos() as u64;
+                nothing_ns += took;
+                refresh_work::check(checked, nothing, refresh_work::ONE_PATH, from, to);
+            }
+            if !nothing {
+                #[cfg(feature = "diagnostics")]
+                let copied = std::time::Instant::now();
                 Self::update(shadow, from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    update_ns += copied.elapsed().as_nanos() as u64;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;
+            refresh_work::took(refresh_work::ONE, ns);
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
             SPLIT[10].fetch_add(1, Ordering::Relaxed);
+            refresh_work::one();
+            refresh_work::flushed();
+            split6_work::check(ns, nothing_ns, update_ns);
         }
     }
 
@@ -8804,9 +10115,15 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let whole_at = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let steps_at = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
         let mut touches = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let loop_at = std::time::Instant::now();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
@@ -8832,10 +10149,18 @@ impl Batch {
                 }
             }
         }
+        // (The walk's three parts: the step loop above, `front_spans` below,
+        // and the width counts after it.)
+        #[cfg(feature = "diagnostics")]
+        front_work::block(front_work::WALK_STEPS, loop_at);
+        #[cfg(feature = "diagnostics")]
+        let spans_at = std::time::Instant::now();
         let spans: Vec<_> = front_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        front_work::block(front_work::WALK_SPANS, spans_at);
         self.front = true;
         #[cfg(feature = "diagnostics")]
         {
@@ -8846,7 +10171,18 @@ impl Batch {
         // (Counted before the time is taken: the count is not a cost of the
         // refresh.)
         #[cfg(feature = "diagnostics")]
+        let width_at = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
         spans.iter().for_each(|(_, from, to)| note_width(*from, *to));
+        #[cfg(feature = "diagnostics")]
+        front_work::block(front_work::WIDTH, width_at);
+        // (The walk of the steps is not in the refreshes' time as the preparing
+        // line counts it — that starts below —, but it is in the lists' steps.)
+        #[cfg(feature = "diagnostics")]
+        {
+            refresh_work::block(refresh_work::FRONT_STEPS, steps_at);
+            front_work::took(front_work::WALK, steps_at);
+        }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
@@ -8857,25 +10193,57 @@ impl Batch {
         // 6,444 of 7,735 entries a frame, and 19 of the flush's 19.9 ms (run
         // play-1126, the line of the preparing: "6,444 of them known to copy
         // nothing ... 6,623 on several threads").
+        #[cfg(feature = "diagnostics")]
+        let (checks_at, all, mut nothing) = (std::time::Instant::now(), spans.len(), 0u64);
         let (spans, dropped) = ahead_and_pending(
             &mut self.ahead,
             spans,
             |shadow| std::sync::Arc::as_ptr(shadow) as usize,
-            |shadow, from, to| !shadow.nothing_new(from, to - from),
+            |shadow, from, to| {
+                #[cfg(feature = "diagnostics")]
+                let checked = std::time::Instant::now();
+                let new = !shadow.nothing_new(from, to - from);
+                #[cfg(feature = "diagnostics")]
+                {
+                    refresh_work::check(checked, !new, refresh_work::FRONT, from, to);
+                    nothing += checked.elapsed().as_nanos() as u64;
+                }
+                new
+            },
         );
+        #[cfg(feature = "diagnostics")]
+        {
+            // The checks are told apart from what keeping the others cost.
+            let whole = checks_at.elapsed().as_nanos() as u64;
+            refresh_work::took(refresh_work::FRONT_INSERT, whole.saturating_sub(nothing));
+            front_work::add(front_work::INSERT, whole.saturating_sub(nothing));
+            front_work::add(front_work::NOTHING, nothing);
+            refresh_work::front(all, dropped);
+        }
         #[cfg(feature = "diagnostics")]
         FLUSHES[2].fetch_add(dropped as u64, Ordering::Relaxed);
         #[cfg(not(feature = "diagnostics"))]
         let _ = dropped;
+        #[cfg(feature = "diagnostics")]
+        let ask_at = std::time::Instant::now();
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
+        {
+            refresh_work::block(refresh_work::FRONT_ASK, ask_at);
+            front_work::block(front_work::ASK, ask_at);
+        }
+        #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let copy_at = std::time::Instant::now();
         // (A flush whose copies were all as they were wakes no thread.)
         if !spans.is_empty() || !due.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let wall_at = std::time::Instant::now();
             crate::shadow::wide_each(spans.len() + due.len(), move |i| {
                 // The textures first: they are the longer pieces.
                 let Some(i) = i.checked_sub(due.len()) else {
@@ -8883,12 +10251,25 @@ impl Batch {
                     return;
                 };
                 let (shadow, from, to) = &spans[i];
+                #[cfg(feature = "diagnostics")]
+                let update_at = std::time::Instant::now();
                 Self::update(shadow, *from, *to);
+                #[cfg(feature = "diagnostics")]
+                copy_bytes_work::one(update_at, *to - *from);
             });
+            #[cfg(feature = "diagnostics")]
+            copy_bytes_work::wall(wall_at);
         }
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            refresh_work::block(refresh_work::FRONT_COPY, copy_at);
+            front_work::block(front_work::COPY, copy_at);
+        }
+        #[cfg(feature = "diagnostics")]
+        let book_at = std::time::Instant::now();
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
@@ -8896,12 +10277,22 @@ impl Batch {
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        {
+            refresh_work::block(refresh_work::FRONT_BOOK, book_at);
+            refresh_work::flushed();
+            let ns = started.elapsed().as_nanos() as u64;
+            split6_work::front(ns);
+            SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+            front_work::block(front_work::BOOK, book_at);
+            front_work::call(whole_at.elapsed().as_nanos() as u64, ns);
+        }
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
+        #[cfg(feature = "diagnostics")]
+        let walk_at = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
@@ -8919,6 +10310,13 @@ impl Batch {
                 });
             }
         }
+        // (The walk of the steps is not in the refreshes' time as the preparing
+        // line counts it — that starts at `began` —, but it is in the lists'
+        // steps; measured here as this branch's first part.)
+        #[cfg(feature = "diagnostics")]
+        split6_work::block(split6_work::AHEAD_WALK, walk_at);
+        #[cfg(feature = "diagnostics")]
+        let due_at = std::time::Instant::now();
         let due: Vec<_> = written_spans(touches.into_iter())
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
@@ -8926,6 +10324,8 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
+        #[cfg(feature = "diagnostics")]
+        split6_work::block(split6_work::AHEAD_DUE, due_at);
         #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
@@ -8942,6 +10342,7 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         {
             let ns = began.elapsed().as_nanos() as u64;
+            split6_work::ahead(ns);
             SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             SPLIT[9].fetch_add(ns, Ordering::Relaxed);
         }
@@ -8992,11 +10393,18 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
+        #[cfg(feature = "diagnostics")]
+        let apart_at = std::time::Instant::now();
         // A copy whose refreshes are kept apart (`VICTORY_REFRESH_GAP`) is
         // taken apart here, before the index goes: what `flush_all` checks,
         // asks about and updates is each of its ranges.
         self.take_apart();
         self.index.clear();
+        // (Outside the refreshes' time as the preparing line counts it, as the
+        // walk of the steps of the front flush is: both are in the lists'
+        // steps.)
+        #[cfg(feature = "diagnostics")]
+        refresh_work::block(refresh_work::PENDING_APART, apart_at);
         if self.refreshes.is_empty() {
             return;
         }
@@ -9006,9 +10414,12 @@ impl Batch {
         self.flush_all();
         #[cfg(feature = "diagnostics")]
         {
-            SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = began.elapsed().as_nanos() as u64;
+            split6_work::flush(ns);
+            SPLIT[6].fetch_add(ns, Ordering::Relaxed);
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
             FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+            refresh_work::flushed();
         }
     }
 
@@ -9047,14 +10458,33 @@ impl Batch {
             self.refreshes.iter().for_each(|(_, from, to)| note_width(*from, *to));
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let (all, mut nothing) = (self.refreshes.len(), 0u64);
+            self.refreshes.retain(|(shadow, from, to)| {
+                #[cfg(feature = "diagnostics")]
+                let checked = std::time::Instant::now();
+                let new = !shadow.nothing_new(*from, *to - *from);
+                #[cfg(feature = "diagnostics")]
+                {
+                    refresh_work::check(checked, !new, refresh_work::PENDING, *from, *to);
+                    nothing += checked.elapsed().as_nanos() as u64;
+                }
+                new
+            });
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            {
+                FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+                refresh_work::pending(all, all - self.refreshes.len());
+                // (The retain's own moving of the vector is not a check: it is
+                // what the checks leave to the accounting.)
+                let whole = started.elapsed().as_nanos() as u64;
+                refresh_work::took(refresh_work::PENDING_BOOK, whole.saturating_sub(nothing));
+            }
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
+        #[cfg(feature = "diagnostics")]
+        let ask_at = std::time::Instant::now();
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
@@ -9067,6 +10497,10 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        refresh_work::block(refresh_work::PENDING_ASK, ask_at);
+        #[cfg(feature = "diagnostics")]
+        let copy_at = std::time::Instant::now();
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -9074,7 +10508,10 @@ impl Batch {
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+            {
+                FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+                refresh_work::copies(self.refreshes.len(), true);
+            }
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
@@ -9093,13 +10530,21 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            #[cfg(feature = "diagnostics")]
+            refresh_work::copies(self.refreshes.len(), false);
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        refresh_work::block(refresh_work::PENDING_COPY, copy_at);
+        #[cfg(feature = "diagnostics")]
+        let book_at = std::time::Instant::now();
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        refresh_work::block(refresh_work::PENDING_BOOK, book_at);
     }
 }
 
@@ -12769,5 +14214,170 @@ mod copies_stage_bench {
         println!(
             "\nthe floor under all of it (memcpy_floor_bench): 42 MB in one copy, 3.825 ms measured on this machine"
         );
+    }
+}
+
+/// What a refresh's collection costs (`Batch::add`; [`super::add_work`] has the
+/// same blocks counted in a run): the counts a frame's lists make, in the
+/// shapes they come in, hot and cold, with no device and no title. A frame
+/// collects 6,101 refreshes over some 3,500 copies in the card's memory (62
+/// flushes of 98) — 3,500 of them a copy's first range and 2,601 another of a
+/// copy's.
+///
+/// `cargo test -p victory-gpu --features diagnostics add_bench -- --ignored --nocapture`
+#[cfg(test)]
+mod add_bench {
+    use super::Batch;
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// The copies and refreshes a heavy frame's collection has.
+    const COPIES: usize = 3_500;
+    const CALLS: usize = 6_101;
+    /// A copy of 224 KiB: the small copies of the world's heap.
+    const LEN: usize = 224 << 10;
+    /// What a cold run walks first to push the maps out of the caches.
+    const EVICT: usize = 64 << 20;
+
+    /// `n` copies, each in memory of its own (the address is the key a `Batch`
+    /// hashes; nothing reads the bytes).
+    fn copies(n: usize) -> Vec<Arc<Shadow>> {
+        (0..n)
+            .map(|i| Shadow::unbacked(0x1_0000_0000 + (i as u64) * 0x10_0000, std::ptr::null_mut(), LEN as u64, false))
+            .collect()
+    }
+
+    /// A batch as a submission's is: the gap switch unset.
+    fn batch() -> Batch {
+        let mut batch = Batch::default();
+        batch.gap = usize::MAX;
+        batch
+    }
+
+    /// `calls` adds over `copies`, `per` a copy at most, each range of a copy
+    /// apart from the others.
+    fn adds(batch: &mut Batch, copies: &[Arc<Shadow>], calls: usize, per: usize) {
+        let mut n = 0;
+        for round in 0..per {
+            for copy in copies {
+                if n == calls {
+                    return;
+                }
+                batch.add(copy, 0x1000 + round * 0x8000, 0x4000);
+                n += 1;
+            }
+        }
+    }
+
+    /// One call's nanoseconds: a fresh batch, `calls` adds over `copies`.
+    fn once(copies: &[Arc<Shadow>], calls: usize) -> (f64, u64, u64) {
+        let mut batch = batch();
+        let began = Instant::now();
+        adds(&mut batch, copies, calls, 2);
+        let ns = began.elapsed().as_nanos() as f64 / calls as f64;
+        (ns, batch.refreshes.len() as u64, batch.index.len() as u64)
+    }
+
+    /// The best of `rounds` runs.
+    fn best(rounds: usize, mut run: impl FnMut() -> f64) -> f64 {
+        (0..rounds).map(|_| run()).fold(f64::INFINITY, f64::min)
+    }
+
+    /// What pushes the maps out of the caches: a buffer of [`EVICT`] bytes
+    /// written over, and dropped.
+    fn evict() {
+        let mut big = vec![0u8; EVICT];
+        for (i, cell) in big.iter_mut().enumerate().step_by(64) {
+            *cell = i as u8;
+        }
+        std::hint::black_box(&big);
+    }
+
+    #[test]
+    #[ignore]
+    fn what_a_refresh_collection_costs() {
+        println!("a frame's collection: {CALLS} refreshes over {COPIES} copies (3,500 a copy's first range + 2,601 another), 224 KiB a copy");
+        let many = copies(COPIES);
+        let per_frame = |ns: f64| ns * CALLS as f64 / 1e6;
+        // A copy's first range: the index's insert, the push, the `Arc` clone.
+        let firsts = copies(CALLS);
+        let mut once_batch = batch();
+        let began = Instant::now();
+        adds(&mut once_batch, &firsts, CALLS, 1);
+        let ns = began.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!(
+            "  a copy's first range ({CALLS} copies, one add each): {ns:>6.2} ns a call -> {:>5.2} ms a frame",
+            per_frame(ns)
+        );
+        // Another range of a copy the flush has: the index's lookup and the
+        // min/max of it.
+        let mut primed = batch();
+        adds(&mut primed, &many, COPIES, 1);
+        let began = Instant::now();
+        adds(&mut primed, &many, CALLS, 2);
+        let ns = began.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!(
+            "  another range of a copy ({CALLS} calls over the {COPIES} already in): {ns:>6.2} ns a call -> {:>5.2} ms a frame",
+            per_frame(ns)
+        );
+        // A copy the front refresh did already: the `ahead` lookup alone ends
+        // the call.
+        let mut front = batch();
+        for copy in &many {
+            front.ahead.insert(std::sync::Arc::as_ptr(copy) as usize, (0, 1 << 20));
+        }
+        let began = Instant::now();
+        for copy in &many {
+            front.add(copy, 0x1000, 0x4000);
+        }
+        let ns = began.elapsed().as_nanos() as f64 / many.len() as f64;
+        println!(
+            "  done in front ({COPIES} calls, the `ahead` lookup ends each): {ns:>6.2} ns a call -> {:>5.2} ms a frame",
+            per_frame(ns)
+        );
+        // The frame's own mix, cold (a fresh batch's maps touched first time
+        // here) and warm (the same again, on the pages the last one left).
+        evict();
+        let (cold, _, _) = once(&many, CALLS);
+        let (warm, _, _) = once(&many, CALLS);
+        let (warmer, spans, keys) = once(&many, CALLS);
+        println!(
+            "  the mix as a frame has it: cold {cold:>6.2} ns a call ({:>5.2} ms a frame), warm {warm:>6.2} / {warmer:>6.2} ns ({:>5.2} / {:>5.2} ms; {spans} ranges, {keys} keys)",
+            per_frame(cold),
+            per_frame(warm),
+            per_frame(warmer)
+        );
+        // The same, with an `ahead` as wide as a front refresh's: every call
+        // looks in it first and finds nothing.
+        let mut wide = batch();
+        for copy in copies(6_000) {
+            wide.ahead.insert(std::sync::Arc::as_ptr(&copy) as usize, (0, 1 << 20));
+        }
+        let began = Instant::now();
+        adds(&mut wide, &many, CALLS, 2);
+        let ns = began.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!(
+            "  the same over an `ahead` of 6,000 ranges: {ns:>6.2} ns a call -> {:>5.2} ms a frame",
+            per_frame(ns)
+        );
+        // The same counts over fewer and more copies: what a hash's spread and
+        // the copies' own cache lines cost.
+        for n in [1_200usize, 3_500, 6_101] {
+            let copies = copies(n);
+            let (ns, spans, keys) = once(&copies, CALLS);
+            println!(
+                "  {CALLS} calls over {n:>5} copies: {ns:>6.2} ns a call -> {:>5.2} ms a frame ({spans} ranges, {keys} keys)",
+                per_frame(ns)
+            );
+        }
+        // The same, best of five: what a run pays when the batch's memory is
+        // already its own.
+        let steady = best(5, || once(&many, CALLS).0);
+        println!(
+            "  the frame's mix, best of 5: {steady:>6.2} ns a call -> {:>5.2} ms a frame",
+            per_frame(steady)
+        );
+        println!("  (one `Instant` pair a call, as `add_work` takes in a run, is about 20-30 ns of that)");
     }
 }
