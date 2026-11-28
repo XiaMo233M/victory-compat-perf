@@ -3930,6 +3930,59 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// `diagnostics` builds only.
 #[cfg(feature = "diagnostics")]
 mod copies_work;
+
+/// `diagnostics` builds only: how many of a frame's refreshes (`Host::update`) ask for a range the
+/// same frame already asked for — what a dedup across lists and submissions would save. A steady
+/// state of 20,383 refreshes a frame (31.2 submissions) says most of them ask again.
+#[cfg(feature = "diagnostics")]
+mod refresh_repeat {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The ranges asked for in the window being counted: (copy, from, to).
+    static SEEN: Mutex<Option<std::collections::HashSet<(usize, usize, usize)>>> = Mutex::new(None);
+    /// How many asks one line covers (about one frame's, at 20,383 a frame).
+    const WINDOW: u64 = 20_000;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static REPEATS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static REPEAT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// A refresh of `[from, to)` of `shadow` is about to run.
+    pub(super) fn note(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let len = to.saturating_sub(from);
+        BYTES.fetch_add(len as u64, Relaxed);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let set = seen.get_or_insert_with(std::collections::HashSet::new);
+        let key = (shadow as *const crate::shadow::Shadow as usize, from, len);
+        if !set.insert(key) {
+            REPEATS.fetch_add(1, Relaxed);
+            REPEAT_BYTES.fetch_add(len as u64, Relaxed);
+        }
+        // (The window's own count, under the lock, so that a line names exactly its window.)
+        let calls = CALLS.fetch_add(1, Relaxed) + 1;
+        if calls % WINDOW == 0 {
+            report();
+            set.clear();
+        }
+    }
+
+    /// The window that just ended: its asks, and the ones that asked again.
+    fn report() {
+        let calls = WINDOW;
+        let repeats = REPEATS.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        let repeat_bytes = REPEAT_BYTES.swap(0, Relaxed);
+        tracing::info!(
+            refresh_calls_window = calls,
+            refresh_repeats_window = repeats,
+            refresh_repeat_share = repeats as f64 / calls as f64,
+            refresh_mb_window = bytes as f64 / 1e6,
+            refresh_repeat_mb_window = repeat_bytes as f64 / 1e6,
+            "refreshes of the window that just ended: how many asked for a range it had already asked for"
+        );
+    }
+}
 /// What a flush of refreshes spends the lists' steps' 13.8 ms a frame on, in
 /// blocks, and what the blocks worked on: one line every 120 flushes
 /// (`refresh_work::EVERY`).
@@ -9924,6 +9977,8 @@ impl Batch {
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
+        #[cfg(feature = "diagnostics")]
+        refresh_repeat::note(shadow, from, to);
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
