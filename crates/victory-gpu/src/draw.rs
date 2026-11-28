@@ -809,6 +809,540 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Where `State::tables`'s time goes (it is what `State::bind` mostly is):
+/// the snapshot decisions ([`SNAP`], pure CPU: no descriptor is read back),
+/// the direct entries ([`DIRECT`], `table_entry` a piece), the selected
+/// indices a fresh table sorts ([`SELECT`]), the record key over its n
+/// descriptors ([`KEY`]), the book keeping of a new fresh table ([`INSERT`]),
+/// and the rest ([`REST`], the readable views and the copies themselves).
+///
+/// `diagnostics` builds only.
+#[cfg(feature = "diagnostics")]
+mod tables_work {
+    use super::DRAWN;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const SNAP: usize = 0;
+    pub(super) const DIRECT: usize = 1;
+    pub(super) const SELECT: usize = 2;
+    pub(super) const KEY: usize = 3;
+    pub(super) const INSERT: usize = 4;
+    /// The readable view loops of a fresh table.
+    pub(super) const READ: usize = 5;
+    pub(super) const ALL: usize = 6;
+    /// `host.dynamic(n)`: the slots this table takes in the dynamic heap.
+    pub(super) const DYN: usize = 7;
+    /// `slot_tabled` over the title's own slots of this table.
+    pub(super) const TAB: usize = 8;
+    /// `list_views` and taking this list's recording number.
+    pub(super) const VIEW: usize = 9;
+    /// The whole per-entry loop of a fresh table (mirroring and refreshes).
+    pub(super) const ENTRY: usize = 10;
+    /// The `readable` calls inside that loop: the refreshes they make.
+    pub(super) const ENTRY_READ: usize = 11;
+    /// The `entries` walk before the loop: every used entry's refresh.
+    pub(super) const PRE: usize = 12;
+    /// The `selected` walk after it: the indexed entries' refresh.
+    pub(super) const SEL: usize = 13;
+    /// `record_at` + `make_listed`: reading the title's descriptor and
+    /// translating it into a host one.
+    pub(super) const MK: usize = 14;
+
+    /// The calls a line covers.
+    pub(super) const EVERY: u64 = 512;
+
+    static NS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+    /// Draws seen, for the per-draw divisor (the frame line's own count).
+    static DRAWN0: AtomicU64 = AtomicU64::new(0);
+
+    /// The draws since the last call: what per-draw divisors must use.
+    pub(super) fn draws() -> u64 {
+        DRAWN.load(Relaxed).saturating_sub(DRAWN0.swap(DRAWN.load(Relaxed), Relaxed)).max(1)
+    }
+    /// Readable views walked, and the direct entries a plan had.
+    static VIEWS: AtomicU64 = AtomicU64::new(0);
+    /// Fresh groups by class (CBV, span), groups by class and freshness,
+    /// and a CBV group's first word against the last bind's.
+    static FRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static GROUPS2: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static CBV_SAME: AtomicU64 = AtomicU64::new(0);
+    static CBV_DIFF: AtomicU64 = AtomicU64::new(0);
+    static CBV_NEW: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static CBV_WORDS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+    static DIRECTS: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    /// One view the readable loops looked at, and one direct entry.
+    pub(super) fn view() {
+        VIEWS.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn direct() {
+        DIRECTS.fetch_add(1, Relaxed);
+    }
+
+    /// A group, and whether it was fresh: by `has_cbv` (0) or by the span (1).
+    pub(super) fn fresh(cbv: bool, fresh: bool) {
+        if fresh {
+            FRESH[usize::from(cbv)] .fetch_add(1, Relaxed);
+        }
+        GROUPS2[usize::from(cbv) + 2 * usize::from(fresh)].fetch_add(1, Relaxed);
+    }
+
+    /// A CBV group's first descriptor word, against the last bind's for it.
+    pub(super) fn cbv(slot: u8, table: u64) {
+        // SAFETY: a descriptor slot in title memory, as `tables` reads it.
+        let word = unsafe { (table as *const u64).read_unaligned() };
+        let mut last = CBV_WORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = u64::from(slot) | table << 8;
+        match last.iter().find(|(k, _)| *k == key) {
+            Some(&(_, was)) if was == word => {
+                CBV_SAME.fetch_add(1, Relaxed);
+            }
+            Some(_) => {
+                CBV_DIFF.fetch_add(1, Relaxed);
+            }
+            None => {
+                if last.len() < 4096 {
+                    last.push((key, word));
+                }
+                CBV_NEW.fetch_add(1, Relaxed);
+            }
+        }
+        COUNT.fetch_add(1, Relaxed);
+    }
+
+    /// What came since `at` is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// One `tables` call ended; `at` was taken before it.
+    pub(super) fn done(at: Instant) {
+        NS[ALL].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let calls = CALLS.swap(0, Relaxed).max(1);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 15] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        // (The frame line's own draw count, so the per-draw divisor is real.)
+        let drawn = draws();
+        // (The copies' own two halves, measured where they happen.)
+        let copies = crate::descriptor::host::take_copy_ns();
+        let copy_ns = copies[0] + copies[1];
+        let views = VIEWS.swap(0, Relaxed);
+        let directs = DIRECTS.swap(0, Relaxed);
+        let whole = ns[ALL].max(1) as f64;
+        let known = ns[SNAP]
+            + ns[DIRECT]
+            + ns[SELECT]
+            + ns[KEY]
+            + ns[INSERT]
+            + ns[READ]
+            + ns[DYN]
+            + ns[TAB]
+            + ns[VIEW]
+            + ns[ENTRY]
+            + ns[PRE]
+            + ns[SEL]
+            + ns[MK];
+        let rest = ns[ALL].saturating_sub(known);
+        let share = |x: u64| x as f64 / whole;
+        let us = |x: u64| x as f64 / calls as f64 / 1e3;
+        let ok = frames >= 1 && (0.05..=8.0).contains(&(calls as f64 / drawn as f64));
+        let ms = |x: u64| if ok { x as f64 / 1e6 / frames as f64 } else { 0.0 };
+        tracing::info!(
+            tables_calls = calls,
+            tables_frames = frames,
+            tables_window_ms = window as f64 / 1e6,
+            tables_ok = u8::from(ok),
+            tables_us_call = us(ns[ALL]),
+            tables_ms_frame = ms(ns[ALL]),
+            tables_snap_share = share(ns[SNAP]),
+            tables_direct_share = share(ns[DIRECT]),
+            tables_select_share = share(ns[SELECT]),
+            tables_key_share = share(ns[KEY]),
+            tables_insert_share = share(ns[INSERT]),
+            tables_rest_share = share(rest),
+            tables_read_share = share(ns[READ]),
+            tables_copy_share = share(rest),
+            tables_dyn_share = share(ns[DYN]),
+            tables_tab_share = share(ns[TAB]),
+            tables_view_share = share(ns[VIEW]),
+            tables_dyn_us = us(ns[DYN]),
+            tables_tab_us = us(ns[TAB]),
+            tables_view_us = us(ns[VIEW]),
+            tables_dyn_ms_frame = ms(ns[DYN]),
+            tables_tab_ms_frame = ms(ns[TAB]),
+            tables_view_ms_frame = ms(ns[VIEW]),
+            tables_entry_share = share(ns[ENTRY]),
+            tables_entry_read_share = share(ns[ENTRY_READ]),
+            tables_entry_mirror_share = share(ns[ENTRY].saturating_sub(ns[ENTRY_READ])),
+            tables_entry_us = us(ns[ENTRY]),
+            tables_entry_read_us = us(ns[ENTRY_READ]),
+            tables_entry_ms_frame = ms(ns[ENTRY]),
+            tables_pre_share = share(ns[PRE]),
+            tables_sel_share = share(ns[SEL]),
+            tables_pre_us = us(ns[PRE]),
+            tables_sel_us = us(ns[SEL]),
+            tables_pre_ms_frame = ms(ns[PRE]),
+            tables_sel_ms_frame = ms(ns[SEL]),
+            tables_mk_share = share(ns[MK]),
+            tables_mk_us = us(ns[MK]),
+            tables_mk_ms_frame = ms(ns[MK]),
+            tables_read_us = us(ns[READ]),
+            tables_copy_us = us(rest),
+            tables_read_ms_frame = ms(ns[READ]),
+            tables_copy_ms_frame = ms(rest),
+            tables_fresh_cbv = FRESH[0].swap(0, Relaxed),
+            tables_fresh_span = FRESH[1].swap(0, Relaxed),
+            tables_groups_cbv = GROUPS2[2].swap(0, Relaxed),
+            tables_groups_span = GROUPS2[3].swap(0, Relaxed),
+            tables_cbv_same = CBV_SAME.swap(0, Relaxed),
+            tables_cbv_diff = CBV_DIFF.swap(0, Relaxed),
+            tables_cbv_new = CBV_NEW.swap(0, Relaxed),
+            tables_cbv_seen = COUNT.swap(0, Relaxed),
+            tables_fresh_cbv_share = FRESH[0].load(Relaxed) as f64
+                / (FRESH[0].load(Relaxed) + FRESH[1].load(Relaxed)).max(1) as f64,
+            tables_readable_call = views as f64 / calls as f64,
+            tables_direct_call = directs as f64 / calls as f64,
+            tables_copy_runs_share = share(copies[0]),
+            tables_copy_calls_share = share(copies[1]),
+            tables_copy_runs_us = copies[0] as f64 / calls as f64 / 1e3,
+            tables_copy_calls_us = copies[1] as f64 / calls as f64 / 1e3,
+            tables_copy_flushes = copies[2],
+            tables_copy_driver_calls = copies[3],
+            tables_copy_calls_flush = copies[3] as f64 / copies[2].max(1) as f64,
+            tables_copy_ms_frame = if ok { copy_ns as f64 / 1e6 / frames as f64 } else { 0.0 },
+            tables_draws_seen = drawn,
+            tables_draws_frame = drawn as f64 / frames.max(1) as f64,
+            tables_calls_per_draw = calls as f64 / drawn as f64,
+            tables_us_draw = ns[ALL] as f64 / drawn as f64 / 1e3,
+            tables_ns_total = ns[ALL],
+            tables_ns_copy = copy_ns,
+            tables_snap_us = us(ns[SNAP]),
+            tables_direct_us = us(ns[DIRECT]),
+            tables_select_us = us(ns[SELECT]),
+            tables_key_us = us(ns[KEY]),
+            tables_insert_us = us(ns[INSERT]),
+            tables_rest_us = us(rest),
+            "State::tables inside: the snapshot decisions (CPU, no read-back), the direct entries,              the selected indices sorted for a fresh table, the record key over its descriptors, the              new table's book keeping, and the rest (readable views and the copies); shares of the              call, microseconds a call and milliseconds a frame (a line every 512 calls)"
+        );
+    }
+}
+
+/// Where `State::bind`'s time goes, per **draw** (the denominator is `DRAWN`,
+/// not the calls: a draw's bind may be one call, but a frame's draws are what
+/// the frame line counts): the heaps ([`HEAPS`], skipped unless they changed),
+/// the signature ([`SIG`], skipped unless it changed), the pipeline ([`PSO`],
+/// skipped unless it changed), the tables ([`TABLES`], `State::tables`, whose
+/// rewrites happen only for the groups that need a snapshot), and the root
+/// parameters ([`ROOTS`], the rest of the stage loop — the setters that the
+/// title's own state changes make necessary). Beside the times, the
+/// redundancy: how often each skipped block did run, how many tables were
+/// written fresh, and how many entries that was.
+///
+/// The entries a table copy moves are 32 bytes each (a CBV/SRV/UAV
+/// descriptor), and `descriptor/host.rs:2964/3234` copies them one at a time
+/// — `bind_table_entries_draw` counts those copies.
+///
+/// `diagnostics` builds only: without the feature none of this exists.
+#[cfg(feature = "diagnostics")]
+mod bind_work {
+    use super::DRAWN;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const HEAPS: usize = 0;
+    pub(super) const SIG: usize = 1;
+    pub(super) const PSO: usize = 2;
+    pub(super) const TABLES: usize = 3;
+    /// Everything else in `bind`: the root parameters and the memory views.
+    pub(super) const ROOTS: usize = 4;
+    /// The whole of `bind`.
+    pub(super) const ALL: usize = 5;
+
+    /// The binds a line covers.
+    pub(super) const EVERY: u64 = 512;
+
+    static NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// The blocks that were not skipped: heaps, signature, pipeline.
+    static SET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Table groups considered, groups written fresh, and the entries copied.
+    static GROUPS: AtomicU64 = AtomicU64::new(0);
+    static FRESH: AtomicU64 = AtomicU64::new(0);
+    static ENTRIES: AtomicU64 = AtomicU64::new(0);
+    /// Driver calls the table entries took, and the entries they carried
+    /// (`descriptor::host::BindCopies`; the rest of the entries are made with
+    /// `CopyDescriptorsSimple` one at a time).
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    /// What came since `at` is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// One that was not skipped: 0 the heaps, 1 the signature, 2 the pipeline.
+    pub(super) fn set(i: usize) {
+        SET[i].fetch_add(1, Relaxed);
+    }
+
+    /// A group a table plan has, and whether it is written fresh.
+    pub(super) fn group(fresh: bool) {
+        GROUPS.fetch_add(1, Relaxed);
+        if fresh {
+            FRESH.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// One descriptor copied into a table (32 bytes).
+    pub(super) fn entry() {
+        ENTRIES.fetch_add(1, Relaxed);
+    }
+
+    /// What one bind's table entries took: driver calls and the entries they carried.
+    pub(super) fn copies(calls: u32, entries: u32) {
+        COPIES.fetch_add(calls as u64, Relaxed);
+        COPIED.fetch_add(entries as u64, Relaxed);
+    }
+
+    /// One `bind` ended; `at` was taken before it.
+    pub(super) fn done(at: Instant) {
+        NS[ALL].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+            LAST_DRAWN.store(DRAWN.load(Relaxed), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let calls = CALLS.swap(0, Relaxed).max(1);
+        let set: [u64; 3] = std::array::from_fn(|i| SET[i].swap(0, Relaxed));
+        let groups = GROUPS.swap(0, Relaxed);
+        let fresh = FRESH.swap(0, Relaxed);
+        let entries = ENTRIES.swap(0, Relaxed);
+        let table_calls = COPIES.swap(0, Relaxed);
+        let table_copied = COPIED.swap(0, Relaxed);
+        // (Descriptors `make_listed` was asked for, the ones copied from a record another list
+        // made, and the lists that cleared what was noted of theirs.)
+        let listed: [u64; 3] = std::array::from_fn(|i| crate::descriptor::host::LISTED[i].swap(0, Relaxed));
+        // The draws this window really drew: what the frame line's draws are.
+        let drawn = DRAWN.load(Relaxed).saturating_sub(LAST_DRAWN.swap(DRAWN.load(Relaxed), Relaxed));
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 6] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let drawn_frame = drawn as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (1.0..=100_000.0).contains(&drawn_frame);
+        // Per draw, not per call: a draw binds once, but the frame line's
+        // number is draws, and the two must meet.
+        let draws = drawn.max(1) as f64;
+        let us = |i: usize| ns[i] as f64 / draws / 1e3;
+        let ms = |i: usize| if ok { ns[i] as f64 / 1e6 / frames as f64 } else { 0.0 };
+        let whole = ns[ALL].max(1) as f64;
+        let share = |i: usize| ns[i] as f64 / whole;
+        let rest = ns[ALL].saturating_sub(ns[HEAPS] + ns[SIG] + ns[PSO] + ns[TABLES]);
+        tracing::info!(
+            bind_calls = calls,
+            bind_draws = drawn,
+            bind_frames = frames,
+            bind_window_ms = window as f64 / 1e6,
+            bind_fps = fps,
+            bind_draws_frame = drawn_frame,
+            bind_ok = u8::from(ok),
+            bind_us_draw = us(ALL),
+            bind_ms_frame = ms(ALL),
+            bind_heaps_us = us(HEAPS),
+            bind_sig_us = us(SIG),
+            bind_pso_us = us(PSO),
+            bind_tables_us = us(TABLES),
+            bind_roots_us = us(ROOTS) + rest as f64 / draws / 1e3,
+            bind_heaps_share = share(HEAPS),
+            bind_sig_share = share(SIG),
+            bind_pso_share = share(PSO),
+            bind_tables_share = share(TABLES),
+            bind_roots_share = 1.0 - share(HEAPS) - share(SIG) - share(PSO) - share(TABLES),
+            bind_heaps_ms_frame = ms(HEAPS),
+            bind_sig_ms_frame = ms(SIG),
+            bind_pso_ms_frame = ms(PSO),
+            bind_tables_ms_frame = ms(TABLES),
+            bind_roots_ms_frame = ms(ROOTS) + rest as f64 / 1e6,
+            bind_heaps_set_share = set[0] as f64 / calls as f64,
+            bind_sig_set_share = set[1] as f64 / calls as f64,
+            bind_pso_set_share = set[2] as f64 / calls as f64,
+            bind_table_groups_draw = groups as f64 / draws,
+            bind_table_fresh_share = fresh as f64 / groups.max(1) as f64,
+            bind_table_entries_draw = entries as f64 / draws,
+            bind_descriptor_bytes_draw = entries as f64 / draws * 32.0,
+            bind_table_calls_draw = table_calls as f64 / draws,
+            bind_table_bytes_draw = table_copied as f64 / draws * 32.0,
+            make_listed_calls = listed[0],
+            make_listed_calls_draw = listed[0] as f64 / draws,
+            make_listed_hit_share = listed[1] as f64 / listed[0].max(1) as f64,
+            make_listed_clears = listed[2],
+            "State::bind per **draw** (the denominator is DRAWN, what the frame line counts): the \
+             heaps, the signature and the pipeline — each skipped unless it changed, with the share \
+             of binds that did set it — the tables (groups considered, the share written fresh, and \
+             the descriptor entries copied, 32 bytes each) and the root parameters; microseconds a \
+             draw, the share of bind, milliseconds a frame (per frame only where bind_ok is 1; a line \
+             every 512 binds)"
+        );
+    }
+}
+
+/// Where one draw's CPU time goes, `draw_indexed`'s five segments and the
+/// whole of it: the pipeline's look-up and kind check ([`PIPE`], in
+/// `prepare_for`), the descriptors and roots bound ([`BIND`], `State::bind`),
+/// the argument views and target states ([`ARGS`], the rest of `prepare_for`),
+/// the command itself ([`CMD`], `DrawIndexedInstanced`), and the bookkeeping
+/// ([`BOOK`], `drew` and the counters) — with the diagnostics' own cost
+/// ([`TRACE`], the trace and the operation text) beside them, since a
+/// diagnostics build pays it per draw.
+///
+/// The three prepare segments are noted where `prepare_for` runs, so their
+/// per-call numbers are per *prepare* (draws, dispatches and mesh dispatches
+/// alike); `draw_prepares` is printed beside `draw_calls` to show how many of
+/// the draws' calls they cover (the draws are all but a hundredth of them).
+/// A draw that is dropped returns before most blocks: this line is about the
+/// ones that run.
+///
+/// `draw_calls_ms_frame` is what to hold against the frame line: its
+/// `draws/frame` × `draw_all_us` should be the preparing the lists' steps
+/// cost, and a mismatch means the segments do not cover the draw.
+///
+/// `diagnostics` builds only: without the feature none of this exists.
+#[cfg(feature = "diagnostics")]
+mod draw_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(super) const PIPE: usize = 0;
+    pub(super) const BIND: usize = 1;
+    pub(super) const ARGS: usize = 2;
+    pub(super) const CMD: usize = 3;
+    pub(super) const BOOK: usize = 4;
+    pub(super) const TRACE: usize = 5;
+    /// The whole of `draw_indexed`.
+    pub(super) const ALL: usize = 6;
+
+    /// The draws a line covers.
+    pub(super) const EVERY: u64 = 120;
+
+    static NS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static PREPARES: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+    /// What came since `at` is block `i`.
+    pub(super) fn block(i: usize, at: Instant) {
+        NS[i].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// A `prepare_for` that got as far as binding.
+    pub(super) fn prepared() {
+        PREPARES.fetch_add(1, Relaxed);
+    }
+
+    /// One draw that ran: its nanoseconds whole.
+    pub(super) fn drawn(at: Instant) {
+        NS[ALL].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let calls = CALLS.swap(0, Relaxed).max(1);
+        let prepares = PREPARES.swap(0, Relaxed);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let ns: [u64; 7] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let per_frame = calls as f64 / frames.max(1) as f64;
+        let ok = frames >= 1 && (0.25..=64.0).contains(&per_frame);
+        // (The segments as the draw saw them: per prepare call, then per draw
+        // by the share of prepares that draws are.)
+        let per = |i: usize| ns[i] as f64 / prepares.max(1) as f64;
+        let us = |i: usize| ns[i] as f64 / calls.max(1) as f64 / 1e3;
+        let ms = |i: usize| if ok { ns[i] as f64 / 1e6 / frames as f64 } else { 0.0 };
+        let whole = ns[ALL].max(1) as f64;
+        let share = |i: usize| ns[i] as f64 / whole;
+        let rest = ns[ALL].saturating_sub(ns[PIPE] + ns[BIND] + ns[ARGS] + ns[CMD] + ns[BOOK] + ns[TRACE]);
+        tracing::info!(
+            draw_calls = calls,
+            draw_prepares = prepares,
+            draw_frames = frames,
+            draw_window_ms = window as f64 / 1e6,
+            draw_fps = fps,
+            draw_calls_frame = if ok { calls as f64 / frames as f64 } else { 0.0 },
+            draw_ok = u8::from(ok),
+            draw_all_us = us(ALL),
+            draw_all_ms_frame = ms(ALL),
+            draw_pipe_ns = per(PIPE),
+            draw_bind_ns = per(BIND),
+            draw_args_ns = per(ARGS),
+            draw_pipe_us = us(PIPE),
+            draw_bind_us = us(BIND),
+            draw_args_us = us(ARGS),
+            draw_cmd_us = us(CMD),
+            draw_book_us = us(BOOK),
+            draw_trace_us = us(TRACE),
+            draw_pipe_share = share(PIPE),
+            draw_bind_share = share(BIND),
+            draw_args_share = share(ARGS),
+            draw_cmd_share = share(CMD),
+            draw_book_share = share(BOOK),
+            draw_trace_share = share(TRACE),
+            draw_pipe_ms_frame = ms(PIPE),
+            draw_bind_ms_frame = ms(BIND),
+            draw_args_ms_frame = ms(ARGS),
+            draw_cmd_ms_frame = ms(CMD),
+            draw_book_ms_frame = ms(BOOK),
+            draw_trace_ms_frame = ms(TRACE),
+            draw_rest_us = rest as f64 / calls.max(1) as f64 / 1e3,
+            draw_sum_share = 1.0 - rest as f64 / whole,
+            "one draw's CPU time: draw_all_us whole and per segment (pipe: the pipeline's look-up \
+             and kind; bind: descriptors, roots and views; args: argument views and target states; \
+             cmd: DrawIndexedInstanced; book: drew and the counters; trace: the diagnostics' own) — \
+             microseconds a draw, the share of the whole, and milliseconds a frame; per frame only \
+             where draw_ok is 1 (a line every 120 draws)"
+        );
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -1461,6 +1995,8 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let pipe_at = std::time::Instant::now();
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -1468,13 +2004,21 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        draw_work::block(draw_work::PIPE, pipe_at);
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        #[cfg(feature = "diagnostics")]
+        let bind_at = std::time::Instant::now();
         if !self.bind(list, p, false) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        draw_work::block(draw_work::BIND, bind_at);
+        #[cfg(feature = "diagnostics")]
+        let args_at = std::time::Instant::now();
         let l = &list.list;
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
@@ -1541,6 +2085,11 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            draw_work::block(draw_work::ARGS, args_at);
+            draw_work::prepared();
+        }
         true
     }
 
@@ -1552,6 +2101,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let bind_at = std::time::Instant::now();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1570,6 +2121,8 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
         if !self.host_heaps_set || self.host_heaps != self.heaps {
+            #[cfg(feature = "diagnostics")]
+            let heaps_at = std::time::Instant::now();
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
             for &h in &self.heaps {
@@ -1607,6 +2160,11 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
+            #[cfg(feature = "diagnostics")]
+            {
+                bind_work::block(bind_work::HEAPS, heaps_at);
+                bind_work::set(0);
+            }
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -1618,6 +2176,8 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            #[cfg(feature = "diagnostics")]
+            let sig_at = std::time::Instant::now();
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -1627,15 +2187,27 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            #[cfg(feature = "diagnostics")]
+            {
+                bind_work::block(bind_work::SIG, sig_at);
+                bind_work::set(1);
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            #[cfg(feature = "diagnostics")]
+            let pso_at = std::time::Instant::now();
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
+            #[cfg(feature = "diagnostics")]
+            {
+                bind_work::block(bind_work::PSO, pso_at);
+                bind_work::set(2);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -1643,7 +2215,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            #[cfg(feature = "diagnostics")]
+            let tables_at = std::time::Instant::now();
             let made = self.tables(list, &t.tables, compute);
+            #[cfg(feature = "diagnostics")]
+            bind_work::block(bind_work::TABLES, tables_at);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1860,6 +2436,8 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        #[cfg(feature = "diagnostics")]
+        bind_work::done(bind_at);
         true
     }
 
@@ -3678,8 +4256,15 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        // (This bind's table entries are gathered and copied in one call each run of them:
+        // `descriptor::host::BindCopies`, ended before the draw's own commands go in.)
+        crate::descriptor::host::BindCopies::begin();
+        #[cfg(feature = "diagnostics")]
+        let tables_at = std::time::Instant::now();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        #[cfg(feature = "diagnostics")]
+        let snap_at = std::time::Instant::now();
         for group in &plan.groups {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
@@ -3690,19 +4275,42 @@ impl State {
                     }),
                     _ => false,
                 };
+            #[cfg(feature = "diagnostics")]
+            {
+                tables_work::fresh(group.has_cbv, needs_snapshot);
+                // What a CBV group would cost if it were reused: the words at
+                // the table's first slot, against the last bind's.
+                if needs_snapshot && group.has_cbv
+                    && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                {
+                    tables_work::cbv(slot, table);
+                }
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        tables_work::block(tables_work::SNAP, snap_at);
+        #[cfg(feature = "diagnostics")]
+        let direct_at = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        tables_work::direct();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                #[cfg(feature = "diagnostics")]
+                bind_work::entry();
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        tables_work::block(tables_work::DIRECT, direct_at);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
+            #[cfg(feature = "diagnostics")]
+            bind_work::group(selected_slot(&fresh, slot));
             if !selected_slot(&fresh, slot) {
                 continue;
             }
@@ -3719,6 +4327,8 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            let select_at = std::time::Instant::now();
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -3744,6 +4354,10 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words).
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::SELECT, select_at);
+            #[cfg(feature = "diagnostics")]
+            let key_at = std::time::Instant::now();
             let key = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
@@ -3753,6 +4367,10 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::KEY, key_at);
+            #[cfg(feature = "diagnostics")]
+            let read_at = std::time::Instant::now();
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -3772,12 +4390,20 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                #[cfg(feature = "diagnostics")]
+                let pre_at = std::time::Instant::now();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        #[cfg(feature = "diagnostics")]
+                        tables_work::view();
                         readable(list, u.kind, &view);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                tables_work::block(tables_work::PRE, pre_at);
+                #[cfg(feature = "diagnostics")]
+                let sel_at = std::time::Instant::now();
                 for k in selected {
                     if group.entry(k).is_some() {
                         continue;
@@ -3786,9 +4412,13 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
+                        #[cfg(feature = "diagnostics")]
+                        tables_work::view();
                         readable(list, kind, &view);
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                tables_work::block(tables_work::SEL, sel_at);
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -3806,6 +4436,10 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::READ, read_at);
+            #[cfg(feature = "diagnostics")]
+            let dyn_at = std::time::Instant::now();
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
@@ -3815,11 +4449,19 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::DYN, dyn_at);
+            #[cfg(feature = "diagnostics")]
+            let insert_at = std::time::Instant::now();
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::INSERT, insert_at);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
+            #[cfg(feature = "diagnostics")]
+            let tab_at = std::time::Instant::now();
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
@@ -3829,22 +4471,34 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::TAB, tab_at);
+            #[cfg(feature = "diagnostics")]
+            let view_at = std::time::Instant::now();
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::VIEW, view_at);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            #[cfg(feature = "diagnostics")]
+            let entry_at = std::time::Instant::now();
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
+                #[cfg(feature = "diagnostics")]
+                let mk_at = std::time::Instant::now();
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    #[cfg(feature = "diagnostics")]
+                    tables_work::block(tables_work::MK, mk_at);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -3899,7 +4553,11 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
+                            #[cfg(feature = "diagnostics")]
+                            let rd_at = std::time::Instant::now();
                             readable(list, kind, &view);
+                            #[cfg(feature = "diagnostics")]
+                            tables_work::block(tables_work::ENTRY_READ, rd_at);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -3923,8 +4581,17 @@ impl State {
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            tables_work::block(tables_work::ENTRY, entry_at);
             made.push((slot, first * 32));
         }
+        let copies = crate::descriptor::host::BindCopies::end();
+        #[cfg(feature = "diagnostics")]
+        bind_work::copies(copies.0, copies.1);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = copies;
+        #[cfg(feature = "diagnostics")]
+        tables_work::done(tables_at);
         made
     }
 
@@ -4111,9 +4778,15 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let all_at = std::time::Instant::now();
         self.window = None;
         #[cfg(feature = "diagnostics")]
+        let trace_at = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        #[cfg(feature = "diagnostics")]
+        draw_work::block(draw_work::TRACE, trace_at);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -4123,14 +4796,29 @@ impl State {
         let ran = !lost && self.prepare(list, true);
         if ran {
             #[cfg(feature = "diagnostics")]
+            let text_at = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            draw_work::block(draw_work::TRACE, text_at);
+            #[cfg(feature = "diagnostics")]
+            let cmd_at = std::time::Instant::now();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            draw_work::block(draw_work::CMD, cmd_at);
+            #[cfg(feature = "diagnostics")]
+            let book_at = std::time::Instant::now();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                draw_work::block(draw_work::BOOK, book_at);
+                draw_work::drawn(all_at);
+            }
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4979,5 +5667,101 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// What one draw's segments cost as shapes, without a card: the pipeline's
+/// look-up over a map of 3,000 (a hit, with its `Arc` clone), a sixteen-entry
+/// descriptor table rewritten in place, and — a proxy only — five stores where
+/// a command goes, since the command itself is the driver's and can be timed
+/// only on a device (the `draw_cmd_*` fields of the diagnostics line do that).
+///
+/// `cargo test -p victory-gpu --release --features diagnostics draw_bench --
+/// --ignored --nocapture`
+#[cfg(test)]
+mod draw_bench {
+    use std::collections::HashMap;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn ns_per(rounds: u32, mut each: impl FnMut()) -> f64 {
+        // Warm, then the best of three: the cache and the branch predictors
+        // are what a steady frame has.
+        for _ in 0..rounds / 4 {
+            each();
+        }
+        (0..3)
+            .map(|_| {
+                let at = Instant::now();
+                for _ in 0..rounds {
+                    each();
+                }
+                at.elapsed().as_nanos() as f64 / f64::from(rounds)
+            })
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// The look-up a draw does of its pipeline: a hash of the title's pointer,
+    /// a probe, and the `Arc` clone the caller keeps.
+    #[test]
+    #[ignore]
+    fn pipeline_hit_shape() {
+        let map: HashMap<usize, std::sync::Arc<u64>> =
+            (0..3_000).map(|i| (i * 8, std::sync::Arc::new(i as u64))).collect();
+        let keys: Vec<usize> = (0..3_000).map(|i| i * 8).collect();
+        let mut at = 0;
+        let ns = ns_per(100_000, || {
+            let key = keys[at % keys.len()];
+            at += 1;
+            black_box(map.get(&key).cloned());
+        });
+        println!("pipeline hit: {ns:.1} ns a draw");
+    }
+
+    /// The descriptor table a draw rewrites: sixteen entries into a `Vec` it
+    /// keeps, and the root values beside them.
+    #[test]
+    #[ignore]
+    fn bind_shape() {
+        let mut table: Vec<u32> = Vec::with_capacity(16);
+        let mut roots = [0u64; 4];
+        let mut at = 0;
+        let ns = ns_per(200_000, || {
+            table.clear();
+            for i in 0..16 {
+                table.push(at + i);
+            }
+            roots[(at & 3) as usize] = at as u64;
+            at += 1;
+            black_box((&table, roots));
+        });
+        println!("descriptor table (16 entries) + roots: {ns:.1} ns a draw");
+    }
+
+    /// A proxy for the command's own CPU cost: five stores and a call the
+    /// compiler may not fold. `DrawIndexedInstanced` itself is the driver's.
+    #[test]
+    #[ignore]
+    fn command_shape() {
+        let mut args = [0u32; 5];
+        let mut at = 0;
+        let ns = ns_per(200_000, || {
+            for (i, a) in args.iter_mut().enumerate() {
+                *a = at + i as u32;
+            }
+            at += 1;
+            black_box(args);
+        });
+        println!("command argument write (proxy, not the driver): {ns:.1} ns a draw");
+    }
+
+    /// What the diagnostics' own text costs a draw (this build pays it).
+    #[test]
+    #[ignore]
+    fn op_text_shape() {
+        let ns = ns_per(20_000, || {
+            black_box(format!("indexed {}x{}", 36, 1));
+        });
+        println!("the operation text (diagnostics only): {ns:.1} ns a draw");
     }
 }
