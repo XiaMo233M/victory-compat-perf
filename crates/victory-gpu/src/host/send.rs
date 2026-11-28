@@ -296,6 +296,21 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    // (What the taking costs and what it is made of: whole-word runs memcpy'd against the pairs
+    // built one word at a time.)
+    #[cfg(feature = "diagnostics")]
+    {
+        static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if LINES.fetch_add(1, Ordering::Relaxed) % 128 == 127 {
+            tracing::info!(
+                send_bytes = STATS[0].load(Ordering::Relaxed),
+                send_runs = STATS[1].load(Ordering::Relaxed),
+                send_pairs = STATS[2].load(Ordering::Relaxed),
+                send_us = STATS[3].load(Ordering::Relaxed),
+                "sending dirty ranges to the card, over the last window (the counters are read and cleared elsewhere): bytes, runs, word pairs, microseconds"
+            );
+        }
+    }
     Some(Own { memory, copies })
 }
 
