@@ -809,6 +809,210 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// The whole-table content repetition a fresh table's key shows: every fresh
+/// table's `RecordHash` over its n descriptors (the `key` `State::tables`
+/// already computes, so no byte is hashed twice here) is compared with the
+/// hashes seen lately — within the same list and across lists — and the ones
+/// seen before are counted with the bytes and entries a whole-table mirror
+/// cache could have skipped.
+///
+/// `diagnostics` builds only.
+/// The allocation sites on the draw path, counted with diagnostics: one tag each, blocks and
+/// bytes. `copystat`'s allocator counts the whole process heap; this says which of the draw
+/// path's own blocks are asked for, and how many a draw asks for - the ones that cost CPU.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod alloc_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// `State::tables`: the selected entries of a group, one `Vec` from a `collect`.
+    pub(crate) const SELECTED: usize = 0;
+    /// `State::tables`: a fresh table's entry in `fresh_tables` (one insert).
+    pub(crate) const FRESH: usize = 1;
+    /// `State::tables`: a fresh table's `ready` list growing (up to 16 readers).
+    pub(crate) const READY: usize = 2;
+    /// `State::dynamic` growing (a draw's fresh tables, given back at the list's end).
+    pub(crate) const DYNAMIC: usize = 3;
+    /// `State::op_text`: the text of an operation (capture and diagnostics runs only).
+    pub(crate) const OP_TEXT: usize = 4;
+    /// `descriptor::host`: a record's `ListView` in the list being recorded.
+    pub(crate) const LISTED: usize = 5;
+    /// The tags there are.
+    pub(crate) const TAGS: usize = 6;
+
+    static BLOCKS: [AtomicU64; TAGS] = [const { AtomicU64::new(0) }; TAGS];
+    static BYTES: [AtomicU64; TAGS] = [const { AtomicU64::new(0) }; TAGS];
+
+    /// One block of `bytes` asked for at `tag` (a `Vec` or a map that grew).
+    pub(crate) fn add(tag: usize, bytes: usize) {
+        BLOCKS[tag].fetch_add(1, Relaxed);
+        BYTES[tag].fetch_add(bytes as u64, Relaxed);
+    }
+
+    /// The binds a line covers: the denominator the frame line's draws are (a draw binds once).
+    pub(super) const EVERY: u64 = 512;
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    /// A bind began: one line every [`EVERY`], with the draws and frames it covered beside the
+    /// frame line's own (the denominators must meet).
+    pub(super) fn tick() {
+        let calls = CALLS.fetch_add(1, Relaxed) + 1;
+        if calls == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+            LAST_DRAWN.store(super::DRAWN.load(Relaxed), Relaxed);
+        }
+        if calls % EVERY != 0 {
+            return;
+        }
+        let tags = take();
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0.0, |at| at.elapsed().as_secs_f64());
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed)).max(1);
+        let drawn = super::DRAWN.load(Relaxed).saturating_sub(LAST_DRAWN.swap(super::DRAWN.load(Relaxed), Relaxed)).max(1);
+        let blocks: u64 = tags.iter().map(|t| t.0).sum();
+        let bytes: u64 = tags.iter().map(|t| t.1).sum();
+        tracing::info!(
+            alloc_window_calls = calls,
+            alloc_window_draws = drawn,
+            alloc_window_frames = frames,
+            alloc_window_s = window,
+            alloc_blocks = blocks,
+            alloc_bytes = bytes,
+            alloc_blocks_draw = blocks as f64 / drawn as f64,
+            alloc_blocks_frame = blocks as f64 / frames as f64,
+            alloc_selected_blocks = tags[SELECTED].0,
+            alloc_selected_bytes = tags[SELECTED].1,
+            alloc_fresh_blocks = tags[FRESH].0,
+            alloc_fresh_bytes = tags[FRESH].1,
+            alloc_ready_blocks = tags[READY].0,
+            alloc_ready_bytes = tags[READY].1,
+            alloc_dynamic_blocks = tags[DYNAMIC].0,
+            alloc_dynamic_bytes = tags[DYNAMIC].1,
+            alloc_optext_blocks = tags[OP_TEXT].0,
+            alloc_optext_bytes = tags[OP_TEXT].1,
+            alloc_listed_blocks = tags[LISTED].0,
+            alloc_listed_bytes = tags[LISTED].1,
+            "allocations the draw path asked for: blocks and bytes by site, a draw and a frame; \
+             the window's draws and frames are what the frame line counts (they must meet)"
+        );
+    }
+    /// What each tag asked for since the last line: (blocks, bytes).
+    pub(super) fn take() -> [(u64, u64); TAGS] {
+        std::array::from_fn(|i| (BLOCKS[i].swap(0, Relaxed), BYTES[i].swap(0, Relaxed)))
+    }
+}
+#[cfg(feature = "diagnostics")]
+mod table_hash_work {
+    use super::DRAWN;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The fresh tables a line covers.
+    pub(super) const EVERY: u64 = 512;
+    const KEEP: usize = 16_384;
+
+    static TABLES: AtomicU64 = AtomicU64::new(0);
+    static REPEATS: AtomicU64 = AtomicU64::new(0);
+    static SAME_LIST: AtomicU64 = AtomicU64::new(0);
+    static CROSS_LIST: AtomicU64 = AtomicU64::new(0);
+    static REPEAT_BYTES: AtomicU64 = AtomicU64::new(0);
+    static REPEAT_ENTRIES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    static DRAWN0: AtomicU64 = AtomicU64::new(0);
+    static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    /// The hashes seen lately, and the list each was seen in (lazily made: a
+    /// `HashMap` is not const, and the probe must stay O(1) a table).
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+
+    fn seen() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, u64>> {
+        SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One fresh table: its content `hash` over `entries` descriptors, in `list`.
+    pub(super) fn note(hash: u64, entries: u64, list: u64) {
+        TABLES.fetch_add(1, Relaxed);
+        BYTES.fetch_add(entries * 32, Relaxed);
+        let mut seen = seen();
+        match seen.get(&hash).copied() {
+            Some(was) => {
+                REPEATS.fetch_add(1, Relaxed);
+                REPEAT_BYTES.fetch_add(entries * 32, Relaxed);
+                REPEAT_ENTRIES.fetch_add(entries, Relaxed);
+                if was == list {
+                    SAME_LIST.fetch_add(1, Relaxed);
+                } else {
+                    CROSS_LIST.fetch_add(1, Relaxed);
+                }
+            }
+            None => {
+                if seen.len() >= KEEP {
+                    seen.clear();
+                }
+                seen.insert(hash, list);
+            }
+        }
+        drop(seen);
+        let n = CALLS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            LAST_FRAME.store(crate::frame::current(), Relaxed);
+            DRAWN0.store(DRAWN.load(Relaxed), Relaxed);
+        }
+        if n % EVERY == 0 {
+            report();
+        }
+    }
+
+    fn report() {
+        let calls = CALLS.swap(0, Relaxed).max(1);
+        let tables = TABLES.swap(0, Relaxed);
+        let repeats = REPEATS.swap(0, Relaxed);
+        let same = SAME_LIST.swap(0, Relaxed);
+        let cross = CROSS_LIST.swap(0, Relaxed);
+        let repeat_bytes = REPEAT_BYTES.swap(0, Relaxed);
+        let repeat_entries = REPEAT_ENTRIES.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
+        let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take().map_or(0, |at| at.elapsed().as_nanos() as u64);
+        let drawn = DRAWN.load(Relaxed).saturating_sub(DRAWN0.swap(DRAWN.load(Relaxed), Relaxed)).max(1);
+        let fps = if window > 0 { frames as f64 * 1e9 / window as f64 } else { 0.0 };
+        let calls_draw = calls as f64 / drawn as f64;
+        let ok = frames >= 1 && (0.05..=8.0).contains(&calls_draw);
+        let ms = |b: u64| if ok { b as f64 / 1e6 / frames as f64 } else { 0.0 };
+        tracing::info!(
+            table_hash_calls = calls,
+            table_hash_draws_seen = drawn,
+            table_hash_calls_per_draw = calls_draw,
+            table_hash_frames = frames,
+            table_hash_window_ms = window as f64 / 1e6,
+            table_hash_fps = fps,
+            table_hash_ok = u8::from(ok),
+            table_hash_tables = tables,
+            table_hash_tables_frame = if ok { tables as f64 / frames as f64 } else { 0.0 },
+            table_hash_repeats = repeats,
+            table_hash_repeat_share = repeats as f64 / tables.max(1) as f64,
+            table_hash_same_list = same,
+            table_hash_cross_list = cross,
+            table_hash_repeat_entries = repeat_entries,
+            table_hash_repeat_mb = repeat_bytes as f64 / 1e6,
+            table_hash_repeat_mb_frame = ms(repeat_bytes),
+            table_hash_mb = bytes as f64 / 1e6,
+            table_hash_mb_frame = ms(bytes),
+            table_hash_entries_frame = if ok { (bytes / 32) as f64 / frames as f64 } else { 0.0 },
+            "whole-table content repetition of the fresh tables: how many repeat a hash seen lately              (within their list and across lists), the bytes and entries a whole-table mirror cache              could skip, and the table memory the key reads anyway (a line every 512 fresh tables;              per frame only where table_hash_ok is 1)"
+        );
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -1552,6 +1756,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        alloc_work::tick();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1948,7 +2154,11 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                #[cfg(feature = "diagnostics")]
+            if self.dynamic.len() == self.dynamic.capacity() {
+                alloc_work::add(alloc_work::DYNAMIC, std::mem::size_of::<(usize, u32, u32)>());
+            }
+            self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2022,7 +2232,11 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                #[cfg(feature = "diagnostics")]
+            if self.dynamic.len() == self.dynamic.capacity() {
+                alloc_work::add(alloc_work::DYNAMIC, std::mem::size_of::<(usize, u32, u32)>());
+            }
+            self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -3279,6 +3493,8 @@ impl State {
     /// of its root views and the views its tables name.
     #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
+        #[cfg(feature = "diagnostics")]
+        alloc_work::add(alloc_work::OP_TEXT, kind.len());
         use std::fmt::Write;
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return kind;
@@ -3733,6 +3949,8 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 })
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            alloc_work::add(alloc_work::SELECTED, selected.len() * std::mem::size_of::<u32>());
             selected.sort_unstable();
             selected.dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
@@ -3753,6 +3971,8 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            #[cfg(feature = "diagnostics")]
+            table_hash_work::note(key.2, n as u64, list.epoch());
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -3800,6 +4020,10 @@ impl State {
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
+                        #[cfg(feature = "diagnostics")]
+                        if known.ready.len() == known.ready.capacity() {
+                            alloc_work::add(alloc_work::READY, std::mem::size_of::<(usize, usize)>());
+                        }
                         known.ready.push((reader, depth));
                     }
                 }
@@ -3815,7 +4039,17 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            alloc_work::add(alloc_work::FRESH, std::mem::size_of_val(&key) + std::mem::size_of::<FreshTable>());
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            // (A table this thread mirrored before, its records unchanged: its whole range is
+            // copied from the mirror and none of the per-entry work below runs
+            // (VICTORY_TABLE_MIRROR=1, off by default).)
+            if let Some(mirrored) = crate::descriptor::host::table_mirror_look(key.2, n) {
+                crate::descriptor::host::table_mirror_apply(mirrored, host, first);
+                made.push((slot, first * 32));
+                continue;
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -3923,6 +4157,8 @@ impl State {
                     }
                 }
             }
+            // (Kept whole for the next table with the same records.)
+            crate::descriptor::host::table_mirror_keep(key.2, n, host, first);
             made.push((slot, first * 32));
         }
         made

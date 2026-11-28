@@ -2936,6 +2936,11 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                #[cfg(feature = "diagnostics")]
+                crate::draw::alloc_work::add(
+                    crate::draw::alloc_work::LISTED,
+                    std::mem::size_of_val(&words) + std::mem::size_of::<ListView>(),
+                );
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
@@ -6135,4 +6140,224 @@ mod bake_flip_tests {
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
     }
+}
+
+/// Whether a table's host descriptors are kept whole, to be copied in one range for the next
+/// table with the same records (`VICTORY_TABLE_MIRROR=1`; off, as it is by default: nothing
+/// here is made, and every table is made entry by entry as before).
+pub(crate) fn table_mirror_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_MIRROR").is_some_and(|v| v == "1"))
+}
+
+/// The slots the mirror has, and the most descriptors one table kept in it may have.
+const MIRROR_SLOTS: usize = 48;
+const MIRROR_MOST: u32 = 256;
+
+/// One table kept whole: the records' hash and count, and per slot what the table's tables
+/// held (the stride word, the view address, whether it had a raw twin) and the resources its
+/// descriptors show, which stay alive while the table is here.
+struct MirrorSlot {
+    hash: u64,
+    n: u32,
+    words: Vec<(u32, u64)>,
+    twins: Vec<bool>,
+    kept: Vec<Option<ID3D12Resource>>,
+}
+
+struct Mirror {
+    heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    slots: Vec<Option<MirrorSlot>>,
+    /// The slot the walk is at: the oldest one is walked over.
+    next: usize,
+    hits: u64,
+    misses: u64,
+}
+
+static MIRROR: std::sync::Mutex<Option<Mirror>> = std::sync::Mutex::new(None);
+
+impl HostHeap {
+    /// The stride word and view address the slot's tables hold (`HostHeap::write_slot`'s two).
+    fn read_slot(&self, index: u32) -> (u32, u64) {
+        let mut word = 0u32;
+        let mut address = 0u64;
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping, as `write_slot` writes it.
+            word = unsafe { (*data as *const u32).add(index as usize).read_volatile() };
+        }
+        if let Some((_, _, data)) = &self.addresses
+            && index < SLOT_VIEW_ADDRESS_COUNT
+        {
+            // SAFETY: inside the mapping, as above.
+            address = unsafe { (*data as *const u64).add(index as usize).read_volatile() };
+        }
+        (word, address)
+    }
+}
+
+/// The mirror, made on first use: one heap of [`MIRROR_SLOTS`] tables of [`MIRROR_MOST`]
+/// descriptors, so a table's address never moves.
+fn mirror_ready(m: &mut Option<Mirror>) -> bool {
+    if m.is_none() {
+        let Some(host) = host() else {
+            return false;
+        };
+        // SAFETY: plain heap creation.
+        let made: Option<ID3D12DescriptorHeap> = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: (MIRROR_SLOTS * MIRROR_MOST as usize) as u32,
+                    ..Default::default()
+                })
+                .ok()
+        };
+        let Some(heap) = made else {
+            return false;
+        };
+        // SAFETY: a live heap, a plain query.
+        let (start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        *m = Some(Mirror {
+            heap,
+            start,
+            step,
+            slots: (0..MIRROR_SLOTS).map(|_| None).collect(),
+            next: 0,
+            hits: 0,
+            misses: 0,
+        });
+    }
+    m.is_some()
+}
+
+/// The mirror slot a table of `n` descriptors whose records hash to `hash` is kept in, if one
+/// is: what a hit copies a whole range from.
+pub(crate) fn table_mirror_look(hash: u64, n: u32) -> Option<usize> {
+    if !table_mirror_on() || n > MIRROR_MOST {
+        return None;
+    }
+    let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    if !mirror_ready(&mut m) {
+        return None;
+    }
+    let mirror = m.as_mut()?;
+    let found = mirror
+        .slots
+        .iter()
+        .position(|s| s.as_ref().is_some_and(|s| s.hash == hash && s.n == n));
+    match found {
+        Some(slot) => {
+            mirror.hits += 1;
+            Some(slot)
+        }
+        None => {
+            mirror.misses += 1;
+            None
+        }
+    }
+}
+
+/// Copies the mirrored table at `slot` into the host heap at `first`, whole, and makes its
+/// slots' stride words, view addresses and twins what the table had: no entry is made again.
+pub(crate) fn table_mirror_apply(slot: usize, heap: &HostHeap, first: u32) {
+    let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mirror) = m.as_mut() else {
+        return;
+    };
+    let Some(kept) = mirror.slots.get(slot).and_then(|s| s.as_ref()) else {
+        return;
+    };
+    let n = kept.n;
+    if first + n > heap.count {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let dest = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu(first).ptr };
+    let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: mirror.start + slot * MIRROR_MOST as usize * mirror.step };
+    let sizes = [n];
+    // SAFETY: a range of the mirror's heap and one of ours, both live, as many descriptors as
+    // the table has; the driver copies them verbatim.
+    unsafe {
+        host.device.CopyDescriptors(
+            1,
+            &dest,
+            Some(sizes.as_ptr()),
+            1,
+            &src,
+            Some(sizes.as_ptr()),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    for k in 0..n {
+        let i = first + k;
+        let (word, address) = kept.words[k as usize];
+        heap.write_slot(i, word, address);
+        if kept.twins[k as usize] {
+            heap.twins[i as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            heap.clear_twin(i);
+        }
+    }
+}
+
+/// Keeps the table just made at `first` in the mirror, whole, for the next table with the same
+/// records: the walk takes the oldest slot, letting go of the resources it showed.
+pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) {
+    if !table_mirror_on() || n > MIRROR_MOST || first + n > heap.count {
+        return;
+    }
+    let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    if !mirror_ready(&mut m) {
+        return;
+    }
+    let Some(mirror) = m.as_mut() else {
+        return;
+    };
+    let slot = mirror.next;
+    mirror.next = (mirror.next + 1) % MIRROR_SLOTS;
+    if let Some(old) = mirror.slots[slot].take() {
+        for resource in old.kept.into_iter().flatten() {
+            crate::host::retire_resource(resource);
+        }
+    }
+    let mut words = Vec::with_capacity(n as usize);
+    let mut twins = Vec::with_capacity(n as usize);
+    let mut kept = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        let i = first + k;
+        words.push(heap.read_slot(i));
+        twins.push(heap.twins[i as usize].load(std::sync::atomic::Ordering::Relaxed));
+        kept.push(heap.kept_in(i));
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let src = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu(first).ptr };
+    let dest = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: mirror.start + slot * MIRROR_MOST as usize * mirror.step };
+    let sizes = [n];
+    // SAFETY: a range of ours and one of the mirror's, both live, n descriptors.
+    unsafe {
+        host.device.CopyDescriptors(
+            1,
+            &dest,
+            Some(sizes.as_ptr()),
+            1,
+            &src,
+            Some(sizes.as_ptr()),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    mirror.slots[slot] = Some(MirrorSlot { hash, n, words, twins, kept });
+    let _ = &mirror.heap;
 }
