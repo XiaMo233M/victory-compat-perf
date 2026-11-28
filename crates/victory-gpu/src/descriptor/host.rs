@@ -6150,8 +6150,20 @@ pub(crate) fn table_mirror_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_MIRROR").is_some_and(|v| v == "1"))
 }
 
+/// Whether every table is kept even though none is ever applied (`VICTORY_VERIFY_TABLE=1`; off):
+/// a table that comes back with records already in the mirror is compared with what is kept there,
+/// entry by entry, so that "the same records give the same descriptors" is checked on the machine
+/// rather than argued. A driver's descriptor bytes cannot be read back; the decisions that make
+/// them — the stride word, the view address and the raw-twin bit per entry — can.
+pub(crate) fn verify_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VERIFY_TABLE").is_some_and(|v| v == "1"))
+}
+
 /// The slots the mirror has, and the most descriptors one table kept in it may have.
-const MIRROR_SLOTS: usize = 48;
+/// (Enough slots that a table's records come back inside the window often enough to compare:
+/// with 48, `VICTORY_VERIFY_TABLE` found almost none of them.)
+const MIRROR_SLOTS: usize = 512;
 const MIRROR_MOST: u32 = 256;
 
 /// One table kept whole: the records' hash and count, and per slot what the table's tables
@@ -6242,7 +6254,8 @@ fn mirror_ready(m: &mut Option<Mirror>) -> bool {
 /// The mirror slot a table of `n` descriptors whose records hash to `hash` is kept in, if one
 /// is: what a hit copies a whole range from.
 pub(crate) fn table_mirror_look(hash: u64, n: u32) -> Option<usize> {
-    if !table_mirror_on() || n > MIRROR_MOST {
+    // (Verifying compares every table with what is kept, so none may be applied.)
+    if verify_table() || !table_mirror_on() || n > MIRROR_MOST {
         return None;
     }
     let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
@@ -6314,7 +6327,7 @@ pub(crate) fn table_mirror_apply(slot: usize, heap: &HostHeap, first: u32) {
 /// Keeps the table just made at `first` in the mirror, whole, for the next table with the same
 /// records: the walk takes the oldest slot, letting go of the resources it showed.
 pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) {
-    if !table_mirror_on() || n > MIRROR_MOST || first + n > heap.count {
+    if !(table_mirror_on() || verify_table()) || n > MIRROR_MOST || first + n > heap.count {
         return;
     }
     let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
@@ -6339,6 +6352,55 @@ pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) 
         words.push(heap.read_slot(i));
         twins.push(heap.twins[i as usize].load(std::sync::atomic::Ordering::Relaxed));
         kept.push(heap.kept_in(i));
+    }
+    // (Verifying: a table whose records were seen before must make the same descriptors — the
+    // stride word, the view address and the raw-twin bit of every entry. If one of them differs,
+    // the records' hash does not decide the descriptors, and no mirror may be keyed by it.)
+    if verify_table() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static COMPARED: AtomicU64 = AtomicU64::new(0);
+        static DIFFERED: AtomicU64 = AtomicU64::new(0);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if let Some(old) = mirror.slots.iter().flatten().find(|s| s.hash == hash && s.n == n) {
+            let mut differ = 0u32;
+            let mut first_of = None;
+            for k in 0..n as usize {
+                if old.words[k] != words[k] || old.twins[k] != twins[k] {
+                    differ += 1;
+                    if first_of.is_none() {
+                        first_of = Some((k, old.words[k], words[k], old.twins[k], twins[k]));
+                    }
+                }
+            }
+            let compared = COMPARED.fetch_add(1, Relaxed) + 1;
+            if differ > 0 {
+                let differed = DIFFERED.fetch_add(1, Relaxed) + 1;
+                if differed - SAID.load(Relaxed) <= 4 {
+                    SAID.fetch_add(1, Relaxed);
+                    if let Some((at, was, now, was_twin, now_twin)) = first_of {
+                        tracing::warn!(
+                            entries = n,
+                            entries_differing = differ,
+                            at,
+                            kept_word = was.0,
+                            kept_address = was.1,
+                            now_word = now.0,
+                            now_address = now.1,
+                            kept_twin = was_twin,
+                            now_twin,
+                            "the same records made different descriptors (VICTORY_VERIFY_TABLE)"
+                        );
+                    }
+                }
+            }
+            if compared % 256 == 0 {
+                tracing::info!(
+                    tables_compared = compared,
+                    tables_differing = DIFFERED.load(Relaxed),
+                    "tables whose records were seen before, compared entry by entry (VICTORY_VERIFY_TABLE)"
+                );
+            }
+        }
     }
     let Some(host) = host() else {
         return;

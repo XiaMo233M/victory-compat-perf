@@ -42,6 +42,12 @@ pub const KINDS: [&str; 26] = [
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Census {
     pub counts: [u32; KINDS.len()],
+    /// Whether the program may index descriptors by a value it computes
+    /// ("dynamic"): a `gep` whose index is no constant, a handle made from a
+    /// heap slot (`createHandleFromHeap`, the SM 6.6 dynamic path), or any
+    /// form this census cannot prove constant — the conservative side, since a
+    /// missed one lets the card read a descriptor that was never mirrored.
+    pub dynamic_descriptor: bool,
 }
 
 thread_local! {
@@ -82,6 +88,23 @@ pub(crate) fn note(m: &Module, bitcode: &[u8]) {
         return;
     }
     let c = m.census();
+    // One line a module, with what decides the mirroring: a program that may
+    // index descriptors by a value has to see the whole table.
+    // (A line to stderr: the crate has no logger of its own, and `translate`
+    // is a command whose output this is.)
+    let at = |name: &str| c.counts[KINDS.iter().position(|k| *k == name).expect("kind")];
+    eprintln!(
+        "shader census: bytes={} dynamic={} total={} gep={} lds_load={} lds_store={} barrier={} wave_op={} texture_read={}",
+        bitcode.len(),
+        u8::from(c.dynamic_descriptor),
+        c.counts[0],
+        at("gep"),
+        at("lds_load"),
+        at("lds_store"),
+        at("barrier"),
+        at("wave_op"),
+        at("texture_read")
+    );
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
 }
 
@@ -133,6 +156,7 @@ impl Module {
             }
         }
         let mut c = Census::default();
+        let mut d = false;
         for (b, blk) in self.blocks.iter().enumerate() {
             if !seen[b] {
                 continue;
@@ -153,11 +177,24 @@ impl Module {
                     Op::Select(..) => k("select"),
                     Op::Extract(..) => k("extract"),
                     Op::Phi(_) => k("phi"),
-                    Op::Gep(..) => k("gep"),
+                    Op::Gep(_, _, idx) => {
+                        // Any index that is not a constant is dynamic.
+                        if idx.iter().any(|v| !matches!(v, V::Const(_))) {
+                            d = true;
+                        }
+                        k("gep")
+                    }
                     Op::Load(_) => k("lds_load"),
                     Op::Store(..) => k("lds_store"),
                     Op::AtomicRmw(..) | Op::CmpXchg(..) => k("atomic"),
-                    Op::Call(f, _) => call_kind[*f as usize],
+                    Op::Call(f, _) => {
+                        // A handle made from a heap slot (SM 6.6 dynamic
+                        // resources): its index is the program's, not ours.
+                        if self.funcs[*f as usize].name.contains("createHandleFromHeap") {
+                            d = true;
+                        }
+                        call_kind[*f as usize]
+                    }
                 };
                 c.counts[at] += 1;
                 match self.tags.get(&i) {
@@ -169,6 +206,7 @@ impl Module {
                 let _ = V::Inst(i);
             }
         }
+        c.dynamic_descriptor = d;
         c
     }
 }
