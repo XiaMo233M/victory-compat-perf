@@ -6290,7 +6290,9 @@ pub(crate) fn table_mirror_apply(slot: usize, heap: &HostHeap, first: u32) {
         return;
     };
     let n = kept.n;
-    if first + n > heap.count {
+    // (`first` may be one of the dynamic slots, which start past `count`: the heap holds
+    // `count + dynamic` of them, and the title's own are only the first `count`.)
+    if first + n > heap.count + heap.dynamic {
         return;
     }
     let Some(host) = host() else {
@@ -6338,7 +6340,7 @@ pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) 
         if n > MIRROR_MOST {
             OVER_THE_MOST.fetch_add(1, Relaxed);
         }
-        if first + n > heap.count {
+        if first + n > heap.count + heap.dynamic {
             OFF_THE_END.fetch_add(1, Relaxed);
             static SAID_VALUES: AtomicU64 = AtomicU64::new(0);
             if SAID_VALUES.fetch_add(1, Relaxed) < 4 {
@@ -6346,6 +6348,7 @@ pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) 
                     first,
                     n,
                     count = heap.count,
+                    dynamic = heap.dynamic,
                     "a table the mirror cannot hold: where it would go and how many slots there are"
                 );
             }
@@ -6360,7 +6363,7 @@ pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) 
             );
         }
     }
-    if !(table_mirror_on() || verify_table()) || n > MIRROR_MOST || first + n > heap.count {
+    if !(table_mirror_on() || verify_table()) || n > MIRROR_MOST || first + n > heap.count + heap.dynamic {
         return;
     }
     let mut m = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
@@ -6383,7 +6386,11 @@ pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) 
     for k in 0..n {
         let i = first + k;
         words.push(heap.read_slot(i));
-        twins.push(heap.twins[i as usize].load(std::sync::atomic::Ordering::Relaxed));
+        twins.push(
+            heap.twins
+                .get(i as usize)
+                .is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)),
+        );
         kept.push(heap.kept_in(i));
     }
     // (Verifying: a table whose records were seen before must make the same descriptors — the
