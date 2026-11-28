@@ -3134,6 +3134,14 @@ fn refresh_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SKIP").is_some_and(|v| v == "1"))
 }
 
+/// Whether a refresh of a range a whole asking already covers copies only the pages the write
+/// journal names, instead of visiting every page of the range (`VICTORY_REFRESH_FAST=1`; off by
+/// default).
+fn refresh_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_some_and(|v| v == "1"))
+}
+
 /// Why a refresh could not be proven empty (`diagnostics` only), by kind: 5 the copy is not watched,
 /// 6 a range shaders write lies in it, 1..4 what [`crate::watch::nothing_new_why`] answered (the
 /// journal does not cover it, it is outside the counters, a page was never taken, a page was
@@ -4190,6 +4198,46 @@ impl Shadow {
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
         let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        // (`VICTORY_REFRESH_FAST=1`, off: with a whole-range asking behind it every page of the
+        // range is taken, so only the pages the journal names can need copying — the walk below
+        // visits every page of the range instead, and a range is up to 115 MB.)
+        if ranged != 0 && refresh_fast() {
+            let (first, last_page) = (from / PAGE, (to - 1) / PAGE);
+            let mut fast: Vec<(usize, usize, bool)> = Vec::new();
+            let mut again_at: Vec<(usize, u64)> = Vec::new();
+            for &(page, write) in written {
+                if page < first || page > last_page {
+                    continue;
+                }
+                let taken = copied[page - base].max(ranged);
+                if write <= taken {
+                    continue;
+                }
+                if taken != 0 {
+                    again_at.push((page, taken));
+                }
+                fast.push(((page * PAGE).max(from), ((page + 1) * PAGE).min(to), taken != 0));
+            }
+            if fast.is_empty() {
+                return 0;
+            }
+            let runs = by_parts(fast, &again_at, &crate::watch::parts_written(&again_at));
+            let bytes = self.take_all(runs);
+            for &(page, _) in &again_at {
+                // (A page only partly in the range stays stale for the rest of it.)
+                if page * PAGE >= from && (page + 1) * PAGE <= to {
+                    copied[page - base] = now;
+                }
+            }
+            if crate::watch::light() {
+                let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+                ranged[0] = (from, to, now);
+                if to - from >= ranged[1].1 - ranged[1].0 {
+                    ranged[1] = (from, to, now);
+                }
+            }
+            return bytes;
+        }
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
