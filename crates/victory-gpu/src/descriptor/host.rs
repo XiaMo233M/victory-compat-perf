@@ -6327,6 +6327,39 @@ pub(crate) fn table_mirror_apply(slot: usize, heap: &HostHeap, first: u32) {
 /// Keeps the table just made at `first` in the mirror, whole, for the next table with the same
 /// records: the walk takes the oldest slot, letting go of the resources it showed.
 pub(crate) fn table_mirror_keep(hash: u64, n: u32, heap: &HostHeap, first: u32) {
+    // (Verifying: how many tables are offered at all, and how many are too big for a slot, so that
+    // "none were compared" can be told from "none came back".)
+    if verify_table() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static OFFERED: AtomicU64 = AtomicU64::new(0);
+        static OVER_THE_MOST: AtomicU64 = AtomicU64::new(0);
+        static OFF_THE_END: AtomicU64 = AtomicU64::new(0);
+        let offered = OFFERED.fetch_add(1, Relaxed) + 1;
+        if n > MIRROR_MOST {
+            OVER_THE_MOST.fetch_add(1, Relaxed);
+        }
+        if first + n > heap.count {
+            OFF_THE_END.fetch_add(1, Relaxed);
+            static SAID_VALUES: AtomicU64 = AtomicU64::new(0);
+            if SAID_VALUES.fetch_add(1, Relaxed) < 4 {
+                tracing::info!(
+                    first,
+                    n,
+                    count = heap.count,
+                    "a table the mirror cannot hold: where it would go and how many slots there are"
+                );
+            }
+        }
+        if offered % 4096 == 0 {
+            tracing::info!(
+                tables_offered = offered,
+                over_the_most = OVER_THE_MOST.load(Relaxed),
+                off_the_end = OFF_THE_END.load(Relaxed),
+                the_most = MIRROR_MOST,
+                "tables offered to the mirror (VICTORY_VERIFY_TABLE): how many, and how many a slot cannot hold"
+            );
+        }
+    }
     if !(table_mirror_on() || verify_table()) || n > MIRROR_MOST || first + n > heap.count {
         return;
     }
