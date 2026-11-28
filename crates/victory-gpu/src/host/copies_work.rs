@@ -19,13 +19,16 @@
     /// The part no other block covers: the declared Vec and `picked::with`, the looked Vec, and
     /// the queue's order lock, from a submission's start to its first block.
     pub(super) const PRE: usize = 8;
+    /// All of `card_before`, from its first line to the plan it returns: what the blocks
+    /// between them add up to is the part they do not cover.
+    pub(super) const TOTAL: usize = 9;
 
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
 
     /// Nanoseconds a submission in each block; the line's submissions. (A window is 119
     /// submissions' blocks and one start.)
-    static NS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -140,7 +143,7 @@
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
         let frame = crate::frame::current();
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
-        let ns: [u64; 9] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let ns: [u64; 10] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
         let each = |n: u64| n as f64 / submissions as f64;
         let us = |nanos: u64| each(nanos) / 1e3;
         // (At the submissions a frame has: what the blocks come to a frame,
@@ -168,6 +171,8 @@
             copies_placed_ms_frame = ms_frame(ns[PLACED]),
             copies_pre_us = us(ns[PRE]),
             copies_pre_ms_frame = ms_frame(ns[PRE]),
+            copies_total_us = us(ns[TOTAL]),
+            copies_total_ms_frame = ms_frame(ns[TOTAL]),
             // (Not of this stage: what one title copy into a copy in the
             // card's memory costs it, `shadow::send_copied` walking every
             // copy there is — 0.04 ms a call on 3,442 copies.)

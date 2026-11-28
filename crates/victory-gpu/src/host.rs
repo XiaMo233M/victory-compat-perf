@@ -5508,6 +5508,8 @@ impl Host {
             return None;
         }
         #[cfg(feature = "diagnostics")]
+        let total_at = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
         copies_work::submission();
         // (The part no block below covers: these three vectors and the order lock.)
         #[cfg(feature = "diagnostics")]
@@ -5822,6 +5824,8 @@ impl Host {
             );
         }
         work.out += 1;
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::TOTAL, total_at);
         Some(plan)
     }
 
