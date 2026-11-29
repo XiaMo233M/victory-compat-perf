@@ -3157,6 +3157,13 @@ fn watch_stamps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_STAMPS").is_some_and(|v| v == "1"))
 }
 
+/// Whether a refresh whose chunks are all current returns at once, without asking the journal for
+/// the pages it names (`VICTORY_CHUNK_WATCH=1`; off: the walk decides, as before).
+fn chunk_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CHUNK_WATCH").is_some_and(|v| v == "1"))
+}
+
 /// One sampled refresh's chunks: how many, and how many the journal names a page of after the
 /// chunk's own floor — the pages a chunk-at-a-time watch would still have to walk.
 fn sample_chunks(from: usize, to: usize, base: usize, first_chunk: usize, floor: &[u64]) {
@@ -4059,6 +4066,26 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Whether every 16-page chunk the range covers has its bytes already current: each chunk's
+    /// floor is at or past the journal's last write to it, so the refresh can return at once.
+    /// `false` when the range covers a chunk in part: only a whole chunk is answered here.
+    fn chunks_clean(&self, from: usize, to: usize) -> bool {
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let each = crate::watch::CHUNK_PAGES;
+        if first % each != 0 || last % each != 0 {
+            return false;
+        }
+        let base = (self.start as usize / PAGE) / each;
+        let floors = self.chunk_floor.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in first / each..last / each {
+            let floor = floors.get(chunk.wrapping_sub(base)).copied().unwrap_or(0);
+            if floor == 0 || crate::watch::chunk_last(chunk) > floor {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
@@ -4161,6 +4188,11 @@ impl Shadow {
         // (`VICTORY_REFRESH_SKIP=1`, off: a refresh that would find nothing new costs nothing,
         // asked before `watch::writes` makes the vector of written pages it would read.)
         if refresh_skip() && self.nothing_new(from, to - from) {
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED && chunk_watch() && self.chunks_clean(from, to) {
+            // (Nothing of the range was written since its bytes were taken: no ask, no walk.)
             SKIPPED.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
@@ -4353,7 +4385,7 @@ impl Shadow {
             }
             // (A chunk wholly inside the range that was just refreshed: its bytes are current.)
             // Measured only, until the mechanism itself is built (`VICTORY_WATCH_STAMPS`).
-            if watch_stamps() {
+            if watch_stamps() || chunk_watch() {
                 let base = self.start as usize / (PAGE * 16);
                 let chunks = from / (PAGE * 16)..to / (PAGE * 16);
                 if !chunks.is_empty() {
