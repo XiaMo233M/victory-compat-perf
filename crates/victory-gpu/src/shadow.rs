@@ -4075,6 +4075,11 @@ impl Shadow {
         if first % each != 0 || last % each != 0 {
             return false;
         }
+        // (Small ranges are the many: two divisions are all they may pay, never a pair of locks
+        // for a walk that the dirty chunks would start over anyway.)
+        if last - first < each * 8 {
+            return false;
+        }
         let base = (self.start as usize / PAGE) / each;
         let floors = self.chunk_floor.lock().unwrap_or_else(|e| e.into_inner());
         for chunk in first / each..last / each {
