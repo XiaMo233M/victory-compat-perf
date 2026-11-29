@@ -34,6 +34,14 @@ use std::sync::{Condvar, Mutex, RwLock};
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
 pub(crate) const PAGE: usize = 64 << 10;
+
+/// Pages a chunk of the write watch answers for at once (`VICTORY_CHUNK_WATCH` measures first).
+pub(crate) const CHUNK_PAGES: usize = 16;
+
+/// The asking that last found a page of `chunk` written (0: never).
+pub(crate) fn chunk_last(chunk: usize) -> u64 {
+    journal().chunks.get(&chunk).copied().unwrap_or(0)
+}
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
@@ -58,6 +66,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.chunks.insert(page / CHUNK_PAGES, now);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -121,6 +130,9 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Chunk of 16 pages → the asking that last found a page of it written: one lookup answers
+    /// for a whole chunk, which a refresh of it does not have to walk page by page.
+    chunks: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -145,6 +157,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    chunks: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
