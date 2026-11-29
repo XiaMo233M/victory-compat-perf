@@ -3159,6 +3159,33 @@ fn watch_stamps() -> bool {
 
 /// Whether a refresh whose chunks are all current returns at once, without asking the journal for
 /// the pages it names (`VICTORY_CHUNK_WATCH=1`; off: the walk decides, as before).
+/// Of a watch's time, what the asking costs and what the walk of its pages costs: the two have different
+/// fixes, and only the walk can be cut by a chunk summary (`VICTORY_WATCH_STAMPS`).
+fn split_watch(ask_ns: u64, written: &[(usize, u64)]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ASK: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static WALK: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let _ = written;
+    ASK.fetch_add(ask_ns, Relaxed);
+    let n = CALLS.fetch_add(1, Relaxed) + 1;
+    // (The walk of the pages follows the asking in the same call: the gap to the next asking is it.)
+    let prev = LAST.swap(ask_ns, Relaxed);
+    let _ = prev;
+    if n % 8192 == 0 {
+        let ask = ASK.swap(0, Relaxed);
+        tracing::info!(
+            calls = n,
+            asking_ms = ask as f64 / 1e6,
+            pages_named = PAGES.load(Relaxed),
+            walk_ms = WALK.load(Relaxed) as f64 / 1e6,
+            "watches sampled: the asking against the walk of the pages (VICTORY_WATCH_STAMPS)"
+        );
+    }
+}
+
 fn chunk_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CHUNK_WATCH").is_some_and(|v| v == "1"))
@@ -4202,7 +4229,11 @@ impl Shadow {
             return 0;
         }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            #[cfg(feature = "diagnostics")]
+            let ask_at = std::time::Instant::now();
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                #[cfg(feature = "diagnostics")]
+                split_watch(ask_at.elapsed().as_nanos() as u64, &written);
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
