@@ -3122,6 +3122,9 @@ unsafe impl Sync for Shadow {}
 /// Refreshes skipped because nothing new could be in them (`VICTORY_REFRESH_SKIP=1`).
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Refreshes seen, for the one-in-256 sample of what a chunk-at-a-time watch would find.
+static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
 /// How many refreshes were skipped since the last asking.
 pub(crate) fn take_skipped() -> u64 {
     SKIPPED.swap(0, Ordering::Relaxed)
@@ -3140,6 +3143,41 @@ fn refresh_skip() -> bool {
 fn refresh_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_some_and(|v| v == "1"))
+}
+
+/// Whether to measure what a watch of a chunk at a time would find (`VICTORY_WATCH_STAMPS=1`; off):
+/// one refresh in 256 asks which of the 1 MiB chunks its range covers have any page the journal
+/// names. The ratio decides whether that mechanism is worth building.
+fn watch_stamps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_STAMPS").is_some_and(|v| v == "1"))
+}
+
+/// One sampled refresh's chunks: how many, and how many the journal names a page of.
+fn sample_chunks(from: usize, to: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SAMPLED: AtomicU64 = AtomicU64::new(0);
+    static CHUNKS: AtomicU64 = AtomicU64::new(0);
+    static DIRTY: AtomicU64 = AtomicU64::new(0);
+    const PAGES_A_CHUNK: usize = 16;
+    let (all, dirty) = crate::watch::chunk_dirt(from, to, PAGES_A_CHUNK);
+    CHUNKS.fetch_add(u64::from(all), Relaxed);
+    DIRTY.fetch_add(u64::from(dirty), Relaxed);
+    let n = SAMPLED.fetch_add(1, Relaxed) + 1;
+    if n % 256 == 0 {
+        let chunks = CHUNKS.swap(0, Relaxed);
+        let dirty = DIRTY.swap(0, Relaxed);
+        if chunks > 0 {
+            tracing::info!(
+                samples = n,
+                chunks,
+                chunks_the_journal_names = dirty,
+                dirty_chunk_share = dirty as f64 / chunks as f64,
+                pages_a_chunk = PAGES_A_CHUNK,
+                "a watch of a chunk at a time would have to walk this share of the pages (VICTORY_WATCH_STAMPS)"
+            );
+        }
+    }
 }
 
 /// Why a refresh could not be proven empty (`diagnostics` only), by kind: 5 the copy is not watched,
@@ -4095,6 +4133,22 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // (Measuring, one refresh in 256: what a chunk-at-a-time watch would find.)
+        if watch_stamps() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let calls = CALLS.fetch_add(1, Relaxed) + 1;
+            if calls % 65536 == 0 {
+                tracing::info!(
+                    update_free_calls = calls,
+                    sampled_so_far = SAMPLE.load(Relaxed) / 256,
+                    "refreshes reaching update_free while VICTORY_WATCH_STAMPS is on"
+                );
+            }
+            if SAMPLE.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
+                sample_chunks(from, to);
+            }
+        }
         // (`VICTORY_REFRESH_SKIP=1`, off: a refresh that would find nothing new costs nothing,
         // asked before `watch::writes` makes the vector of written pages it would read.)
         if refresh_skip() && self.nothing_new(from, to - from) {

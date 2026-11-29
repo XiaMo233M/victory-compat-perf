@@ -780,6 +780,29 @@ pub(crate) fn nothing_new_why(start: usize, end: usize, base: usize, copied: &[u
     0
 }
 
+/// What a watch of a chunk at a time would cost: of the chunks a range of `start` to `end` covers
+/// (`pages_a_chunk` pages each), how many have any page the journal names at all. A chunk with no
+/// page named can be answered without walking its pages (`VICTORY_WATCH_STAMPS=1` measures this,
+/// and nothing else, so that the mechanism is built only if the ratio says it pays).
+pub(crate) fn chunk_dirt(start: usize, end: usize, pages_a_chunk: usize) -> (u32, u32) {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let chunks = first / pages_a_chunk..last.div_ceil(pages_a_chunk);
+    let all = chunks.clone().count() as u32;
+    let mut named = vec![false; all as usize];
+    let j = journal();
+    for (&page, _) in j.written.range(first..last) {
+        let at = page / pages_a_chunk;
+        if at >= chunks.start && at < chunks.end {
+            let i = at - chunks.start;
+            if let Some(slot) = named.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let dirty = named.iter().filter(|&&n| n).count() as u32;
+    (all, dirty)
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
