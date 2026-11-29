@@ -43,6 +43,10 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Per chunk of 16 pages, the asking after which the copy's bytes of that whole chunk were
+    /// taken: a chunk whose floor is at or past the journal's last write to it needs no walk.
+    /// (Measured first, `VICTORY_WATCH_STAMPS`.)
+    chunk_floor: Mutex<Vec<u64>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
@@ -3153,14 +3157,16 @@ fn watch_stamps() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_STAMPS").is_some_and(|v| v == "1"))
 }
 
-/// One sampled refresh's chunks: how many, and how many the journal names a page of.
-fn sample_chunks(from: usize, to: usize) {
+/// One sampled refresh's chunks: how many, and how many the journal names a page of after the
+/// chunk's own floor — the pages a chunk-at-a-time watch would still have to walk.
+fn sample_chunks(from: usize, to: usize, base: usize, first_chunk: usize, floor: &[u64]) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static SAMPLED: AtomicU64 = AtomicU64::new(0);
     static CHUNKS: AtomicU64 = AtomicU64::new(0);
     static DIRTY: AtomicU64 = AtomicU64::new(0);
     const PAGES_A_CHUNK: usize = 16;
-    let (all, dirty) = crate::watch::chunk_dirt(from, to, PAGES_A_CHUNK);
+    let (all, dirty) = crate::watch::chunk_dirt(from, to, PAGES_A_CHUNK, first_chunk, floor);
+    let _ = base;
     CHUNKS.fetch_add(u64::from(all), Relaxed);
     DIRTY.fetch_add(u64::from(dirty), Relaxed);
     let n = SAMPLED.fetch_add(1, Relaxed) + 1;
@@ -3301,6 +3307,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            chunk_floor: Mutex::new(vec![0; (pages as usize).div_ceil(16)]),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -4146,7 +4153,9 @@ impl Shadow {
                 );
             }
             if SAMPLE.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
-                sample_chunks(from, to);
+                let floors = self.chunk_floor.lock().unwrap_or_else(|e| e.into_inner());
+                let base = self.start as usize / (crate::watch::PAGE * 16);
+                sample_chunks(from, to, self.start as usize, base, &floors);
             }
         }
         // (`VICTORY_REFRESH_SKIP=1`, off: a refresh that would find nothing new costs nothing,
@@ -4341,6 +4350,20 @@ impl Shadow {
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
+            }
+            // (A chunk wholly inside the range that was just refreshed: its bytes are current.)
+            // Measured only, until the mechanism itself is built (`VICTORY_WATCH_STAMPS`).
+            if watch_stamps() {
+                let base = self.start as usize / (PAGE * 16);
+                let chunks = from / (PAGE * 16)..to / (PAGE * 16);
+                if !chunks.is_empty() {
+                    let mut floors = self.chunk_floor.lock().unwrap_or_else(|e| e.into_inner());
+                    for chunk in chunks {
+                        if let Some(slot) = floors.get_mut(chunk - base) {
+                            *slot = now;
+                        }
+                    }
+                }
             }
         }
         bytes
