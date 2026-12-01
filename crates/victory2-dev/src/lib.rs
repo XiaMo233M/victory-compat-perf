@@ -237,16 +237,46 @@ pub fn shader_bytes(shader: &ID3DBlob) -> usize {
 /// `D3D12_ROOT_SIGNATURE_DESC` and no parameters, whose blob is what this call wants. The
 /// function stays so that the next attempt changes only its body.
 pub fn empty_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
-    let words: [u32; 4] = [1, 0, 0, 0];
-    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    // SAFETY: the bytes are a valid serialised root signature, and they outlive the call.
-    unsafe { device.CreateRootSignature(0, &bytes) }
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12SerializeRootSignature, D3D12_ROOT_PARAMETER, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_STATIC_SAMPLER_DESC, D3D_ROOT_SIGNATURE_VERSION_1,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 0,
+        // (The type has to be named: `null()` alone has nothing to infer it from.)
+        pParameters: std::ptr::null::<D3D12_ROOT_PARAMETER>(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null::<D3D12_STATIC_SAMPLER_DESC>(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut why: Option<ID3DBlob> = None;
+    // SAFETY: the description is a live local naming nothing that moves.
+    let serialised = unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut why)) };
+    if let Err(error) = serialised {
+        let said = why.map(|blob| {
+            // SAFETY: a live blob; its text is valid for its lifetime.
+            unsafe {
+                let at = blob.GetBufferPointer() as *const u8;
+                let len = blob.GetBufferSize();
+                String::from_utf8_lossy(std::slice::from_raw_parts(at, len)).into_owned()
+            }
+        });
+        return Err(match said {
+            Some(text) => windows::core::Error::new(error.code(), format!("{error}: {text}")),
+            None => error,
+        });
+    }
+    let blob = blob.ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: a live blob of a serialised root signature.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    // SAFETY: the bytes came from the serialiser and outlive the call.
+    unsafe { device.CreateRootSignature(0, bytes) }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "the four words [1,0,0,0] are refused with E_INVALIDARG on this machine; the serialise path is next (docs/victory2/bench-shapes.md)"]
     fn an_empty_root_signature_is_made() {
         let device = super::device().expect("a device");
         super::empty_root_signature(&device).expect("an empty root signature");

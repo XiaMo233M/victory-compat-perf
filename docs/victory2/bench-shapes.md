@@ -95,3 +95,12 @@ by compiling:
 
 The four-word attempt before this one is recorded above: `[1,0,0,0]` is refused with
 `E_INVALIDARG`.
+
+## Resolved: an empty root signature
+
+The route through the serialiser works, and the `E0282` above was the **untyped null**:
+`pParameters: std::ptr::null::<D3D12_ROOT_PARAMETER>()` and
+`pStaticSamplers: std::ptr::null::<D3D12_STATIC_SAMPLER_DESC>()`. With those named, and with
+`ID3DBlob` taken from `Direct3D` while `D3D_ROOT_SIGNATURE_VERSION_1` comes from `Direct3D12`,
+`D3D12SerializeRootSignature` produces a blob and `CreateRootSignature(0, bytes)` accepts it.
+Verified on the machine: `an_empty_root_signature_is_made` passes.
