@@ -58,28 +58,50 @@ build is not a smaller copy but a cheaper answer to *which bytes changed*.
 
 ## What S0 proved about the title
 
-From a 60-second recording (no window; a windowed run is a known open bug — see below):
+From a 60-second recording (no window):
 
 ```
-present   2,740
+present   2,740          ← two lines a present, so 1,370 presents
 indirect  331,659      ← 13 times the draws
 dispatch  188,506      ← 8 times the draws
 draw       16,375
 indexed     8,465
-         199 work calls a present
+         400 work calls a present
 ```
 
 Two consequences. The new layer's S4 must do `ExecuteIndirect` and dispatch before it does
-draws. And the first layer's `draws/frame` (2,800+) is **not** a count of drawing calls — 199
+draws. And the first layer's `draws/frame` (2,800+) is **not** a count of drawing calls — 400
 work calls a present says so — so a clean-room layer must be judged by the trace, not by that
 counter.
 
-## One open bug
+## The trace window, and the bug it had
 
-`VICTORY2_TRACE_FRAMES=<first>-<last>` never records anything, while the same binary without
-it records 2,740 presents. The parse is pure and tested (`300-303` parses; `9-7` does not), so
-the fault is in the counter, not the parse. **Workaround in use**: record a short run instead
-of a window. **Next thing to try**: print `FRAME` at exit under the switch.
+`VICTORY2_TRACE_FRAMES=<first>-<last>` recorded **nothing at all**, while the same binary
+without it recorded 547,746 calls. The parse was pure and tested, and the frame counter was
+right too; the fault was the file. `Recording` writes through a buffer of a few kilobytes and
+only `finish()` empties it, and a trace run is ended by *killing* it. A window of four frames
+in a loading screen is 26 calls — the whole recording stayed in that buffer, so the file was
+left empty. A whole-run recording is hundreds of megabytes, so it was flushed a few kilobytes
+at a time and looked fine: that is why only the window seemed broken.
+
+Two faults, both fixed:
+
+- **The buffer was never closed.** The frame after the window's last now finishes the
+  recording (`Hook::close` in `oracle_hook.rs`), so what the window caught is on the disk
+  before the process is killed. Measured on the title: `300-303` writes 52 calls in 4,089
+  bytes and the log says *the trace's window is closed and on the disk*; the same binary
+  without a window writes 6,208 calls in 20 seconds.
+- **A frame was counted twice.** `at_frame` was called at the top of `present_planes` *and*
+  again just before `SwapChain::Present`, so the window numbered half-frames: `300-303`
+  covered two presents, not four. One present is one frame now, numbered from one, and the
+  trace's `present` lines carry the frame they end. The 2,740 lines / 1,370 presents above
+  are one recording of that.
+
+The rule is pinned by `a_window_is_on_the_disk_when_its_last_frame_has_gone_by` in
+`oracle_hook.rs`, which fails if the close is removed, and a window that no call reaches
+leaves no file at all (`a_window_that_is_never_reached_writes_no_file`). What is still lost is
+the **last few kilobytes of an unwindowed run**, because nothing closes that file: a window is
+the way to get a complete recording.
 
 ## The next step, in order
 

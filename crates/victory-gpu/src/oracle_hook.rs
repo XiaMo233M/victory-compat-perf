@@ -12,32 +12,131 @@ use std::sync::OnceLock;
 
 use victory2_oracle::Recording;
 
-/// The recording under way, if the run asked for one.
-static RECORDING: OnceLock<Option<std::sync::Mutex<Recording>>> = OnceLock::new();
+/// What the first line of a recording says it is.
+const NOTE: &str = "what the title asked of the layer, recorded before it was done";
 
-fn recording() -> Option<&'static std::sync::Mutex<Recording>> {
-    RECORDING
-        .get_or_init(|| {
-            let path = std::env::var_os("VICTORY2_TRACE")?;
-            match Recording::create(&path, "what the title asked of the layer, recorded before it was done") {
-                Ok(recording) => Some(std::sync::Mutex::new(recording)),
-                Err(error) => {
-                    tracing::warn!(%error, path = ?path, "the trace could not be started");
-                    None
-                }
-            }
-        })
-        .as_ref()
+/// Whether the run asked for a trace at all: asked once, then a load. Every run but the
+/// few that record one must pay nothing for the hook, so this is asked before any lock.
+static ASKED: OnceLock<bool> = OnceLock::new();
+
+fn asked() -> bool {
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY2_TRACE").is_some())
 }
 
-/// The frame the title is on, told by the present it made.
-static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A recording, the frame it is on and the frames it wants: all of what the hook
+/// remembers, so that a test can own one instead of asking a process environment.
+struct Hook {
+    /// Where the recording goes; `None` when no trace was asked for.
+    path: Option<std::path::PathBuf>,
+    /// `VICTORY2_TRACE_FRAMES`, or `None` when the whole run is wanted.
+    window: Option<(u64, u64)>,
+    /// The present under way, numbered from one. The window counts presents, not the
+    /// title's frame number, which is not promised to move one at a time.
+    frame: u64,
+    /// The file, made when the first call the window wants is written, so that a run
+    /// which records nothing leaves no file behind.
+    recording: Option<Recording>,
+    /// How many calls were written, said out loud when the window closes.
+    calls: u64,
+}
 
-/// The frames to record, `VICTORY2_TRACE_FRAMES=<first>-<last>`: a whole run is far too
-/// much to write (156 MB in 95 seconds), and a comparison needs a window, not a film.
-fn window() -> Option<(u64, u64)> {
-    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *WINDOW.get_or_init(|| parse_window(&std::env::var("VICTORY2_TRACE_FRAMES").ok()?))
+impl Hook {
+    /// A hook for one process, as the environment describes it.
+    fn from_env() -> Self {
+        let path = std::env::var_os("VICTORY2_TRACE").map(std::path::PathBuf::from);
+        let window = std::env::var("VICTORY2_TRACE_FRAMES")
+            .ok()
+            .and_then(|text| parse_window(&text));
+        Self { path, window, frame: 0, recording: None, calls: 0 }
+    }
+
+    /// Whether the frame under way is one the window asks for.
+    fn wants(&self) -> bool {
+        match self.window {
+            None => true,
+            Some((first, last)) => (first..=last).contains(&self.frame),
+        }
+    }
+
+    /// One call from the title, with its words.
+    fn record(&mut self, name: &str, result: i64, words: &[u64]) {
+        if !self.wants() {
+            return;
+        }
+        if self.recording.is_none() {
+            let Some(path) = self.path.take() else {
+                return;
+            };
+            match Recording::create(&path, NOTE) {
+                Ok(recording) => self.recording = Some(recording),
+                Err(error) => {
+                    tracing::warn!(%error, path = ?path, "the trace could not be started");
+                    return;
+                }
+            }
+        }
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let call = victory2_oracle::Call::new(name, result, words);
+        match recording.call(&call) {
+            Ok(()) => self.calls += 1,
+            Err(error) => tracing::warn!(%error, "a call could not be written"),
+        }
+    }
+
+    /// Note that a present began: one frame more, and the window's end closes the file.
+    fn at_frame(&mut self) {
+        self.frame += 1;
+        if let Some((_, last)) = self.window {
+            if self.frame > last {
+                self.close();
+            }
+        }
+    }
+
+    /// Finish the recording, so that what it wrote is on the disk.
+    ///
+    /// This is not tidiness: `Recording` writes through a buffer of a few kilobytes, and a
+    /// trace run is ended by killing it, not by finishing it. A window of four frames in a
+    /// loading screen is twenty-six calls — well under the buffer — so without this the
+    /// whole recording stays in memory and the file is left empty. That is the bug this
+    /// close fixes: `300-303` recorded nothing at all while the same binary recorded
+    /// 547,746 calls unwindowed.
+    fn close(&mut self) {
+        let Some(recording) = self.recording.take() else {
+            return;
+        };
+        match recording.finish() {
+            Ok(calls) => tracing::info!(calls, "the trace's window is closed and on the disk"),
+            Err(error) => {
+                tracing::warn!(%error, calls = self.calls, "the trace could not be finished")
+            }
+        }
+    }
+}
+
+/// The frame counter, the window and the file, made once per process.
+static HOOK: OnceLock<std::sync::Mutex<Hook>> = OnceLock::new();
+
+fn hook() -> &'static std::sync::Mutex<Hook> {
+    HOOK.get_or_init(|| std::sync::Mutex::new(Hook::from_env()))
+}
+
+/// Note the frame a present begins, so that the window is about this frame.
+pub(crate) fn at_frame(_frame: u64) {
+    if !asked() {
+        return;
+    }
+    hook().lock().unwrap_or_else(|e| e.into_inner()).at_frame();
+}
+
+/// One call from the title, with its words.
+pub(crate) fn record(name: &str, result: i64, words: &[u64]) {
+    if !asked() {
+        return;
+    }
+    hook().lock().unwrap_or_else(|e| e.into_inner()).record(name, result, words);
 }
 
 /// `<first>-<last>`, or nothing when the text is not that. Pure, so that it can be tested
@@ -48,55 +147,17 @@ fn parse_window(text: &str) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
-/// Note the frame a present begins, so that the window is about this frame.
-pub(crate) fn at_frame(_frame: u64) {
-    // (Our own count, not the title's: the boundary is ours to number, and a title's frame number
-    // is not promised to move one at a time.)
-    FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the frame under way is one the window asks for.
-fn in_window() -> bool {
-    match window() {
-        None => true,
-        Some((first, last)) => {
-            let frame = FRAME.load(std::sync::atomic::Ordering::Relaxed);
-            (first..=last).contains(&frame)
-        }
-    }
-}
-
-/// Whether a recording is under way: asked once, then a load.
-pub(crate) fn on() -> bool {
-    recording().is_some()
-}
-
-/// One call from the title, with its words.
-pub(crate) fn record(name: &str, result: i64, words: &[u64]) {
-    if !in_window() {
-        return;
-    }
-    let Some(recording) = recording() else {
-        return;
-    };
-    let call = victory2_oracle::Call::new(name, result, words);
-    if let Err(error) = recording.lock().unwrap_or_else(|e| e.into_inner()).call(&call) {
-        tracing::warn!(%error, "a call could not be written");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn off_when_no_path_is_named() {
-        // (The variable is not set in a test run: the hook must cost nothing then.)
-        assert!(!super::on() || std::env::var_os("VICTORY2_TRACE").is_some());
-    }
-}
-
 #[cfg(test)]
 mod window_tests {
-    use super::parse_window;
+    use super::{parse_window, Hook};
+
+    /// A path of this test's own, so that a test run cannot collide with another.
+    fn temp(name: &str) -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("victory2-oracle-{}-{name}.trace", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
 
     #[test]
     fn a_window_is_two_numbers() {
@@ -110,5 +171,71 @@ mod window_tests {
         assert_eq!(parse_window("300"), None);
         assert_eq!(parse_window("a-b"), None);
         assert_eq!(parse_window("9-7"), None);
+    }
+
+    /// The bug in `docs/victory2/state.md`: `VICTORY2_TRACE_FRAMES=300-303` recorded
+    /// nothing. The frames were numbered and compared correctly; what was missing was the
+    /// buffer being closed, so the file was left empty. This test fails without `close()`
+    /// on the frame after the window's last.
+    #[test]
+    fn a_window_is_on_the_disk_when_its_last_frame_has_gone_by() {
+        let path = temp("window-on-disk");
+        let mut hook = Hook {
+            path: Some(path.clone()),
+            window: Some((2, 3)),
+            frame: 0,
+            recording: None,
+            calls: 0,
+        };
+        for frame in 1..=5u64 {
+            hook.at_frame();
+            hook.record("draw", 0, &[frame]);
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => panic!("the window wrote nothing to the disk: {error}"),
+        };
+        assert!(text.contains("draw 0 0000000000000002"), "frame 2 is missing: {text:?}");
+        assert!(text.contains("draw 0 0000000000000003"), "frame 3 is missing: {text:?}");
+        for outside in [1u64, 4, 5] {
+            assert!(
+                !text.contains(&format!("draw 0 {outside:016x}")),
+                "frame {outside} is outside 2-3 and must not be recorded: {text:?}"
+            );
+        }
+        assert_eq!(hook.calls, 2, "only the two frames of the window are recorded");
+        assert!(hook.recording.is_none(), "the file is finished once the window is over");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A run that asked for no trace writes nothing, and one that asked for a window
+    /// outside the frames it reaches leaves no file at all (the file is made by the
+    /// first call the window wants, not at startup).
+    #[test]
+    fn nothing_is_written_when_no_path_is_named() {
+        let path = temp("no-path");
+        let mut hook = Hook { path: None, window: None, frame: 0, recording: None, calls: 0 };
+        hook.at_frame();
+        hook.record("present", 0, &[]);
+        assert_eq!(hook.calls, 0);
+        assert!(!path.exists());
+    }
+
+    /// A window that the run never reaches leaves no empty file lying about.
+    #[test]
+    fn a_window_that_is_never_reached_writes_no_file() {
+        let path = temp("never-reached");
+        let mut hook = Hook {
+            path: Some(path.clone()),
+            window: Some((300, 303)),
+            frame: 0,
+            recording: None,
+            calls: 0,
+        };
+        for _ in 1..=10u64 {
+            hook.at_frame();
+            hook.record("dispatch", 0, &[]);
+        }
+        assert!(!path.exists(), "a window no call reached must not leave a file");
     }
 }
