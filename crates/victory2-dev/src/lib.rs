@@ -1049,6 +1049,452 @@ pub fn copy_table(rows: &[CopyRow]) -> String {
     text
 }
 
+// ---------------------------------------------------------------------------------
+// The other half of the same trade, and the one `victory2-mem::MAPPED_UP_TO` rests on:
+// what one frame costs on the *CPU*. A mapping the title rewrites every frame is one
+// memory write. The same bytes in video memory are one memory write, one recorded
+// `CopyBufferRegion`, one `ExecuteCommandLists` and — if the frame waits for the copy to
+// land — one fence. Those are wall-clock steps on the submit thread, so they are timed
+// with `Instant`; a fence number here is card time *exposed on the CPU*, not bookkeeping,
+// and the two are kept apart in the table.
+// ---------------------------------------------------------------------------------
+
+/// One step of one route, timed on the CPU: one wall-clock sample a rep, in microseconds.
+#[derive(Clone, Debug, Default)]
+pub struct Step {
+    /// One sample a rep, in microseconds.
+    pub samples_us: Vec<f64>,
+}
+
+impl Step {
+    /// Add one rep's wall-clock cost.
+    fn add(&mut self, spent: std::time::Duration) {
+        self.samples_us.push(spent.as_secs_f64() * 1e6);
+    }
+
+    /// The middle sample: what one frame pays on a typical rep.
+    pub fn median_us(&self) -> f64 {
+        median(&self.samples_us)
+    }
+
+    /// The 95th percentile, nearest rank: with 20 samples, the second largest.
+    pub fn p95_us(&self) -> f64 {
+        percentile(&self.samples_us, 0.95)
+    }
+
+    /// The smallest and the largest sample, so a reader can see the spread.
+    pub fn range_us(&self) -> (f64, f64) {
+        let mut sorted = self.samples_us.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        (
+            sorted.first().copied().unwrap_or(0.0),
+            sorted.last().copied().unwrap_or(0.0),
+        )
+    }
+}
+
+/// The `q`-quantile of `samples` (0 to 1), nearest rank: no interpolation, so the 0.95
+/// quantile of 20 samples is one of the samples rather than an average of two.
+fn percentile(samples: &[f64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let index = (q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+/// One size's CPU bill for both routes, a field a step: the table then says which part of
+/// the frame each number belongs to, which is the whole point of measuring them apart.
+#[derive(Clone, Debug, Default)]
+pub struct FrameCostRow {
+    /// Bytes one frame writes.
+    pub bytes: u64,
+    /// A timer read on its own, twice: the resolution floor of every number in this row.
+    pub timer_floor: Step,
+    /// The write both routes need, into ordinary memory: the floor they both stand on.
+    pub host_write: Step,
+    /// Route A with the mapping kept from when the resource was made: the write only.
+    pub a_write_only: Step,
+    /// Route A as a two-call frame: `Map`, the write, `Unmap`.
+    pub a_map_write_unmap: Step,
+    /// Route B, step 1: the same write into the upload buffer the card will read.
+    pub b_staging_write: Step,
+    /// Route B, step 2: reset the allocator and the list, record one `CopyBufferRegion`,
+    /// close the list — one frame's list machinery plus the copy.
+    pub b_record: Step,
+    /// Route B's marginal command: `CopyBufferRegion` alone, recorded into a list that is
+    /// already open. This is what a frame that already submits a list pays for the copy,
+    /// as against the list machinery, which it pays anyway.
+    pub b_copy_command: Step,
+    /// Route B, step 3: `ExecuteCommandLists`.
+    pub b_submit: Step,
+    /// Route B, step 4: the wait for the copy to land. **Card time on the CPU**, not
+    /// bookkeeping: a frame that does not wait for its copies does not pay this.
+    pub b_fence: Step,
+    /// The same wait with the queue idle: what one fence round trip costs when there is
+    /// nothing to wait for.
+    pub fence_floor: Step,
+    /// Route B end to end, steps 1 to 3: the CPU bill of a frame that does not wait.
+    pub b_total_no_wait: Step,
+    /// Route B end to end, steps 1 to 4: the CPU bill of a frame that does.
+    pub b_total_wait: Step,
+}
+
+impl FrameCostRow {
+    /// Every step in the row, with the name the table prints.
+    pub fn steps(&self) -> [(&'static str, &Step); 12] {
+        [
+            ("timer floor", &self.timer_floor),
+            ("host write", &self.host_write),
+            ("A: write only", &self.a_write_only),
+            ("A: map+write+unmap", &self.a_map_write_unmap),
+            ("B: staging write", &self.b_staging_write),
+            ("B: record", &self.b_record),
+            ("B: copy command", &self.b_copy_command),
+            ("B: submit", &self.b_submit),
+            ("B: wait for the copy", &self.b_fence),
+            ("B: fence alone", &self.fence_floor),
+            ("B: total, no wait", &self.b_total_no_wait),
+            ("B: total, with wait", &self.b_total_wait),
+        ]
+    }
+}
+
+/// The objects one per-frame copy needs, kept alive across the timed reps: one copy queue,
+/// one allocator, one list, one fence and one event.
+struct CopyMachine {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    submit: [Option<ID3D12CommandList>; 1],
+    fence: ID3D12Fence,
+    event: windows::Win32::Foundation::HANDLE,
+    value: u64,
+}
+
+impl CopyMachine {
+    /// Make the machinery with the list closed, so that every later use starts with `Reset`
+    /// (a list from `CreateCommandList` is already recording, and `Reset` refuses it then).
+    fn make(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation; nothing is submitted until `record` has run.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            let submit: [Option<ID3D12CommandList>; 1] = [Some(list.cast()?)];
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(Self { queue, allocator, list, submit, fence, event, value: 0 })
+        }
+    }
+
+    /// Reset the allocator and the list, ready to record.
+    fn reset(&self) -> windows::core::Result<()> {
+        // SAFETY: the caller only calls this when the fence says the card is finished with
+        // every earlier submission, which is what makes `Reset` legal here.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+        }
+        Ok(())
+    }
+
+    /// Record one copy of the whole buffer into the open list.
+    fn add_copy(&self, to: &ID3D12Resource, from: &ID3D12Resource, bytes: u64) {
+        // SAFETY: the list is open (from `reset`) and both resources outlive the submission.
+        unsafe { self.list.CopyBufferRegion(to, 0, from, 0, bytes) }
+    }
+
+    /// Close the list so that it can be handed to the queue.
+    fn close(&self) -> windows::core::Result<()> {
+        // SAFETY: the list is open, and `Close` is called once per recording.
+        unsafe { self.list.Close() }
+    }
+
+    /// One frame's list, recorded for one copy: reset, the copy, close.
+    fn record(&self, to: &ID3D12Resource, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<()> {
+        self.reset()?;
+        self.add_copy(to, from, bytes);
+        self.close()
+    }
+
+    /// Hand the list `record` closed to the queue.
+    fn submit(&self) {
+        // SAFETY: the list is closed by `record`, and the queue outlives the list.
+        unsafe { self.queue.ExecuteCommandLists(&self.submit) }
+    }
+
+    /// Signal the fence and wait for the card to reach that value.
+    fn wait(&mut self) -> windows::core::Result<()> {
+        // SAFETY: one live fence and one live event, waited on after a signal is queued.
+        unsafe {
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value)?;
+            self.fence.SetEventOnCompletion(self.value, self.event)?;
+            if WaitForSingleObject(self.event, INFINITE)
+                != windows::Win32::Foundation::WAIT_EVENT(0)
+            {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CopyMachine {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this struct's own, and it is closed once.
+        unsafe {
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+/// What one frame costs the CPU on each route, at each size in `sizes`: `reps` timed reps a
+/// size, every step of both routes timed on its own inside a rep, wall clock in microseconds.
+///
+/// Route A is the mapping: the resource was mapped when it was made, and a frame writes its
+/// bytes into it (or, for a caller that has no persistent mapping, `Map`/write/`Unmap` — both
+/// are in the row). Route B is the copy into video memory: the same write into an upload
+/// buffer, one recorded `CopyBufferRegion`, one `ExecuteCommandLists` and, if the frame waits
+/// for the copy, one fence. Nothing here is card time except `b_fence`, which is card time
+/// *exposed on the CPU* and is named as such.
+pub fn frame_costs(sizes: &[u64], reps: usize) -> windows::core::Result<Vec<FrameCostRow>> {
+    let device = device()?;
+    let mut machine = CopyMachine::make(&device)?;
+    let reps = reps.max(1);
+    let mut rows = Vec::with_capacity(sizes.len());
+    for &bytes in sizes {
+        let size = usize::try_from(bytes).unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        // (The title's bytes, the same every frame in both routes.)
+        let source = vec![0x5Au8; size];
+        let mut host = vec![0u8; size];
+        // (Three upload buffers, because their lifetimes differ: `kept` is never unmapped
+        // while a frame writes it, `staging` must not be written while the card copies out
+        // of it, and `cycled` is mapped and unmapped once a rep.)
+        let kept = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes)?;
+        let cycled = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes)?;
+        let staging = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes)?;
+        let vram = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, bytes)?;
+        // SAFETY: `kept` and `staging` stay mapped for the whole size's run, and the card
+        // reads only `staging`, which the CPU writes only while no copy of it is in flight.
+        let (kept_at, staging_at) = unsafe {
+            let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+            kept.Map(0, None, Some(&mut at))?;
+            let kept_at = at as *mut u8;
+            let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+            staging.Map(0, None, Some(&mut at))?;
+            (kept_at, at as *mut u8)
+        };
+        let mut row = FrameCostRow { bytes, ..FrameCostRow::default() };
+        let mut one_rep = |row: &mut FrameCostRow| -> windows::core::Result<()> {
+            // (The floor: a timer read twice with nothing between the two reads.)
+            let started = std::time::Instant::now();
+            row.timer_floor.add(started.elapsed());
+
+            // The write both routes need, into ordinary memory.
+            let started = std::time::Instant::now();
+            // SAFETY: `host` and `source` are both `size` bytes, and `size` is copied.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), host.as_mut_ptr(), size) };
+            row.host_write.add(started.elapsed());
+
+            // Route A with the mapping kept: one write, nothing else.
+            let started = std::time::Instant::now();
+            // SAFETY: `kept_at` is `size` bytes of mapped upload memory, the same size as
+            // `source`, and neither the card nor another thread reads either of them.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), kept_at, size) };
+            row.a_write_only.add(started.elapsed());
+
+            // Route A as a two-call frame: Map, write, Unmap.
+            let started = std::time::Instant::now();
+            // SAFETY: a fresh mapping of `cycled`, written and unmapped before the next rep;
+            // nothing is submitted from it.
+            unsafe {
+                let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+                cycled.Map(0, None, Some(&mut at))?;
+                std::ptr::copy_nonoverlapping(source.as_ptr(), at as *mut u8, size);
+                cycled.Unmap(0, None);
+            }
+            row.a_map_write_unmap.add(started.elapsed());
+
+            // Route B, step 1: the same write, into the buffer the card will copy out of.
+            let started = std::time::Instant::now();
+            // SAFETY: `staging_at` is `size` bytes, and no copy of it is in flight here (the
+            // previous rep waited for its fence).
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), staging_at, size) };
+            row.b_staging_write.add(started.elapsed());
+
+            // Route B, steps 2 to 4, each timed on its own: record, submit, wait.
+            let started = std::time::Instant::now();
+            machine.record(&vram, &staging, bytes)?;
+            row.b_record.add(started.elapsed());
+            let started = std::time::Instant::now();
+            machine.submit();
+            row.b_submit.add(started.elapsed());
+            let started = std::time::Instant::now();
+            machine.wait()?;
+            row.b_fence.add(started.elapsed());
+
+            // Route B's marginal command, for a frame that submits a list anyway: the copy
+            // command alone, into a list opened and closed outside the timed region.
+            machine.reset()?;
+            let started = std::time::Instant::now();
+            machine.add_copy(&vram, &staging, bytes);
+            row.b_copy_command.add(started.elapsed());
+            machine.close()?;
+            machine.submit();
+            machine.wait()?;
+
+            // The same wait with the queue idle: the round trip's own price.
+            let started = std::time::Instant::now();
+            machine.wait()?;
+            row.fence_floor.add(started.elapsed());
+
+            // Route B end to end, no wait: write, record, submit.
+            let started = std::time::Instant::now();
+            // SAFETY: as above; the waits above left the queue idle.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), staging_at, size) };
+            machine.record(&vram, &staging, bytes)?;
+            machine.submit();
+            row.b_total_no_wait.add(started.elapsed());
+            // (Untimed: the copy must land before the next rep writes `staging` again.)
+            machine.wait()?;
+
+            // Route B end to end, with the wait.
+            let started = std::time::Instant::now();
+            // SAFETY: as above.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), staging_at, size) };
+            machine.record(&vram, &staging, bytes)?;
+            machine.submit();
+            machine.wait()?;
+            row.b_total_wait.add(started.elapsed());
+            Ok(())
+        };
+        // (One untimed rep of the whole chain first: the first submission of a fresh queue
+        // pays for its own set-up, and the fences below would charge it to the first sample.)
+        one_rep(&mut row)?;
+        row = FrameCostRow { bytes, ..FrameCostRow::default() };
+        for _ in 0..reps {
+            one_rep(&mut row)?;
+        }
+        // SAFETY: the last rep waited for its fence, so the card is idle and both mappings
+        // can be released.
+        unsafe {
+            kept.Unmap(0, None);
+            staging.Unmap(0, None);
+        }
+        std::hint::black_box(&host);
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// The part of the same bill that needs no device at all: one frame writes its bytes into
+/// ordinary memory, which is the floor both routes stand on. `reps` reps a size, wall clock.
+pub fn host_write_costs(sizes: &[u64], reps: usize) -> Vec<HostWriteRow> {
+    let reps = reps.max(1);
+    let mut rows = Vec::with_capacity(sizes.len());
+    for &bytes in sizes {
+        let size = usize::try_from(bytes).unwrap_or(0);
+        let source = vec![0x5Au8; size];
+        let mut target = vec![0u8; size];
+        let mut write = Step::default();
+        for _ in 0..reps {
+            let started = std::time::Instant::now();
+            // SAFETY: `target` and `source` are both `size` bytes, and `size` is copied.
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), target.as_mut_ptr(), size) };
+            write.add(started.elapsed());
+        }
+        std::hint::black_box(&target);
+        rows.push(HostWriteRow { bytes, write });
+    }
+    rows
+}
+
+/// One size's device-free write cost, and the floor every route is measured against.
+#[derive(Clone, Debug)]
+pub struct HostWriteRow {
+    /// Bytes one frame writes.
+    pub bytes: u64,
+    /// The write itself.
+    pub write: Step,
+}
+
+/// `bytes` as the tables print it: mebibytes when it divides evenly, kibibytes otherwise.
+fn size_label(bytes: u64) -> String {
+    if bytes % (1 << 20) == 0 {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{} KiB", bytes >> 10)
+    }
+}
+
+/// The table the measurement is reported as: the two routes' totals at each size, the steps
+/// each total is made of, and the same columns again at the 95th percentile.
+pub fn frame_cost_table(rows: &[FrameCostRow]) -> String {
+    let mut text = String::from(
+        "\nmedians, microseconds a frame\n\
+         size | A map+write+unmap | A write only | B write+record+submit | B with wait | fence alone\n",
+    );
+    for row in rows {
+        text.push_str(&format!(
+            "{} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2}\n",
+            size_label(row.bytes),
+            row.a_map_write_unmap.median_us(),
+            row.a_write_only.median_us(),
+            row.b_total_no_wait.median_us(),
+            row.b_total_wait.median_us(),
+            row.fence_floor.median_us(),
+        ));
+    }
+    text.push_str(
+        "\np95, microseconds a frame\n\
+         size | A map+write+unmap | A write only | B write+record+submit | B with wait | fence alone\n",
+    );
+    for row in rows {
+        text.push_str(&format!(
+            "{} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2}\n",
+            size_label(row.bytes),
+            row.a_map_write_unmap.p95_us(),
+            row.a_write_only.p95_us(),
+            row.b_total_no_wait.p95_us(),
+            row.b_total_wait.p95_us(),
+            row.fence_floor.p95_us(),
+        ));
+    }
+    text.push_str(
+        "\nsteps, medians, microseconds\n\
+         size | timer floor | host write | A write only | B staging write | B record | B copy cmd | B submit | B wait | B fence alone\n",
+    );
+    for row in rows {
+        text.push_str(&format!(
+            "{} | {:.3} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2}\n",
+            size_label(row.bytes),
+            row.timer_floor.median_us(),
+            row.host_write.median_us(),
+            row.a_write_only.median_us(),
+            row.b_staging_write.median_us(),
+            row.b_record.median_us(),
+            row.b_copy_command.median_us(),
+            row.b_submit.median_us(),
+            row.b_fence.median_us(),
+            row.fence_floor.median_us(),
+        ));
+    }
+    text
+}
+
 /// The adapter the device was made on and its memory sizes: a bandwidth number without the
 /// card it came from is not a measurement anyone can use.
 pub fn adapter_name() -> windows::core::Result<String> {
@@ -1201,6 +1647,81 @@ void cs(uint id : SV_DispatchThreadID) {
                 row.bytes >> 20
             );
         }
+    }
+
+    #[test]
+    fn the_cpu_write_of_a_frame_is_measured_without_a_device() {
+        // (Half of the trade needs no card at all: one frame writing its bytes into ordinary
+        // memory, which is the floor both routes stand on. Run with `--nocapture` for the
+        // numbers; `docs/victory2/bandwidth.md` carries them.)
+        let sizes = [64 << 10, 1 << 20, 4 << 20];
+        let reps = 40;
+        let rows = super::host_write_costs(&sizes, reps);
+        for row in &rows {
+            let (low, high) = row.write.range_us();
+            println!(
+                "{} bytes: write median {:.2} us, p95 {:.2} us, range {:.2}-{:.2} us",
+                row.bytes,
+                row.write.median_us(),
+                row.write.p95_us(),
+                low,
+                high,
+            );
+            assert_eq!(row.write.samples_us.len(), reps, "a sample a rep");
+            assert!(row.write.median_us() > 0.0, "the write took time");
+        }
+        assert_eq!(rows.len(), sizes.len(), "a row a size");
+    }
+
+    #[test]
+    fn a_frame_of_a_mapping_and_a_frame_of_a_copy_cost_the_cpu_these_microseconds() {
+        // (The CPU half of the trade `bandwidth.md` measured in card time: the same 64 KiB,
+        // 1 MiB and 4 MiB, once as a write into a mapping and once as a write into an upload
+        // buffer plus the copy the card has to be given. The fence columns are card time
+        // exposed on the CPU and are named apart from the bookkeeping.)
+        let sizes = [64 << 10, 1 << 20, 4 << 20];
+        let reps = 40;
+        let _serial = serial();
+        if let Ok(name) = super::adapter_name() {
+            println!("adapter: {name}");
+        }
+        let rows = super::frame_costs(&sizes, reps).expect("the CPU cost of both routes");
+        print!("{}", super::frame_cost_table(&rows));
+        for row in &rows {
+            for (name, step) in row.steps() {
+                let (low, high) = step.range_us();
+                println!(
+                    "{} bytes: {name}: median {:.3} us, p95 {:.3} us, range {low:.3}-{high:.3} us",
+                    row.bytes,
+                    step.median_us(),
+                    step.p95_us(),
+                );
+                assert_eq!(step.samples_us.len(), reps, "{name} at {}: a sample a rep", row.bytes);
+                assert!(
+                    step.samples_us.iter().all(|us| us.is_finite() && *us >= 0.0),
+                    "{name} at {}: real samples",
+                    row.bytes
+                );
+            }
+            // (A total cannot be smaller than the write it contains: a total below half of
+            // its own write step would mean the timer measured nothing.)
+            assert!(
+                row.b_total_no_wait.median_us() > row.b_staging_write.median_us() * 0.5,
+                "the copy route's total contains its write at {}",
+                row.bytes
+            );
+            assert!(
+                row.b_total_wait.median_us() > row.b_staging_write.median_us() * 0.5,
+                "the waiting copy route's total contains its write at {}",
+                row.bytes
+            );
+            assert!(
+                row.a_map_write_unmap.median_us() > row.a_write_only.median_us() * 0.5,
+                "Map/Unmap wraps the same write at {}",
+                row.bytes
+            );
+        }
+        assert_eq!(rows.len(), sizes.len(), "a row a size");
     }
 
     #[test]
