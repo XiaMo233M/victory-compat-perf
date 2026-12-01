@@ -37,11 +37,15 @@ static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// much to write (156 MB in 95 seconds), and a comparison needs a window, not a film.
 fn window() -> Option<(u64, u64)> {
     static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let text = std::env::var("VICTORY2_TRACE_FRAMES").ok()?;
-        let (first, last) = text.split_once('-')?;
-        Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
-    })
+    *WINDOW.get_or_init(|| parse_window(&std::env::var("VICTORY2_TRACE_FRAMES").ok()?))
+}
+
+/// `<first>-<last>`, or nothing when the text is not that. Pure, so that it can be tested
+/// without a process environment — the reason a run recorded nothing is not to be guessed at.
+fn parse_window(text: &str) -> Option<(u64, u64)> {
+    let (first, last) = text.split_once('-')?;
+    let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+    (first <= last).then_some((first, last))
 }
 
 /// Note the frame a present begins, so that the window is about this frame.
@@ -87,5 +91,24 @@ mod tests {
     fn off_when_no_path_is_named() {
         // (The variable is not set in a test run: the hook must cost nothing then.)
         assert!(!super::on() || std::env::var_os("VICTORY2_TRACE").is_some());
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::parse_window;
+
+    #[test]
+    fn a_window_is_two_numbers() {
+        assert_eq!(parse_window("300-303"), Some((300, 303)));
+        assert_eq!(parse_window("0-999999"), Some((0, 999_999)));
+        assert_eq!(parse_window(" 7 - 9 "), Some((7, 9)));
+    }
+
+    #[test]
+    fn text_that_is_not_a_window_is_none() {
+        assert_eq!(parse_window("300"), None);
+        assert_eq!(parse_window("a-b"), None);
+        assert_eq!(parse_window("9-7"), None);
     }
 }
