@@ -48,3 +48,17 @@ memory, at 4, 64 and 256 MiB, timing from before `ExecuteCommandLists` to after
 Three medians a size. The number that matters is the ratio, because it decides how much
 of the working set may live in upload memory (see the conservative split in
 `docs/victory2/design.md`).
+
+## Shader compilation, as learned the hard way
+
+`D3DCompile` is eleven arguments and, when it fails, it puts its reason in the **error
+blob** — never in the HRESULT, which is always `0x80004005`. Pass `Some(&mut why)` and read
+the blob, or every failure looks like "an unspecified error".
+
+Two HLSL mistakes that cost an attempt each:
+
+1. `out` is a reserved word (a parameter modifier). A buffer named `out` is
+   `error X3000: syntax error: unexpected token 'out'`.
+2. A write every thread performs unconditionally on the same address is
+   `error X3694: race condition writing to shared resource detected`. Guard the write, or
+   give each thread its own address.

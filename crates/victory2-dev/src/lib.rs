@@ -173,8 +173,84 @@ pub fn copy_gb_s(bytes: usize, rounds: u32) -> windows::core::Result<f64> {
     }
 }
 
+// ---------------------------------------------------------------------------------
+// S3 starts here rather than with a pipeline: the one shape that has cost this
+// repository the most attempts is the eleven arguments of `D3DCompile`. Compiling a
+// shader and looking at its size is a step that can be checked on its own.
+// ---------------------------------------------------------------------------------
+
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+
+/// Compile `source`, entry point `entry`, profile `target` (for example `cs_5_1`).
+pub fn compile(source: &str, entry: &str, target: &str) -> windows::core::Result<ID3DBlob> {
+    let entry = std::ffi::CString::new(entry).expect("an entry point has no zero byte");
+    let target = std::ffi::CString::new(target).expect("a profile has no zero byte");
+    let name = windows::core::s!("victory2");
+    let mut code: Option<ID3DBlob> = None;
+    let mut why: Option<ID3DBlob> = None;
+    // SAFETY: the source and the names live through the call; the out pointers are ours.
+    let compiled = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            name,
+            None,
+            None,
+            windows::core::PCSTR(entry.as_ptr().cast()),
+            windows::core::PCSTR(target.as_ptr().cast()),
+            0,
+            0,
+            &mut code,
+            Some(&mut why),
+        )
+    };
+    if let Err(error) = compiled {
+        // (The compiler writes its reason into the error blob, never into the HRESULT.)
+        let said = why.map(|blob| {
+            // SAFETY: a live blob; the text is valid for its lifetime.
+            unsafe {
+                let at = blob.GetBufferPointer() as *const u8;
+                let len = blob.GetBufferSize();
+                String::from_utf8_lossy(std::slice::from_raw_parts(at, len)).into_owned()
+            }
+        });
+        return Err(match said {
+            Some(text) => windows::core::Error::new(error.code(), format!("{error}: {text}")),
+            None => error,
+        });
+    }
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+/// How many bytes of compiled code a shader became.
+pub fn shader_bytes(shader: &ID3DBlob) -> usize {
+    // SAFETY: a live blob.
+    unsafe { shader.GetBufferSize() }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_compute_shader_compiles() {
+        // (Add every byte of the upload buffer into one word: the smallest shader that
+        // reads memory the CPU wrote, which is the shape decision A needs.)
+        const SOURCE: &str = r#"
+RWByteAddressBuffer dst : register(u0);
+ByteAddressBuffer in_buf : register(t0);
+[numthreads(64, 1, 1)]
+void cs(uint id : SV_DispatchThreadID) {
+    uint sum = 0;
+    for (uint i = 0; i < 4096; i++) {
+        sum += in_buf.Load((id * 4096 + i) * 4);
+    }
+    dst.Store(id * 4, sum);
+}
+"#;
+        let shader = super::compile(SOURCE, "cs", "cs_5_1").expect("a compute shader");
+        assert!(super::shader_bytes(&shader) > 0, "compiled code has bytes");
+    }
+
     #[test]
     fn the_bytes_of_the_title_go_to_the_card_and_come_back() {
         let written = [7u8, 11, 13, 17, 19, 23, 29, 31];
