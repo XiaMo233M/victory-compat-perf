@@ -5884,11 +5884,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, true).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, true).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
     }
 
@@ -5969,11 +5969,11 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, placed_buffer.clone());
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x4321, rec, s0).is_some());
+        assert!(heap.make_listed(0x4321, rec, s0, true).is_some());
         assert_eq!(read(s0), addr);
         heap.make_null(s0 + 3);
         assert_eq!(read(s0 + 3), 0);
-        assert!(heap.make_listed(0x4321, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x4321, rec, s0 + 3, true).is_some());
         assert_eq!(read(s0 + 3), addr);
     }
 }
