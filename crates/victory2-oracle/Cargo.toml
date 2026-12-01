@@ -1,0 +1,12 @@
+[package]
+name = "victory2-oracle"
+description = "Records what a title asks of the layer, and compares two such recordings (see docs/victory2/design.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
