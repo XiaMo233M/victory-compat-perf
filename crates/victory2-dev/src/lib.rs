@@ -124,6 +124,55 @@ pub fn round_trip(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
     }
 }
 
+/// How fast the card copies `bytes` bytes of memory, in GB/s, over `rounds` copies,
+/// timed on the card: from before the copies are sent to after the fence says they are
+/// done. This is the copy engine, not the shader units — a shader bandwidth measurement
+/// needs a pipeline this crate does not have yet, and the copy engine is enough to hold
+/// the timing machinery still and to know what one gigabyte of moving costs here.
+pub fn copy_gb_s(bytes: usize, rounds: u32) -> windows::core::Result<f64> {
+    let device = device()?;
+    let size = bytes.max(1) as u64;
+    let from = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, size)?;
+    let to = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, size)?;
+    // SAFETY: plain object creation; one list, reused after a wait, on one queue.
+    unsafe {
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        let mut value = 0u64;
+        let mut once = |rounds: u32, fence: &ID3D12Fence, queue: &ID3D12CommandQueue| -> windows::core::Result<()> {
+            for _ in 0..rounds {
+                list.CopyBufferRegion(&to, 0, &from, 0, size);
+            }
+            list.Close()?;
+            let generic: ID3D12CommandList = list.cast()?;
+            queue.ExecuteCommandLists(&[Some(generic)]);
+            value += 1;
+            queue.Signal(fence, value)?;
+            fence.SetEventOnCompletion(value, event)?;
+            if WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_EVENT(0) {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+            }
+            allocator.Reset()?;
+            list.Reset(&allocator, None)?;
+            Ok(())
+        };
+        // (One round first: the first submission of a fresh queue pays for its own set-up.)
+        once(1, &fence, &queue)?;
+        let started = std::time::Instant::now();
+        once(rounds, &fence, &queue)?;
+        let spent = started.elapsed().as_secs_f64();
+        let _ = CloseHandle(event);
+        if spent <= 0.0 {
+            return Ok(0.0);
+        }
+        Ok((size as f64 * f64::from(rounds)) / spent / 1e9)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
