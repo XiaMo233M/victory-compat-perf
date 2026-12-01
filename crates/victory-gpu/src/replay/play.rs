@@ -625,9 +625,13 @@ impl Player {
             frame,
         };
         player.check()?;
+        // Said as each step ends, not only in the notes at the end: a load that
+        // loses the card never prints those, and then nothing says where it was.
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         let mut step = |what: &'static str, at: &mut Instant| {
-            steps.push((what, at.elapsed()));
+            let took = at.elapsed();
+            tracing::info!("replay: {what} in {:.2} s", took.as_secs_f64());
+            steps.push((what, took));
             *at = Instant::now();
         };
         let mut at = Instant::now();
@@ -637,7 +641,10 @@ impl Player {
         step("pipelines", &mut at);
         player.make_descriptors()?;
         step("descriptors", &mut at);
-        player.load_contents()?;
+        player.load_contents().inspect_err(|_| {
+            player.say_debug();
+            player.say_removal();
+        })?;
         step("contents", &mut at);
         player.make_masters(options.buffers, options.restore)?;
         step("copies to restore from", &mut at);
@@ -666,6 +673,70 @@ impl Player {
     fn note(&mut self, n: String) {
         tracing::warn!("{n}");
         self.notes.push(n);
+    }
+
+    /// The debug layer's errors so far, said at once: a run that loses the card
+    /// never reaches the report that would have carried them.
+    fn say_debug(&self) {
+        // SAFETY: messages read from a queue of a live device.
+        if let Some(q) = &self.info {
+            for m in debug_messages(q) {
+                tracing::error!("{m}");
+            }
+        }
+    }
+
+    /// With `--breadcrumbs`: the address the card faulted at and the allocations
+    /// it lies in. An HRESULT names neither, and a lost card says nothing else.
+    fn say_removal(&self) {
+        let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+            tracing::warn!("no device-removed data: was --breadcrumbs given?");
+            return;
+        };
+        // SAFETY: the outputs are the runtime's, valid while the device lives.
+        unsafe {
+            match dred.GetPageFaultAllocationOutput1() {
+                Ok(fault) if fault.PageFaultVA != 0 => {
+                    tracing::error!("the card faulted at {:#x}", fault.PageFaultVA);
+                    for (what, head) in [
+                        ("inside", fault.pHeadExistingAllocationNode),
+                        ("inside freed", fault.pHeadRecentFreedAllocationNode),
+                    ] {
+                        let mut names = Vec::new();
+                        let mut node = head;
+                        while let Some(n) = node.as_ref()
+                            && names.len() < 8
+                        {
+                            let name = if n.ObjectNameW.is_null() {
+                                "unnamed".to_owned()
+                            } else {
+                                n.ObjectNameW.to_string().unwrap_or_default()
+                            };
+                            names.push(format!("{name} (type {})", n.AllocationType.0));
+                            node = n.pNext;
+                        }
+                        if !names.is_empty() {
+                            tracing::error!("  {what} {names:?}");
+                        }
+                    }
+                }
+                Ok(_) => tracing::warn!("no page fault was recorded"),
+                Err(e) => tracing::warn!("no page fault output: {e}"),
+            }
+            if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
+                let mut node = crumbs.pHeadAutoBreadcrumbNode;
+                while let Some(p) = node.as_ref() {
+                    let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+                    if done < p.BreadcrumbCount {
+                        tracing::error!(
+                            "a list stopped at command {done} of {}",
+                            p.BreadcrumbCount
+                        );
+                    }
+                    node = p.pNext;
+                }
+            }
+        }
     }
 
     /// Says what of the frame is not there.
@@ -1364,12 +1435,22 @@ impl Player {
         file: &File,
         mut copy: impl FnMut(&Player, &ID3D12GraphicsCommandList, &[(&T, u64, u64)], &ID3D12Resource),
     ) -> Result<()> {
-        // Batches of parts with their place in the buffer.
+        // Batches of parts with their place in the buffer. `VICTORY_REPLAY_STAGING`
+        // makes them smaller (bytes), so that a copy that loses the card can be
+        // named: each batch is one list of its own.
+        let room = std::env::var("VICTORY_REPLAY_STAGING")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0 && n <= STAGING)
+            .unwrap_or(STAGING);
         let mut batches: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
+        // `VICTORY_REPLAY_ONE_PART`: each part in a list of its own, so that a
+        // copy that loses the card is named by the list it stopped in.
+        let one = std::env::var_os("VICTORY_REPLAY_ONE_PART").is_some();
         let (mut at, mut most) = (0u64, 0u64);
         for (i, (_, len, _)) in parts.iter().enumerate() {
             at = at.next_multiple_of(512);
-            if at + len > STAGING && at > 0 {
+            if (one && at > 0) || (at + len > room && at > 0) {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -1379,6 +1460,11 @@ impl Player {
             at += len;
             most = most.max(at);
         }
+        tracing::info!(
+            "replay: {} parts in {} batches of at most {room} bytes, {most} bytes of staging",
+            parts.len(),
+            batches.len()
+        );
         if parts.is_empty() {
             return Ok(());
         }
@@ -1394,7 +1480,16 @@ impl Player {
         }
         for (n, batch) in batches.iter().enumerate() {
             let k = n % stagings.len();
-            self.worker.wait(stagings[k].2)?;
+            // SAFETY: a live resource.
+            tracing::debug!(
+                "replay: batch {} ({} parts) reads the staging buffer at {:#x}",
+                n + 1,
+                batch.len(),
+                unsafe { stagings[k].0.GetGPUVirtualAddress() }
+            );
+            self.worker
+                .wait(stagings[k].2)
+                .with_context(|| format!("the copies of batch {}", n + 1))?;
             let map = stagings[k].1;
             let next = AtomicUsize::new(0);
             let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
@@ -1435,9 +1530,16 @@ impl Player {
             let mut worker = std::mem::replace(&mut self.worker, other);
             let sent = worker.send(|l| copy(self, l, &list, &buffer));
             self.worker = worker;
-            stagings[k].2 = sent?;
+            tracing::info!(
+                "replay: {} parts ({} bytes) copied into place, batch {} of {}",
+                batch.len(),
+                most,
+                n + 1,
+                batches.len()
+            );
+            stagings[k].2 = sent.context("the copies of the contents")?;
         }
-        self.worker.idle()?;
+        self.worker.idle().context("the copies of the contents")?;
         Ok(())
     }
 
@@ -1466,19 +1568,56 @@ impl Player {
             .filter(|c| self.objects.contains_key(&c.res))
             .map(|c| (c.clone(), c.len, c.file))
             .collect();
-        let missing = self.frame.contents.len() - textures.len();
-        self.worker.run(|list| {
-            // SAFETY: an open list; live resources.
-            unsafe {
-                for all in early.chunks(1000) {
-                    list.ResourceBarrier(all);
-                }
-                list.ResourceBarrier(&[alias()]);
-                for all in into.chunks(1000) {
-                    list.ResourceBarrier(all);
-                }
+        // `VICTORY_REPLAY_PARTS=a..b` copies in only these parts: halving the
+        // list finds the copy that loses the card.
+        let textures = match std::env::var("VICTORY_REPLAY_PARTS").ok() {
+            Some(text) => {
+                let (a, b) = match text.split_once("..") {
+                    Some((a, b)) => (
+                        a.trim().parse().unwrap_or(0),
+                        b.trim().parse().unwrap_or(usize::MAX),
+                    ),
+                    None => {
+                        let n = text.trim().parse().unwrap_or(usize::MAX);
+                        (n, n)
+                    }
+                };
+                textures
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i >= a && *i <= b)
+                    .map(|(_, t)| t)
+                    .collect()
             }
-        })?;
+            None => textures,
+        };
+        let missing = self
+            .frame
+            .contents
+            .iter()
+            .filter(|c| !self.objects.contains_key(&c.res))
+            .count();
+        // The first work of a replay goes to the card here: said before it is
+        // sent, so that a replay that never comes back says which one it was.
+        tracing::info!(
+            "replay: sending {} barriers out of the way and {} into a copy state",
+            early.len(),
+            into.len()
+        );
+        self.worker
+            .run(|list| {
+                // SAFETY: an open list; live resources.
+                unsafe {
+                    for all in early.chunks(1000) {
+                        list.ResourceBarrier(all);
+                    }
+                    list.ResourceBarrier(&[alias()]);
+                    for all in into.chunks(1000) {
+                        list.ResourceBarrier(all);
+                    }
+                }
+            })
+            .context("the barriers before the contents are copied in")?;
         let file = File::open(self.folder.join("contents.bin"))?;
         self.upload(&textures, &file, |player, list, parts, staging| {
             for (c, len, at) in parts {
@@ -1486,18 +1625,54 @@ impl Player {
                     continue;
                 };
                 let r = &player.frame.resources[o.index];
+                tracing::info!(
+                    "replay: contents {} ({}x{}x{} mips {} f{}), {} subresources from {}, {} bytes at {}",
+                    c.res,
+                    r.desc.width,
+                    r.desc.height,
+                    r.desc.depth,
+                    r.desc.mips,
+                    r.desc.format,
+                    c.count,
+                    c.first,
+                    len,
+                    at
+                );
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                        tracing::debug!(
+                            "replay: buffer {} at {:#x}..{:#x} from staging {at}",
+                            c.res,
+                            o.va + c.first,
+                            o.va + c.first + *len
+                        );
                         list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
                         continue;
                     }
-                    let (all, _) = gpu::footprints(
+                    let (all, total) = gpu::footprints(
                         &player.device,
                         &gpu::to_desc(&r.desc),
                         c.first as u32,
                         c.count,
                     );
+                    // The copies read from `len` bytes of the staging buffer at
+                    // `at`; a footprint that asks for more reads past what was
+                    // read, and past the buffer's end for the last part.
+                    if total > *len {
+                        tracing::warn!(
+                            "contents of {}: {} subresources from {} need {total} bytes, {len} were read",
+                            c.res,
+                            c.count,
+                            c.first
+                        );
+                    }
+                    if at + total > STAGING {
+                        tracing::warn!(
+                            "contents of {}: {total} bytes at {at} of the {STAGING}-byte staging buffer",
+                            c.res
+                        );
+                    }
                     for (i, mut f) in all.into_iter().enumerate() {
                         f.Offset += at;
                         let to = gpu::sub_location(&o.res, c.first as u32 + i as u32);
@@ -1520,15 +1695,41 @@ impl Player {
                 continue;
             };
             if !r.idle && known.contains(&r.id) {
+                let first = back.len();
                 gpu::moves(&o.res, &[COPY_DEST], state, &mut back);
+                for at in first..back.len() {
+                    tracing::debug!("replay: barrier {at} moves {} to {state:?}", r.id);
+                }
             }
         }
-        self.worker.run(|list| {
-            for all in back.chunks(1000) {
-                // SAFETY: an open list; live resources.
-                unsafe { list.ResourceBarrier(all) };
-            }
-        })?;
+        // `VICTORY_REPLAY_BARRIER_CHUNK` sends them a few at a time and waits
+        // between, so that a barrier that stops the card is named.
+        let chunk = std::env::var("VICTORY_REPLAY_BARRIER_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0 && n < back.len().max(1))
+            .unwrap_or(back.len().max(1));
+        tracing::info!(
+            "replay: sending {} barriers from a copy state back to the frame's start, {chunk} at a time",
+            back.len()
+        );
+        for (i, part) in back.chunks(chunk).enumerate() {
+            self.worker
+                .run(|list| {
+                    for all in part.chunks(1000) {
+                        // SAFETY: an open list; live resources.
+                        unsafe { list.ResourceBarrier(all) };
+                    }
+                })
+                .with_context(|| {
+                    format!(
+                        "barriers {}..{} of {} from a copy state to the frame's start",
+                        i * chunk,
+                        i * chunk + part.len(),
+                        back.len()
+                    )
+                })?;
+        }
         if missing > 0 {
             self.note(format!(
                 "contents of {missing} parts of resources that could not be made are left out"
