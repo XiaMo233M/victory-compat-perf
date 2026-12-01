@@ -96,10 +96,37 @@ impl Watch {
         Self::from_raw(base, len, false)
     }
 
+    /// [`Watch::of`] with the caller's answer buffer, grown only if it is too small: the shape a
+    /// caller that asks **many ranges a frame** wants, so the buffer is made once and only the
+    /// entries it has never held are cleared (`s1watch` in `victory-gpu` asks a few hundred
+    /// ranges a frame, and making a zeroed buffer for each was several megabytes a frame).
+    ///
+    /// The buffer may be longer than `len / 4096`; the ask is told the length it holds.
+    ///
+    /// # Safety
+    ///
+    /// As [`Watch::of`], and `found` must not be shared with another live `Watch`.
+    pub unsafe fn of_with(base: *mut u8, len: usize, found: Vec<usize>) -> Self {
+        Self::from_raw_with(base, len, false, found)
+    }
+
+    /// The answer buffer, to hand to the next [`Watch::of_with`] — the way a caller that asks
+    /// range after range keeps one buffer instead of making one an ask.
+    pub fn into_buffer(mut self) -> Vec<usize> {
+        std::mem::take(&mut self.found)
+    }
+
     fn from_raw(base: *mut u8, len: usize, own: bool) -> Self {
+        Self::from_raw_with(base, len, own, Vec::new())
+    }
+
+    fn from_raw_with(base: *mut u8, len: usize, own: bool, mut found: Vec<usize>) -> Self {
         // The kernel's answer is one entry per 4 KiB page of the range at most.
         let entries = len.div_ceil(KERNEL_PAGE).max(1);
-        Self { base, len, found: vec![0; entries], own, failed: 0 }
+        if found.len() < entries {
+            found.resize(entries, 0);
+        }
+        Self { base, len, found, own, failed: 0 }
     }
 
     /// The first byte of the watched range.
@@ -158,7 +185,12 @@ impl Watch {
 
     /// One `GetWriteWatch`, with the flags the caller wants.
     fn ask(&mut self, flags: u32) -> Result<Vec<u64>, u32> {
-        let mut count = self.found.len();
+        // The count the kernel is told is **this range's** pages, never the answer buffer's
+        // length: the kernel's work grows with the count it is given, not with the pages it
+        // names (t60: the same 64 KiB ask cost 0.40 µs with a 16-entry buffer and 168 µs with a
+        // 262,144-entry one, 40 samples each), and a buffer kept across asks (`Watch::of_with`)
+        // is as long as the largest range ever asked with it.
+        let mut count = self.len.div_ceil(KERNEL_PAGE).max(1).min(self.found.len());
         let mut granularity = 0u32;
         // SAFETY: the range is live and watched; `found` holds `count` entries, which is the most
         // pages the range can have, and the kernel writes at most `count` of them.
@@ -247,6 +279,29 @@ mod probe {
     /// read; this is the same page made dirty for the cost sample.)
     fn poke(bytes: &mut [u8], page: u64, salt: u8) {
         bytes[page as usize * KERNEL_PAGE] = salt;
+    }
+
+    /// The buffer a many-range caller keeps: [`Watch::of_with`] grows it once, the answer is the
+    /// same as a fresh `Watch`'s, and [`Watch::into_buffer`] hands it back so the next ask clears
+    /// nothing but the entries it has never held. This is what `victory-gpu`'s `s1watch` asks a
+    /// few hundred ranges a frame with: one zeroed buffer a frame, not one an ask.
+    #[test]
+    fn a_reused_buffer_answers_the_same_as_a_fresh_one() {
+        let mut watched = Watch::allocate(1 << 20).expect("a watched reservation");
+        let (base, len) = (watched.base(), watched.len());
+        watched.bytes_mut()[3 * KERNEL_PAGE + 7] = 1;
+        // SAFETY: the range is the watched reservation made above, live for both asks.
+        let mut first = unsafe { Watch::of_with(base, len, Vec::new()) };
+        let a = first.take_result().expect("the ask");
+        println!("a 1 MiB watch asked twice with one buffer: first {a:?}");
+        assert_eq!(a, vec![3], "the page the test wrote, reservation-relative");
+        let kept = first.into_buffer();
+        watched.bytes_mut()[5 * KERNEL_PAGE + 7] = 2;
+        // SAFETY: as above.
+        let mut second = unsafe { Watch::of_with(base, len, kept) };
+        let b = second.take_result().expect("the ask with the buffer the first kept");
+        println!("  second {b:?}, the buffer {} entries", second.into_buffer().len());
+        assert_eq!(b, vec![5], "the page written since the first ask");
     }
 
     /// The median of samples: one sample a frame is a shape, not a number.
@@ -453,7 +508,13 @@ mod probe {
     /// walk (`nothing` — 524,288 pages at about 2 ns each) and the pages it names (about 70-120 ns
     /// each). So the ask is priced by **how much is watched**, not by how much was written, and
     /// "one ask a reservation" is only cheap for a bounded reservation.
+    ///
+    /// **A timing measurement, not a test**: it is `#[ignore]`d, because its bounds are about
+    /// microseconds and this machine runs the title and builds at the same time (t60: it went
+    /// red at 4,855 µs against the 5,000 µs guard while a run was in flight). Run it with
+    /// `cargo test -p victory2-s1 -- --ignored --nocapture`.
     #[test]
+    #[ignore = "a timing measurement: run it explicitly, cargo test -p victory2-s1 -- --ignored --nocapture"]
     fn one_ask_a_reservation_costs_this_much() {
         const SAMPLES: usize = 40;
         let len = 2usize << 30;
@@ -634,6 +695,112 @@ mod probe {
             use windows_sys::Win32::Foundation::CloseHandle;
             assert_ne!(UnmapViewOfFile(view), 0, "the view is unmapped");
             assert_ne!(CloseHandle(section), 0, "the section is closed");
+        }
+    }
+
+    /// What an ask on a **piece** of a big reservation costs: the shape the game asks in.
+    ///
+    /// Every price above was taken on a reservation the range's own size. `s1watch` asks the first
+    /// layer's ranges, which are pieces of the title's heap — t60's run showed a 64 KiB piece of
+    /// it costing **7.4 µs**, where a 64 KiB reservation costs 0.30 µs, so the price is not the
+    /// range's walk alone. This test holds the dirty pages still (7,000, a heavy frame's count) and
+    /// asks pieces from 64 KiB to the whole 2 GiB reservation, then does the same on a reservation
+    /// with nothing written: the two curves say whether the ask is priced by the piece, by the
+    /// reservation, or by the dirty pages the reservation holds.
+    #[test]
+    fn a_piece_of_a_big_reservation_is_priced_by_the_piece_or_by_the_reservation() {
+        const SAMPLES: usize = 40;
+        let len = 2usize << 30;
+        let mut watch = Watch::allocate(len).expect("a watched 2 GiB reservation");
+        let base = watch.base();
+        let pages = (len / KERNEL_PAGE) as u64;
+        let dirty = 7_000u64;
+        let stride = pages / dirty;
+        for k in 0..dirty {
+            poke(watch.bytes_mut(), k * stride, k as u8);
+        }
+        println!(
+            "one ask on a piece of a 2 GiB watched reservation, {SAMPLES} samples each, the answer buffer kept as              `s1watch` keeps it (`Watch::of_with`), flags 0 so the dirty pages stay:"
+        );
+        let mut ask = |piece: usize, burst: &mut Vec<usize>| -> (f64, f64, usize) {
+            let mut samples: Vec<f64> = Vec::with_capacity(SAMPLES);
+            let mut named = 0;
+            for _ in 0..SAMPLES {
+                let began = std::time::Instant::now();
+                // SAFETY: `piece` bytes from the watched reservation's start.
+                let mut one = unsafe { Watch::of_with(base, piece, std::mem::take(burst)) };
+                named = one.peek_result().expect("the ask").len();
+                *burst = one.into_buffer();
+                samples.push(began.elapsed().as_secs_f64() * 1e6);
+            }
+            (median(&samples), p95(&samples), named)
+        };
+        let mut burst: Vec<usize> = Vec::new();
+        for piece in [64usize << 10, 4 << 20, 64 << 20, 256 << 20, 1 << 30, len] {
+            let (middle, tail, named) = ask(piece, &mut burst);
+            let label = if piece >= 1 << 20 { format!("{} MiB", piece >> 20) } else { format!("{} KiB", piece >> 10) };
+            println!("  {label:>8} of it written pages: {named:>5}     ask median {middle:8.2} us, p95 {tail:8.2} us");
+        }
+        // And the same on a reservation nothing was written to: the piece's walk alone.
+        let fresh = Watch::allocate(len).expect("a second watched 2 GiB reservation");
+        let (base2, mut burst2) = (fresh.base(), Vec::new());
+        println!("  the same on a reservation with nothing written:");
+        for piece in [64usize << 10, 64 << 20, len] {
+            let mut samples: Vec<f64> = Vec::with_capacity(SAMPLES);
+            for _ in 0..SAMPLES {
+                let began = std::time::Instant::now();
+                // SAFETY: `piece` bytes from the second reservation's start.
+                let mut one = unsafe { Watch::of_with(base2, piece, std::mem::take(&mut burst2)) };
+                one.peek_result().expect("the ask");
+                burst2 = one.into_buffer();
+                samples.push(began.elapsed().as_secs_f64() * 1e6);
+            }
+            let label = if piece >= 1 << 20 { format!("{} MiB", piece >> 20) } else { format!("{} KiB", piece >> 10) };
+            println!("  {label:>8} of it nothing written:  ask median {:8.2} us, p95 {:8.2} us", median(&samples), p95(&samples));
+        }
+    }
+
+    /// Does the answer buffer's **capacity** price the ask? A buffer kept across asks (what
+    /// `s1watch` does) is as long as the largest range a thread ever asked, so a 64 KiB piece may
+    /// be asked with a buffer of 262,144 entries — 2 MiB — and the kernel's work does grow with
+    /// the count it is told (t60: 168 µs against 0.40 µs for the same ask). What this test holds
+    /// is the **answer** (the pages are the same whatever the buffer's length); the prices are
+    /// printed, never asserted, since this is a timing measurement on a machine that also runs
+    /// the title.
+    #[test]
+    fn the_answers_are_the_same_whatever_the_buffers_length() {
+        const SAMPLES: usize = 40;
+        let len = 2usize << 30;
+        let mut watch = Watch::allocate(len).expect("a watched 2 GiB reservation");
+        let base = watch.base();
+        let (pages, dirty) = ((len / KERNEL_PAGE) as u64, 7_000u64);
+        let stride = pages / dirty;
+        for k in 0..dirty {
+            poke(watch.bytes_mut(), k * stride, k as u8);
+        }
+        println!("a 64 KiB piece of a 2 GiB reservation with {dirty} pages written, {SAMPLES} samples, by the answer buffer's length:");
+        let mut answer: Option<Vec<u64>> = None;
+        for entries in [16usize, 1_024, 262_144, 1_048_576] {
+            let mut samples: Vec<f64> = Vec::with_capacity(SAMPLES);
+            let mut buffer = vec![0usize; entries];
+            for _ in 0..SAMPLES {
+                let began = std::time::Instant::now();
+                // SAFETY: 64 KiB from the watched reservation's start.
+                let mut one = unsafe { Watch::of_with(base, 64 << 10, std::mem::take(&mut buffer)) };
+                let got = one.peek_result().expect("the ask");
+                buffer = one.into_buffer();
+                samples.push(began.elapsed().as_secs_f64() * 1e6);
+                match &answer {
+                    None => answer = Some(got),
+                    Some(first) => assert_eq!(&got, first, "the answer does not depend on the buffer's length"),
+                }
+            }
+            println!(
+                "  {entries:>8} entries ({:>4} KiB): ask median {:6.2} us, p95 {:6.2} us",
+                entries * 8 / 1024,
+                median(&samples),
+                p95(&samples)
+            );
         }
     }
 
