@@ -79,7 +79,7 @@ pub fn adapter_name() -> windows::core::Result<String> {
 
 /// A buffer of the given size in the given heap, with no resource flags: a both-sides buffer
 /// needs none.
-fn buffer(
+pub(crate) fn buffer(
     device: &ID3D12Device,
     kind: D3D12_HEAP_TYPE,
     initial: D3D12_RESOURCE_STATES,

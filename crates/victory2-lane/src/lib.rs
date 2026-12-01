@@ -16,9 +16,20 @@
 //! real copy queue, one command list per in-flight slot and one fence, and one test that
 //! puts a clock on the claim this crate exists for — [`Lane::submit`] returns to the
 //! title's thread long before the card is done with the frame.
+//!
+//! And two threads, which is what the rule is for: [`service::pair`] is the same window
+//! with the halves on different threads — the title hands a frame over, and *our* thread
+//! records S1's prelude ([`prelude::Prelude`]) and reaps. `tests/end_to_end.rs` prints the
+//! two threads' clocks side by side.
 
 #[cfg(feature = "device")]
 pub mod d3d12;
+
+#[cfg(feature = "device")]
+pub mod prelude;
+
+#[cfg(feature = "device")]
+pub mod service;
 
 /// A frame as far as the lane is concerned: a number and its work.
 #[derive(Clone, Debug, PartialEq, Eq)]

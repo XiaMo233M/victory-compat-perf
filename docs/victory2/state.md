@@ -8,7 +8,7 @@ by whoever continues.
 ## What is built, and tested
 
 Seven crates of rules and machinery, and two that touch the device. **67 tests in a
-`cargo test --workspace` run, 68 with `victory2-lane`'s `device` feature on**, all green,
+`cargo test --workspace` run, 69 with `victory2-lane`'s `device` feature on**, all green,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
@@ -17,7 +17,7 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
 | `victory2-mem` | where a resource lives: video memory first; mapped only for a resource rewritten every frame and read once front to back whose copy cannot ride the frame's own submission, and then only below 64 KiB | 11 |
 | `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
-| `victory2-lane` | the title hands a frame over and has control back; any wait is reported — and, since S2 v0, measured on a real copy queue | 7 `+ 1 device (feature)` |
+| `victory2-lane` | the title hands a frame over and has control back; any wait is reported — and, since S2, measured on a real copy queue and on two threads driving S1's prelude | 7 `+ 2 device (feature)` |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
 | `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 11 |
 | `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 10 |
@@ -72,6 +72,20 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
   the wait plus the drain is the card time of *both*. Numbers and the traps behind them:
   `docs/victory2/bench-shapes.md`. **Not on `victory.exe`'s path**: the crate has no
   dependents and the device is behind a non-default feature.
+- **S2 v0.1: the lane drives S1's real prelude, from two threads** (`victory2-lane`,
+  `--features device`, `tests/end_to_end.rs`). The title's thread hands 24 frames of 16 MiB over
+  while *our* thread records each one as S1's page upload — barrier, 4,096 `CopyBufferRegion`s,
+  barrier, execute, signal — into a resident in video memory. A hand-over with room in the
+  window costs **0.2 to 0.3 µs**, which is 1/7,000 to 1/11,000 of one card frame (2.1 to 2.3 ms)
+  and 1/8,600 to 1/15,300 of what recording that frame on the title's own thread costs (2.6 to
+  3.1 ms). A hand-over with the window full costs one card frame, which is the design's own
+  trade and what `waited()` reports. Asserted, not timed: exactly `capacity` frames go over
+  without a wait; the lane's wait count and total equal the sum of its `Took::Waited`; both
+  halves see the same window; completions come back in order; 384 MiB of copies were recorded;
+  four pages read back are the title's bytes. **One number is not explained**: about 1 ms of
+  each full-window hand-over is the title's thread not running (every segment of the hand-over's
+  own code measures 0 µs, 28 cores were free, and a sleeping service thread changes nothing).
+  `docs/victory2/bench-shapes.md`, "S2 v0.1".
 - **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
   256-word upload buffer, one descriptor table of two ranges (a raw SRV at `t0`, a raw UAV at
   `u0`), one group of 64 threads, each adding four words and storing into its own slot; the
@@ -95,6 +109,7 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
 | what a copy costs the CPU that a mapping does not | 0.80 to 1.60 µs when the copy rides the frame's list; 10.0 to 20.5 µs with a list and submission of its own |
 | card time the same copy wins back | 12.4 µs at 1 MiB, 130.7 µs at 4 MiB |
 | the lane's hand-over against the card's time behind it | 14 to 61 µs of `submit`, against 3.6 to 3.8 ms at 64 MiB and 6.8 to 7.5 ms at 128 MiB |
+| the two-thread lane, a 16 MiB prelude a frame | hand-over **0.2 to 0.3 µs** with the window open, 2.1 to 2.3 ms with it full (one card frame, half of it the fence wait and half the thread not running); our thread records in 2.1 to 2.3 ms; recording it on the title's own thread instead is 2.6 to 3.1 ms |
 
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
@@ -191,10 +206,16 @@ the way to get a complete recording.
    twice per frame size (hand-over against card time) and pins the ordering and the
    back-pressure with the backend's own record of what it waited for. **It is not on
    `victory.exe`'s path**: the crate has no dependents, the feature is off by default, and a
-   `cargo test --workspace` run still makes no device. What S2 needs next is the other half of
-   the claim — the lane driving the *frame's own* command lists (`victory2-s1`'s prelude)
-   rather than a stand-in copy, and a title thread shown to lose nothing while the queue is
-   deep.
+   `cargo test --workspace` run still makes no device.
+6. **S2 v0.1 — done: two threads, and S1's prelude as the frame.** `prelude::Prelude` is the
+   page upload as the lane's `Backend`, and `service::{pair, Title, Service}` is the window
+   across two threads — the title hands over, our thread records. Measured: a hand-over with
+   room costs 0.2–0.3 µs, recording the same frame on the title's thread costs 2.6–3.1 ms, and
+   the card takes 2.1–2.3 ms a frame (`tests/end_to_end.rs`, `docs/victory2/bench-shapes.md`).
+   Two things S2 still owes: the **off-CPU millisecond** of a full-window hand-over, which is
+   measured and unexplained, and the arrangement in a real frame — the lane taking the frame's
+   own lists (S1's prelude for the copies, plus whatever the draw path records) instead of one
+   list built for the test. **Still not on `victory.exe`'s path.**
 
 ## Shapes that cost attempts, now written down
 
@@ -207,7 +228,9 @@ a read-back needs, and the mapped read-back. Since S2 v0 it also holds the lane'
 allocator and one list per in-flight slot, a list from `CreateCommandList` that is already
 recording, a copy list that needs no barrier, and the two things the first numbers hid (each
 slot's first use pays the driver's set-up; a hand-over on a queue with work in it is hundreds
-of microseconds, not tens). Read it before writing device code: the same shapes have cost this
+of microseconds, not tens), and since S2 v0.1 the two-thread traps: a window that does not count
+the frame being recorded admits one frame too many, and a frame the title waited for is still in
+the backend's completion list and must be skipped there. Read it before writing device code: the same shapes have cost this
 project four attempts.
 
 ## Device tests must not run in parallel

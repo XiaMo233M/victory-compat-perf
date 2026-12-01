@@ -344,3 +344,87 @@ decision C's claim, with a clock on it. What this does **not** say: the lane is 
 non-default feature, and the backend here copies one buffer into another — a real frame's
 work would be the frame's own command lists. The ordering and back-pressure rules are the same
 whichever lists the queue receives.
+
+## S2 v0.1: the lane's two threads, and S1's prelude as the frame
+
+`tests/device.rs` proved the hand-over against the card with **one** thread and a stand-in copy.
+That is not the arrangement decision C asks for, and it says nothing about the title's thread
+being free while *our* thread records. `crates/victory2-lane` now has both:
+
+- `prelude::Prelude` — S1's page upload as the `Backend`: one `DIRECT` list a frame, barrier to
+  `COPY_DEST`, **one `CopyBufferRegion` a 4 KiB page** into a resident in video memory, barrier
+  back, `ExecuteCommandLists`, `Signal`, and no wait. A `Frame`'s work is the page list of what
+  the title wrote, which is S1 v0's declared source.
+- `service::{pair, Title, Service}` — the window across two threads: the title hands over,
+  *our* thread takes each frame out of the queue, records it and reaps.
+
+### Why not one `Mutex<Lane<Prelude>>`
+
+A lock around the whole lane is the obvious way to put a `&mut self` rule on two threads, and it
+puts the recording back on the title: measured, recording one 16 MiB frame **on the title's own
+thread** (what `Lane::submit` does) costs **2.5 to 3.1 ms**, against **0.2 to 0.3 µs** to hand
+the same frame to our thread. So the two threads share only what is cheap — the window, the
+queue, the fence values — and the title waits for a completion **on its own handle of the
+fence** (`FenceHandle`: a fence clone and its own event), never on the service thread's lock.
+
+### The numbers
+
+`cargo test -p victory2-lane --features device --release -- --nocapture`, NVIDIA GeForce RTX
+5070 Ti, 28 cores available, 24 frames of 16 MiB (4,096 pages each), window 4, three runs:
+
+| per frame | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| hand-over, room in the window | **0.2 µs** | 0.2 | 0.3 |
+| hand-over, window full (the whole call) | 2,275 µs | 2,319 | 2,092 |
+| └ of which the fence wait, measured inside the lane | 1,160 µs | 1,199 | 1,112 |
+| └ of which the thread not running | 1,080 µs | 979 | 987 |
+| our thread: memcpy + 4,096 copies + execute + signal | 2,197 µs | 2,250 | 2,133 |
+| the card | 2,258 µs | 2,346 | 2,149 |
+| the same frame recorded on the title's thread (control) | 3,060 µs | 3,068 | 2,588 |
+
+An open hand-over is about **1/7,000 to 1/11,000 of one card frame**, and the window's wait is
+about **one card frame** — 0.5 of it the fence, 0.5 of it the thread not running. Structure that
+is asserted, not timed: exactly `capacity` frames go over without a wait and every one after
+waits; the lane's own count of waits equals the count of `Took::Waited` and their sum; both
+halves see the same totals; completions come back in the order they were handed over; 24 × 4,096
+`CopyBufferRegion`s were recorded (384 MiB reached staging); and four pages read back out of the
+resident are the title's bytes.
+
+### The number this does not explain
+
+**The title's thread is off-CPU for about a millisecond of every full-window hand-over.** The
+call is 2.1–2.3 ms, the fence wait inside it 1.1–1.2 ms, and the rest is a stretch in which the
+thread is simply not running: while this was being built, the two mutex acquisitions, the pop,
+the push and the unlock inside `Title::hand_over` were each timed with `Instant` and each came
+out at **0 µs**, and the two clocks that bracket the missing millisecond are read on the same
+thread — one in the test, one inside the library. 28 cores were available, so it is not core
+starvation, and replacing the service thread's `yield_now` with a 200 µs sleep changed nothing.
+It is reported, not modelled. The next experiments: poll `GetCompletedValue()` instead of
+`SetEventOnCompletion` + `WaitForSingleObject`, and measure the fence's own lag behind the card
+before blaming the wake.
+
+### Shapes and traps
+
+- **The window must count the frame being recorded.** `begin_next` takes a frame out of the
+  queue and records it for milliseconds; during that time it is in neither the queue nor the
+  begun list, and counting only those two lets `capacity` N admit N+1 frames without a wait
+  (measured: 5 open hand-overs with a window of 4). `Shared` keeps `recording`, and the test
+  asserts the count is **exactly** the capacity.
+- **A frame the title waited for is still in the backend's book.** The title takes it out of the
+  window by waiting on the fence; the backend still reports it in `finished()` later, and the
+  reaper must skip it (release builds hid this; the debug build's `debug_assert` on completion
+  order caught it: `left: Some(21), right: Some(1)`). `Shared.accounted` is that list.
+- **A prelude list needs a `DIRECT` queue.** A copy queue refuses the transition barrier — S1
+  paid for that one (§"S1 v0"), and this backend starts from the right answer.
+- **The title's own frame description is not free either**: building the 4,096-entry page list
+  costs **1 to 13 µs** on the title's thread. It is the title's cost, not the lane's, and the
+  test times it apart for that reason.
+
+### What this does and does not say
+
+It says the hand-over is microseconds while the card and our recorder are milliseconds, with the
+two threads actually running. It does not say the title's *frame* is unaffected: the window is
+four frames, and a title that hands over faster than the card retires (which this test's title
+does, since it has no work of its own) waits one card frame per frame from the fifth on — by
+design, and it is the number `waited()` reports. The off-CPU millisecond above is the one part
+of that wait that is not the design's.

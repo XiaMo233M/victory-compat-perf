@@ -8,10 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# The device behind the lane: a D3D12 copy queue, one command list per in-flight slot and
-# one fence. Off by default, so that the rules above this line stay pure logic and a
-# `cargo test --workspace` run never makes a device. `cargo test -p victory2-lane
-# --features device -- --nocapture` runs the one device test.
+# The device behind the lane: a D3D12 copy queue and S1's prelude, one command list per
+# in-flight slot and one fence, and the two-thread arrangement in `service`. Off by default,
+# so that the rules above this line stay pure logic and a `cargo test --workspace` run never
+# makes a device. `cargo test -p victory2-lane --features device -- --nocapture` runs the
+# device tests.
 device = ["dep:windows"]
 
 [dependencies]
@@ -28,4 +29,10 @@ windows = { workspace = true, optional = true, features = [
 name = "device"
 path = "tests/device.rs"
 # (Built and run only with `--features device`: a workspace test run stays device-free.)
+required-features = ["device"]
+
+[[test]]
+name = "end_to_end"
+path = "tests/end_to_end.rs"
+# (The two-thread run: the title hands S1's real prelude frames over, our thread records them.)
 required-features = ["device"]
