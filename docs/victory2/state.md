@@ -7,7 +7,7 @@ by whoever continues.
 
 ## What is built, and tested
 
-Six crates of rules and machinery, and one that touches the device. **44 tests, all green**,
+Six crates of rules and machinery, and one that touches the device. **50 tests, all green**,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
@@ -18,7 +18,7 @@ Six crates of rules and machinery, and one that touches the device. **44 tests, 
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
 | `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
-| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, and a compiling shader | 3 |
+| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, and a compute dispatch read back | 8 |
 
 ## What is proven on this machine
 
@@ -32,6 +32,12 @@ Six crates of rules and machinery, and one that touches the device. **44 tests, 
   right.
 - **A compute shader compiles** (`cs_5_1`), and its reads are shaped to be a bandwidth kernel:
   64 threads, each reading 4096 words, writing its own slot.
+- **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
+  256-word upload buffer, one descriptor table of two ranges (a raw SRV at `t0`, a raw UAV at
+  `u0`), one group of 64 threads, each adding four words and storing into its own slot; the
+  sums go to a readback buffer and are mapped. All 64 lanes are compared one by one, not a
+  total. The test was falsified once on purpose: `+ 1` inside the kernel made it fail at
+  lane 0 (`1165` against `1164`), so it compares the shader's arithmetic, not the CPU's bytes.
 
 ## The numbers that shaped the decisions
 
@@ -77,10 +83,11 @@ of a window. **Next thing to try**: print `FRAME` at exit under the switch.
 
 ## The next step, in order
 
-1. **The compute pipeline**, one object at a time, compiling between each: root signature
-   (the four words `[1, 0, 0, 0]` serialise an empty one; `CreateRootSignature(0, &bytes)`
-   takes bytes), then a `D3D12_COMPUTE_PIPELINE_STATE_DESC`, then a `CBV_SRV_UAV` descriptor
-   heap with a raw SRV and a raw UAV, then a dispatch, then read back.
+1. **The compute pipeline — done.** One object at a time, compiling between each: an empty
+   root signature through `D3D12SerializeRootSignature` (the four words `[1, 0, 0, 0]` are
+   refused), a `D3D12_COMPUTE_PIPELINE_STATE_DESC`, a `CBV_SRV_UAV` heap whose one table
+   holds a raw SRV at `t0` and a raw UAV at `u0`, a dispatch, then a copy and a map to read
+   back. `the_card_reads_the_bytes_the_cpu_wrote` checks all 64 lanes.
 2. **The measurement it exists for**: the same kernel reading the same bytes, once from video
    memory and once from a mapped upload buffer. That ratio decides the 1 MB line in `home()`,
    which is currently a reasoned guess rather than a measured one.
@@ -92,9 +99,11 @@ of a window. **Next thing to try**: print `FRAME` at exit under the switch.
 
 `docs/victory2/bench-shapes.md` holds the eleven arguments of `D3DCompile`, the four words of
 an empty root signature, the six arguments of `CreateCommittedResource`, why
-`SetComputeRootUnorderedAccessResourceView` does not exist in `windows` 0.62, and the two HLSL
-mistakes (`out` is reserved; an unguarded multi-thread write is `X3694`). Read it before
-writing device code: the same shapes have cost this project four attempts.
+`SetComputeRootUnorderedAccessResourceView` does not exist in `windows` 0.62, the two HLSL
+mistakes (`out` is reserved; an unguarded multi-thread write is `X3694`), and — since S3 —
+the two-range table, the heap handles, the raw views' required flags, the transition barrier
+a read-back needs, and the mapped read-back. Read it before writing device code: the same
+shapes have cost this project four attempts.
 
 ## Device tests must not run in parallel
 
@@ -108,6 +117,9 @@ as broken.**
 So: device-touching tests belong in **one** test function that does its steps in order, or the
 crate needs `--test-threads=1` in its instructions. Everything that can be a pure rule stays a
 pure rule (that is why six of the seven crates have no device in them at all), and the device
-crate keeps one test per resource kind, run serially.
+crate keeps one test per resource kind, run serially. Since S3 the guard is one
+`static SERIAL: Mutex<()>` and one `serial()` at the crate root of `victory2-dev`, and every
+test that makes a device holds it — seven of the eight do; `a_compute_shader_compiles` only
+compiles, so it need not.
 
 This is recorded because it cost a round: the descriptor code was right, the run was not.

@@ -40,15 +40,29 @@ pub fn nodes(device: &ID3D12Device) -> u32 {
 use windows::core::Interface;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_SAMPLE_DESC, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
-/// A buffer of the given size, in a heap both sides can reach.
+/// A buffer of the given size, in a heap both sides can reach, with no resource flags.
 fn buffer(
     device: &ID3D12Device,
     kind: D3D12_HEAP_TYPE,
     initial: D3D12_RESOURCE_STATES,
     bytes: u64,
+) -> windows::core::Result<ID3D12Resource> {
+    buffer_with(device, kind, initial, bytes, D3D12_RESOURCE_FLAG_NONE)
+}
+
+/// The same, with the resource flags named: a buffer a shader *writes* needs
+/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`, and a raw SRV does not.
+fn buffer_with(
+    device: &ID3D12Device,
+    kind: D3D12_HEAP_TYPE,
+    initial: D3D12_RESOURCE_STATES,
+    bytes: u64,
+    flags: D3D12_RESOURCE_FLAGS,
 ) -> windows::core::Result<ID3D12Resource> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain object creation; the out parameter is a live local.
@@ -66,7 +80,7 @@ fn buffer(
                 Format: DXGI_FORMAT_UNKNOWN,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_NONE,
+                Flags: flags,
             },
             initial,
             None,
@@ -306,7 +320,7 @@ pub fn compute_pipeline(
 /// it (the pipeline is validated against the signature's bindings, `bench-shapes.md`).
 pub fn table_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12SerializeRootSignature, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
         D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
         D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL, D3D_ROOT_SIGNATURE_VERSION_1,
@@ -365,15 +379,242 @@ fn serialise_and_make(
     unsafe { device.CreateRootSignature(0, bytes) }
 }
 
+/// A root signature whose single parameter is one descriptor table of **two** ranges: a
+/// raw SRV at `t0` (table offset 0) and a raw UAV at `u0` (table offset 1).
+///
+/// The reading kernel both reads and writes, and `windows` 0.62 has no
+/// `SetComputeRootUnorderedAccessResourceView`, so both bindings go through the one
+/// table (`bench-shapes.md`). This is `table_root_signature` with the second range added.
+pub fn srv_uav_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL, D3D_ROOT_SIGNATURE_VERSION_1,
+    };
+    // (Two ranges in one table, in the order the descriptors are placed: SRV first, then
+    // UAV. The offsets are what the shader's `t0`/`u0` are found by.)
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 1,
+        },
+    ];
+    let parameter = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 2,
+                pDescriptorRanges: ranges.as_ptr(),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: &parameter,
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    serialise_and_make(device, &desc, D3D_ROOT_SIGNATURE_VERSION_1)
+}
+
+// ---------------------------------------------------------------------------------
+// S3: the card reads what the CPU wrote. The bytes go into an upload buffer, a table of
+// two descriptors (raw SRV, raw UAV) is bound as the shader's only parameter, one group
+// of 64 threads sums four words each, and the answers come back through a readback
+// buffer. The shader writes each thread's own slot: a write every thread makes to one
+// address is `X3694` (bench-shapes.md).
+// ---------------------------------------------------------------------------------
+
+/// How many lanes the kernel runs, and how many sums it leaves behind.
+pub const SUM_LANES: usize = 64;
+
+/// The sum kernel: each of 64 lanes adds four words of the source (`id`, `id + 64`,
+/// `id + 128`, `id + 192`) and stores the sum in its own slot of the destination.
+pub const SUM_KERNEL: &str = r#"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(64, 1, 1)]
+void cs(uint id : SV_DispatchThreadID) {
+    uint sum = src.Load(id * 4)
+            + src.Load((id + 64) * 4)
+            + src.Load((id + 128) * 4)
+            + src.Load((id + 192) * 4);
+    dst.Store(id * 4, sum);
+}
+"#;
+
+/// The card reads the bytes the CPU wrote: `source` (at least `SUM_LANES * 4` words) is
+/// written into an upload buffer, a compute shader reads it through a raw SRV and writes
+/// `SUM_LANES` sums through a raw UAV, and those sums are copied to a readback buffer and
+/// mapped.
+///
+/// This is `round_trip` with the copy engine replaced by the shader units, which is the
+/// machinery the bandwidth measurement needs: the same bytes, read by the card rather
+/// than moved by it.
+pub fn computed_sums(source: &[u32]) -> windows::core::Result<Vec<u32>> {
+    let words = SUM_LANES * 4;
+    if source.len() < words {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_INVALIDARG,
+        ));
+    }
+    let source_bytes = (words * std::mem::size_of::<u32>()) as u64;
+    let sums_bytes = (SUM_LANES * std::mem::size_of::<u32>()) as u64;
+    let device = device()?;
+    let read = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, source_bytes)?;
+    // (A buffer the shader writes must say so when it is made, or its UAV is refused.)
+    let write = buffer_with(
+        &device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        sums_bytes,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )?;
+    let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, sums_bytes)?;
+    // SAFETY: a live upload resource, written once on the CPU while nothing reads it.
+    unsafe {
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        read.Map(0, None, Some(&mut at))?;
+        std::ptr::copy_nonoverlapping(source.as_ptr(), at as *mut u32, words);
+        read.Unmap(0, None);
+    }
+    // SAFETY: plain heap creation; two slots, the ones the table names in order.
+    let (heap, srv_at, uav_at, table) = unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        let step = u64::from(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        (
+            heap,
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu },
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + step as usize },
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu },
+        )
+    };
+    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        // (Required; the view is refused without it.)
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: words as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: SUM_LANES as u32,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: live buffers covering the ranges, and the two slots of a live heap.
+    unsafe {
+        device.CreateShaderResourceView(&read, Some(&srv as *const _), srv_at);
+        device.CreateUnorderedAccessView(&write, None::<&ID3D12Resource>, Some(&uav as *const _), uav_at);
+    }
+    let root = srv_uav_root_signature(&device)?;
+    let shader = compile(SUM_KERNEL, "cs", "cs_5_1")?;
+    let pipeline = compute_pipeline(&device, &root, &shader)?;
+    // SAFETY: plain object creation; one list, used once, on a compute queue.
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        })?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetComputeRootSignature(&root);
+        list.SetComputeRootDescriptorTable(0, table);
+        list.SetPipelineState(&pipeline);
+        list.Dispatch(1, 1, 1);
+        // (The sums are unordered-access memory: the copy may read them only after a
+        // transition, or the debug layer — or the card — reads what was there before.)
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(write.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        }]);
+        list.CopyBufferRegion(&back, 0, &write, 0, sums_bytes);
+        list.Close()?;
+        let generic: ID3D12CommandList = list.cast()?;
+        queue.ExecuteCommandLists(&[Some(generic)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        queue.Signal(&fence, 1)?;
+        fence.SetEventOnCompletion(1, event)?;
+        let waited = WaitForSingleObject(event, INFINITE);
+        let _ = CloseHandle(event);
+        if waited != windows::Win32::Foundation::WAIT_EVENT(0) {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut at))?;
+        let mut sums = vec![0u32; SUM_LANES];
+        std::ptr::copy_nonoverlapping(at as *const u32, sums.as_mut_ptr(), SUM_LANES);
+        back.Unmap(0, None);
+        Ok(sums)
+    }
+}
+
+/// One device test at a time: each makes its own device and heaps, and in parallel they
+/// take each other down (see docs/victory2/state.md). At the crate root because more than
+/// one test module touches the device.
+#[cfg(test)]
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold this for the length of a test that touches the device.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
-    /// One device test at a time: each makes its own device and heaps, and in parallel
-    /// they take each other down (see docs/victory2/state.md).
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::serial;
 
-    /// Hold this for the length of a test that touches the device.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    #[test]
+    fn a_srv_uav_root_signature_is_made() {
+        let _serial = serial();
+        let device = super::device().expect("a device");
+        super::srv_uav_root_signature(&device).expect("a signature with two ranges");
     }
 
     #[test]
@@ -424,14 +665,37 @@ void cs(uint id : SV_DispatchThreadID) {
     }
 
     #[test]
+    fn the_card_reads_the_bytes_the_cpu_wrote() {
+        // (256 words written on the CPU; 64 lanes each add four of them, and each lane's
+        // own answer is compared. A kernel that read nothing, read the wrong lane, or let
+        // two lanes write one slot cannot pass all 64.)
+        let mut source = [0u32; super::SUM_LANES * 4];
+        for (i, word) in source.iter_mut().enumerate() {
+            *word = (i as u32 + 1) * 3;
+        }
+        let _serial = serial();
+        let sums = super::computed_sums(&source).expect("the card's own sums");
+        assert_eq!(sums.len(), super::SUM_LANES, "one sum a lane");
+        for lane in 0..super::SUM_LANES {
+            let want = source[lane]
+                + source[lane + super::SUM_LANES]
+                + source[lane + 2 * super::SUM_LANES]
+                + source[lane + 3 * super::SUM_LANES];
+            assert_eq!(sums[lane], want, "lane {lane} read its own four words");
+        }
+    }
+
+    #[test]
     fn the_bytes_of_the_title_go_to_the_card_and_come_back() {
         let written = [7u8, 11, 13, 17, 19, 23, 29, 31];
+        let _serial = serial();
         let back = super::round_trip(&written).expect("a round trip");
         assert_eq!(back, written, "the card must see the title's own bytes");
     }
 
     #[test]
     fn a_device_can_be_made_and_answers() {
+        let _serial = serial();
         let device = match super::device() {
             Ok(device) => device,
             Err(error) => panic!("no device: {error}"),

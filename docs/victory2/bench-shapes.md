@@ -135,3 +135,90 @@ D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &parameter, NumStatic
 The union field in `windows` 0.62 is `Anonymous`, holding `D3D12_ROOT_PARAMETER_0`. Serialised
 through `D3D12SerializeRootSignature` and made with `CreateRootSignature(0, bytes)`; verified
 on the machine (`a_table_root_signature_is_made`).
+
+## A table of two ranges: a raw SRV at `t0` and a raw UAV at `u0`
+
+Verified on the machine: `a_srv_uav_root_signature_is_made` and
+`the_card_reads_the_bytes_the_cpu_wrote` in `crates/victory2-dev`. This is the shape the
+reading kernel needs, because `windows` 0.62 has no
+`SetComputeRootUnorderedAccessResourceView` and both bindings therefore go through one table.
+
+```
+let ranges = [
+    D3D12_DESCRIPTOR_RANGE { RangeType: SRV, NumDescriptors: 1, BaseShaderRegister: 0,
+                             RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+    D3D12_DESCRIPTOR_RANGE { RangeType: UAV, NumDescriptors: 1, BaseShaderRegister: 0,
+                             RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 1 },
+];
+D3D12_ROOT_PARAMETER { ParameterType: DESCRIPTOR_TABLE,
+    Anonymous: D3D12_ROOT_PARAMETER_0 {
+        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+            NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+    ShaderVisibility: ALL }
+```
+
+The one-range version passed `&range`; with an array it is `ranges.as_ptr()`. The two
+`OffsetInDescriptorsFromTableStart` values are what bind `t0` and `u0` — the view creation
+order does not, the slot each view is written to does.
+
+## The heap, the two handles, and the two raw views
+
+- `CreateDescriptorHeap` is generic over its return type, so the call needs an annotation:
+  `let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC
+  { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, Flags:
+  D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })? };`
+- `D3D12_CPU_DESCRIPTOR_HANDLE { ptr: usize }`, `D3D12_GPU_DESCRIPTOR_HANDLE { ptr: u64 }`. The
+  second slot is the first plus `device.GetDescriptorHandleIncrementSize(...)`, a run-time
+  value — never `sizeof` of the handle type.
+- `CreateShaderResourceView(resource, pdesc, at)` takes `Option<*const D3D12_SHADER_RESOURCE_VIEW_DESC>`
+  in this version: pass `Some(&desc as *const _)`, not `Some(&desc)`. The same for
+  `CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc as *const _), at)`.
+- A buffer the shader **writes** must be created with `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`;
+  a raw SRV needs no flag. Measured: made without the flag, the dispatch does not merely read
+  wrong — the device is removed and `computed_sums` comes back with `0x887A0005`
+  (`DXGI_ERROR_DEVICE_REMOVED`). (`victory2-dev` has `buffer_with` for this.)
+
+The two raw descriptions, as this machine accepted them (`words` is the buffer's size in
+32-bit words; `64` is this kernel's `SUM_LANES`):
+
+```
+let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    Format: DXGI_FORMAT_R32_TYPELESS,
+    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,   // required
+    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: words,
+                                   StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } } };
+let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    Format: DXGI_FORMAT_R32_TYPELESS,
+    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+        Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 64, StructureByteStride: 0,
+                                   CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } } };
+```
+
+`D3D12_BUFFER_UAV` has `CounterOffsetInBytes` and the SRV does not; `NumElements` counts
+32-bit words, so a 1024-byte buffer is `256`. Both `FirstElement` fields are in words.
+
+## Dispatch, one barrier, and the way back
+
+- The queue, allocator and list are `D3D12_COMMAND_LIST_TYPE_COMPUTE`; `Dispatch(1, 1, 1)` runs
+  one group of `[numthreads(64, 1, 1)]`. `SetDescriptorHeaps` takes
+  `&[Option<ID3D12DescriptorHeap>]` — `&[Some(heap.clone())]`.
+- The order on the list that works: `SetDescriptorHeaps`, `SetComputeRootSignature`,
+  `SetComputeRootDescriptorTable(0, gpu)`, `SetPipelineState`, `Dispatch`.
+- The UAV buffer is made in a default heap already in
+  `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`. A copy may not read it in that state, so the
+  working shape inserts one transition barrier to `D3D12_RESOURCE_STATE_COPY_SOURCE` before
+  `CopyBufferRegion`. This one is written from the API's contract, not from an observed
+  failure: the debug layer is not enabled here, and a missing barrier on a small buffer is
+  silent. The union field carries `ManuallyDrop` in this version —
+  `D3D12_RESOURCE_BARRIER_0 { Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER
+  { pResource: ManuallyDrop::new(Some(buffer.clone())), Subresource:
+  D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, StateBefore, StateAfter }) }`.
+- Reading back is `round_trip`'s own shape: a `READBACK` buffer created in `COPY_DEST`,
+  `CopyBufferRegion`, fence + event, `Map(0, None, Some(&mut at))`, then copy out of `at`.
+
+The test that proves it reads **the shader's** answer, not the CPU's bytes, was falsified once
+on purpose: adding `+ 1` inside the kernel made it fail with `lane 0 ... left: 1165 right: 1164`.
+
