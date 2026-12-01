@@ -21,6 +21,13 @@
 //! with the halves on different threads — the title hands a frame over, and *our* thread
 //! records S1's prelude ([`prelude::Prelude`]) and reaps. `tests/end_to_end.rs` prints the
 //! two threads' clocks side by side.
+//!
+//! [`carry`] is the same rule for the one thing an upload must do through the CPU as well:
+//! S1's memcpy. It is device-free on purpose — the ranges are raw addresses and a byte
+//! count, so no device object crosses a thread — and it is what the first layer's upload is
+//! pointed at (`VICTORY2_LANE=1`, `crates/victory-gpu/src/host/send.rs`).
+
+pub mod carry;
 
 #[cfg(feature = "device")]
 pub mod d3d12;

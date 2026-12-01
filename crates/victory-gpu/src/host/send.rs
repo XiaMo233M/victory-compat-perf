@@ -18,13 +18,101 @@
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
+//!
+//! ## The bytes move on a lane's thread (`VICTORY2_LANE=1`, off by default)
+//!
+//! Taking the bytes out of the CPU sides is a memcpy of the whole frame — 42 MB over 24
+//! submissions, 121 µs each and 2.9 ms a frame, all of it on the submitting thread — and it
+//! is the one part of this stage that is not accounting. `victory2_lane::carry` is S2's rule
+//! for it: the ranges are handed over (raw addresses and a length, no device object), our own
+//! thread moves them while the title records the list and the compare, and the title waits
+//! for them only where it must, just before the list that copies them goes to the queue.
+//!
+//! Off is what this file did before: the copy runs here, in `take`, and the list goes to the
+//! queue where it always did (`super::Host::card_before`). What the switch does **not** move
+//! is the list's recording: a command list's recording is driver work on the thread that owns
+//! the allocator, the list must be executed on the frame's queue just before the frame's own
+//! lists, and after the dirty ranges are known the title has the compare's plan to make
+//! anyway — so recording it elsewhere would be the same wait with a hand-over added.
 
 use super::*;
 use crate::shadow::Shadow;
+#[cfg(feature = "diagnostics")]
+use victory2_lane::carry::Stats;
+use victory2_lane::carry::{Carrier, Ticket};
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether the bytes are carried by a thread of the lane's (`VICTORY2_LANE=1`;
+/// unset or `0`: the submitting thread copies them, as before).
+pub(crate) fn lane_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lane_from(std::env::var_os("VICTORY2_LANE").as_deref()))
+}
+
+/// [`lane_on`], for a value a test gives: unset is off, and so is `0` — the
+/// same rule as every other switch (`crate::switch::on`).
+fn lane_from(setting: Option<&std::ffi::OsStr>) -> bool {
+    crate::switch::value_is_on(setting)
+}
+
+/// The lane, made at its first ask; `None` when the switch is off or its
+/// thread cannot be made (and then the copy stays here, which is correct).
+fn lane() -> Option<&'static Carrier> {
+    static LANE: OnceLock<Option<Carrier>> = OnceLock::new();
+    LANE.get_or_init(|| {
+        if !lane_on() {
+            return None;
+        }
+        match Carrier::spawn("victory2-carry", 1, |name| crate::cores::keep_helper_on_fast_cores(name)) {
+            Some(lane) => {
+                tracing::info!(
+                    "the upload's bytes are carried by a thread of the lane's (VICTORY2_LANE=1): the title hands the \
+                     ranges over and waits only where the list that copies them goes to the queue"
+                );
+                Some(lane)
+            }
+            None => {
+                tracing::warn!("no thread for the lane: the upload's bytes are copied on the submitting thread");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// What the lane carried since the last ask, for the copies line.
+#[cfg(feature = "diagnostics")]
+pub(super) fn lane_stats() -> Option<Stats> {
+    lane().map(Carrier::take_stats)
+}
+
+/// Whether this build's copies line reads the lane's counters (which it does
+/// only when the switch is on).
+#[cfg(feature = "diagnostics")]
+pub(super) fn lane_is_on() -> bool {
+    lane().is_some()
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::lane_from;
+    use std::ffi::OsStr;
+
+    /// The switch is off unless it is set to something but `0`: the default
+    /// binary copies the bytes where it always did.
+    #[test]
+    fn the_lane_is_off_unless_the_switch_says_otherwise() {
+        assert!(!lane_from(None), "unset is off");
+        assert!(!lane_from(Some(OsStr::new("0"))));
+        assert!(lane_from(Some(OsStr::new("1"))));
+        // (As every other switch in this layer: anything but `0` keeps its old
+        // meaning, which for a switch that did not exist before is on.)
+        assert!(lane_from(Some(OsStr::new("true"))));
+    }
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -230,6 +318,9 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    /// The frame the lane is moving those bytes in, when it is the lane's to
+    /// move (`VICTORY2_LANE=1`). `None` is the copy already done here.
+    carried: Option<Ticket>,
 }
 
 /// Runs whose pairs are one piece of work.
@@ -273,6 +364,23 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
+    // The whole-word runs: the lane's to move, or this thread's. Handed over
+    // here, before the pairs are built, so that everything the title still has
+    // to do in this submission — the pairs, the list's recording, the
+    // compare's plan and its recording — is time the copy has to finish in.
+    let (carried, here) = match lane() {
+        Some(lane) => {
+            // SAFETY: the sources are the copies' CPU sides, which no thread
+            // writes in these ranges until the submission has taken them (the
+            // refreshes of a later submission are not made yet, and
+            // `card_before` turns the frame in before it lets go of anything
+            // else); the destinations are this submission's own memory, which
+            // nothing reads on the CPU side and which the card reads only
+            // after the list that copies it has gone to the queue.
+            (Some(unsafe { lane.hand_over(moves) }), None)
+        }
+        None => (None, Some(moves)),
+    };
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
@@ -291,13 +399,16 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(copies.iter().flat_map(|c| c.runs.iter()).map(|r| r.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add(copies.iter().map(|c| c.runs.len() as u64).sum(), Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if let Some(moves) = here {
+        crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     // (What the taking costs and what it is made of: whole-word runs memcpy'd against the pairs
-    // built one word at a time.)
+    // built one word at a time. With the lane the runs are not in that time — they are the
+    // lane's, and what the title paid for them is the wait `Own::wait` reports.)
     #[cfg(feature = "diagnostics")]
     {
         static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -311,10 +422,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             );
         }
     }
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, carried })
 }
 
 impl Own {
+    /// Whether the lane is moving this submission's bytes: what `card_before`
+    /// asks before it puts the list's execution where the lane's wait can be.
+    pub(super) fn carried(&self) -> bool {
+        self.carried.is_some()
+    }
+
+    /// The bytes the list will copy must be in place before that list goes to
+    /// the queue: this is where the title pays what its own work between the
+    /// hand-over and here did not hide. Idempotent (the ticket is taken once).
+    pub(super) fn wait(&mut self) {
+        let Some(ticket) = self.carried.take() else {
+            return;
+        };
+        if let Some(lane) = lane() {
+            lane.turn_in(ticket);
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.

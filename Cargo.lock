@@ -680,6 +680,7 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "victory2-lane",
  "victory2-oracle",
  "victory2-s1",
  "windows",

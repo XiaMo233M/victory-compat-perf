@@ -22,13 +22,17 @@
     /// All of `card_before`, from its first line to the plan it returns: what the blocks
     /// between them add up to is the part they do not cover.
     pub(super) const TOTAL: usize = 9;
+    /// The upload list's deferred execution and the lane's wait before it
+    /// (`VICTORY2_LANE=1`): the time the title still pays for the bytes the lane moved.
+    /// Zero without the lane, where that list goes to the queue inside [`THE_LIST`].
+    pub(super) const UPLOAD: usize = 10;
 
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
 
     /// Nanoseconds a submission in each block; the line's submissions. (A window is 119
     /// submissions' blocks and one start.)
-    static NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -143,7 +147,12 @@
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
         let frame = crate::frame::current();
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
-        let ns: [u64; 10] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let ns: [u64; 11] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        // What the lane carried in this window (`VICTORY2_LANE=1`), and what the title paid
+        // for it: the hand-overs it made, the bytes, the waits — and of those waits, the
+        // ones that were a hand-over finding the window full, which is the only wait the
+        // lane's own shape can add.
+        let lane = super::send::lane_stats();
         let each = |n: u64| n as f64 / submissions as f64;
         let us = |nanos: u64| each(nanos) / 1e3;
         // (At the submissions a frame has: what the blocks come to a frame,
@@ -158,11 +167,13 @@
             copies_taken_us = us(ns[TAKEN]),
             copies_the_list_us = us(ns[THE_LIST]),
             copies_compare_us = us(ns[COMPARE]),
+            copies_upload_us = us(ns[UPLOAD]),
             copies_what_changed_ms_frame = ms_frame(ns[WHAT_CHANGED]),
             copies_whole_ms_frame = ms_frame(ns[WHOLE_BUFFERS]),
             copies_taken_ms_frame = ms_frame(ns[TAKEN]),
             copies_the_list_ms_frame = ms_frame(ns[THE_LIST]),
             copies_compare_ms_frame = ms_frame(ns[COMPARE]),
+            copies_upload_ms_frame = ms_frame(ns[UPLOAD]),
             copies_picked_us = us(ns[PICKED]),
             copies_declared_us = us(ns[DECLARED]),
             copies_placed_us = us(ns[PLACED]),
@@ -173,6 +184,18 @@
             copies_pre_ms_frame = ms_frame(ns[PRE]),
             copies_total_us = us(ns[TOTAL]),
             copies_total_ms_frame = ms_frame(ns[TOTAL]),
+            // (The lane: whether it is on, and what it did in this window. `waited_*` is the
+            // title's own clock — a turn-in that had to wait, and a hand-over that found the
+            // window full; `full_waits` should be 0, since the title turns one frame in
+            // before it hands the next over.)
+            copies_lane_on = u8::from(super::send::lane_is_on()),
+            copies_lane_handed_over = lane.map_or(0, |l| l.handed_over),
+            copies_lane_turned_in = lane.map_or(0, |l| l.turned_in),
+            copies_lane_carried = lane.map_or(0, |l| l.carried),
+            copies_lane_bytes = lane.map_or(0, |l| l.bytes),
+            copies_lane_waits = lane.map_or(0, |l| l.waited_times),
+            copies_lane_wait_us = lane.map_or(0.0, |l| each(l.waited_us)),
+            copies_lane_full_waits = lane.map_or(0, |l| l.full_waits),
             // (Not of this stage: what one title copy into a copy in the
             // card's memory costs it, `shadow::send_copied` walking every
             // copy there is — 0.04 ms a call on 3,442 copies.)
@@ -195,7 +218,8 @@
             copies_heaps_waits = count(&HEAPS[0]),
             copies_heaps_wait_us = us(HEAPS[1].swap(0, Relaxed)),
             "copies in the card's memory: microseconds a submission and milliseconds a frame in its \
-             blocks (what changed, the before buffers, taken, the list, compare, and the stage's picked, \
-             declared and placed), and what the blocks worked on in a submission (one line per 120 submissions)"
+             blocks (what changed, the before buffers, taken, the list, compare, upload — the last one the \
+             lane's wait, `VICTORY2_LANE` — and the stage's picked, declared and placed), and what the blocks \
+             worked on in a submission (one line per 120 submissions)"
         );
     }

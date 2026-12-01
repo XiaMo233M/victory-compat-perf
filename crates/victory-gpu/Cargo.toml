@@ -35,6 +35,11 @@ workspace = true
 
 [target.'cfg(windows)'.dependencies]
 victory2-s1 = { path = "../victory2-s1", optional = true }
+# The lane that carries the upload's bytes off the submitting thread
+# (`VICTORY2_LANE=1`, off by default; `docs/victory2/state.md`). Its
+# device-free half only: the `device` feature stays off, so the binary gets the
+# window and the service thread, not a second D3D12 backend.
+victory2-lane = { path = "../victory2-lane" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

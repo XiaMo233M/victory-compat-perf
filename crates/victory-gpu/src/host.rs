@@ -5662,13 +5662,28 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         #[cfg(feature = "diagnostics")]
         let taking_at = std::time::Instant::now();
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let mut own = if send::own() { send::take(self, &dirty) } else { None };
         #[cfg(feature = "diagnostics")]
         {
             copies_work::block(copies_work::TAKEN, taking_at);
             copies_work::own(own.is_some());
         }
         taking.end();
+        // With the lane carrying this submission's bytes (`VICTORY2_LANE=1`),
+        // the list that copies them is recorded here and handed to the queue at
+        // the end of this function: the compare's plan and its recording are
+        // work the title has to do anyway, and the copy has that long to
+        // finish. Without the lane (the default) nothing of this is here, and
+        // the list goes to the queue exactly where it did.
+        //
+        // Not with the relay: there the order of the queue is held from the
+        // numbering below until what was taken is on it (`QUEUE_ORDER`), and a
+        // list that goes to the queue after that lock has been dropped would
+        // escape the order the relay numbers its submissions by. The relay
+        // takes the wait off this thread already; this list's place stays as
+        // it was there.
+        let deferring = own.as_ref().is_some_and(send::Own::carried) && !relay();
+        let mut upload: Option<ID3D12CommandList> = None;
         if !dirty.is_empty() {
             #[cfg(feature = "diagnostics")]
             let listing_at = std::time::Instant::now();
@@ -5681,7 +5696,7 @@ impl Host {
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     if upcheck::on() {
@@ -5767,12 +5782,31 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
+                    let sent: ID3D12CommandList = list.cast()?;
+                    // (With the lane the list is kept and goes to the queue
+                    // below, once the compare has been recorded: nothing the
+                    // card does between here and there may read the bytes it
+                    // copies, and by then the lane has had the longest run the
+                    // title's own work allows. Otherwise it goes now, and the
+                    // lane's wait — if it moved these bytes at all — comes
+                    // first, because the card reads them the moment this list
+                    // runs.)
+                    if !deferring {
+                        if let Some(own) = own.as_mut() {
+                            own.wait();
+                        }
+                        self.queue.ExecuteCommandLists(&[Some(sent.clone())]);
+                    }
+                    Ok(sent)
                 })()
             };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            match recorded {
+                Ok(sent) => {
+                    if deferring {
+                        upload = Some(sent);
+                    }
+                }
+                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
             used.push((false, sync));
             #[cfg(feature = "diagnostics")]
@@ -5786,7 +5820,10 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            sends: own.map(send::Own::memory),
+            // (The memory the sends came from: given back when the plan's
+            // submission has run, which is after this submission's bytes are
+            // in place — so the lane's frame is turned in first, below.)
+            sends: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5901,6 +5938,26 @@ impl Host {
                 usize::from(plan.check.is_some()),
             );
         }
+        // The list that copies this submission's bytes to the card, held back
+        // above so that the lane's copy of them had the compare's plan and its
+        // recording to hide behind (`VICTORY2_LANE=1`). The bytes must be in
+        // place before the card is given the list, and what is left of that
+        // wait is what the title still pays for them: it is counted here, and
+        // in the copies line's `copies_upload_*`.
+        #[cfg(feature = "diagnostics")]
+        let upload_at = std::time::Instant::now();
+        if let Some(sent) = upload {
+            if let Some(own) = own.as_mut() {
+                own.wait();
+            }
+            // SAFETY: a closed list of ours, whose last run finished; the
+            // queue is ours, and this is ahead of the submission's own lists
+            // (`lists` below is submitted by the caller, after this returns).
+            unsafe { self.queue.ExecuteCommandLists(&[Some(sent)]) };
+        }
+        plan.sends = own.map(send::Own::memory);
+        #[cfg(feature = "diagnostics")]
+        copies_work::block(copies_work::UPLOAD, upload_at);
         work.out += 1;
         #[cfg(feature = "diagnostics")]
         copies_work::block(copies_work::TOTAL, total_at);
