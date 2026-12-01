@@ -751,6 +751,13 @@ name = "victory2-desc"
 version = "0.1.0"
 
 [[package]]
+name = "victory2-dev"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "victory2-lane"
 version = "0.1.0"
 
