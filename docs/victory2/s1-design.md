@@ -238,6 +238,85 @@ pages). So on this run the join is worth **at most ≈0.4 ms a frame, not the 0.
 estimated**: the per-range asks are already close to the one-ask price at these ranges, which are
 5.6 MB each, not the 8 MiB `AHEAD_GAP` cap. §8 item 2 carries the correction.
 
+**Measured: the join, one binary, three runs.** `VICTORY2_S1_JOIN=1` was built to answer one
+question — whether asking once a reservation beats asking once a range — and t62 answered it on the
+title. One binary throughout (`E:\vt\t62\victory.exe`, sha256 `fa96b92e6fda59a6…c1b8aed`, built
+`cargo build --profile diag -p victory --features diagnostics` from `da4c6a6` plus this
+section's two reporting fixes), one 220 s scene window with the same key script
+(`VICTORY2_S1_WATCH=1`, `VICTORY2_S1_CPU=1`, `VICTORY2_S1_SLOW_US=1000`,
+`VICTORY_KEYS=22:Enter,34:Enter,46:Enter,62:Enter,82:Enter`), three runs: the join off, the join on
+at its 64 MiB cap, and the join on with the cap raised to 4,096 MiB so that the big reservations
+are joined at all. The heavy stretch is the windows whose ranges cover 1,000 MB a frame or more
+(153, 151 and 153 windows of 201, 199 and 201); the layer's own asking line is the same in all
+three (323, 316 and 309 askings over 1,791, 1,760 and 1,735 MB), so the scene window matches.
+
+| per frame, all threads | join off | join on, 64 MiB cap | join on, 4,096 MiB cap |
+|---|---|---|---|
+| kernel asks | **597** (p95 664) | 474 (510) | **159** (206) |
+| ranges answered from a joined ask | — | 8 | 311 |
+| ranges asked apart (no reservation, two, or above the cap) | — | 459 (97%) | 150 |
+| MB the ranges cover | 2,323 | 2,296 | 2,291 |
+| MB a joined ask walked | — | 8 | 314 |
+| peek cost, the kernel's time | **2.90 ms** (p95 3.50) | 2.70 ms (3.40) | 1.40 ms (3.00) |
+| µs a peek | 5.00 (p95 5.70) | 5.70 (6.80) | 8.70 (17.90) |
+| the layer's own ask, same windows | 323 askings, 2.60 ms | 316, 2.70 ms | 309, 3.20 ms |
+| pages S1 named / the layer named (4 KiB) | 7,757 / 7,877 | 7,545 / 7,773 | **16,680 / 7,872** |
+| peeks that disagreed (DISAGREED) | 9 windows of 153, ≤1 a frame | 13 of 151, ≤1 a frame | **124 a frame** |
+| pages only S1 named (ONLY_S1) | **0** | **6, in 1 window of 151** | **12,190 a frame, every window** |
+| pages only the layer named (ONLY_LAYER) | 49 | 62 | **3,096 a frame** |
+| age of a joined answer when a range is served from it | — | 467 ms | 499 ms |
+| peeks over 1 ms | 14 | 34 | 374 |
+
+Three readings decide it, in this order.
+
+**At its own cap the join barely engages.** 97% of the ranges fall in reservations above 64 MiB, so
+459 of 474 asks a frame are still asked a range and the join answers 8 of them, walking 8 MB of the
+2,296 MB the ranges cover. The 0.2 ms between 2.90 and 2.70 ms is not the join: two runs of the
+same shape differ by more than that, because the scene varies frame to frame (the 17-64 KiB bucket
+alone moved from 233 to 133 asks a frame between these runs). What the join can save here is
+bounded by the 8 ranges it answers instead of asking: at the 1.3-1.6 µs an ask those sub-MiB ranges
+cost, that is ≈12 µs a frame — 0.4% of the 2.9 ms — and the 5 joined asks that replace them are not
+free either.
+
+**Widening the cap so the join engages breaks the page set.** At 4,096 MiB the same binary walks
+314 MB a frame instead of 2,291 and the kernel's time falls to 1.40 ms — but it names 12,190 pages
+of 4 KiB a frame that the layer did not, and **misses 3,096 a frame that the layer did**. The first
+is wasted copying; the second is a byte the title wrote that S1 would not send, which is the one
+failure §5 forbids. The cause is the answer's age: the joined answer is kept until the frame line,
+so a range served from it is answered from an ask 499 ms old, and the layer has reset those pages
+several times since. The default-cap run is not clean either — 6 pages only S1 named, in one window
+of 151 — which is the same defect at a smaller scale, and it is why the bottom line "ONLY_S1 must
+be 0" **is not met by this implementation**.
+
+**A join cannot walk less than the ranges it replaces, and here it walks more.** A range is part of
+the reservation it is asked in, so an ask a reservation over one frame's ranges walks at least the
+bytes those ranges cover and at most the bytes of every reservation they fall in. The census prints
+both figures: 2,275 MB and 3,458 MB a frame, over 118 reservations and 10 frames a window
+(`E:\vt\t62\a-off.err`). A per-frame join therefore walks **between +0% and +52%** of what the
+per-range asks walk now — not a saving, only the same walk redistributed. What makes the middle
+column's 8 MB and the third column's 314 MB small is not the join: it is that the implementation
+keeps the answer for a whole window and so asks once a second instead of once a frame, and that is
+exactly where the 467 ms age comes from. It is not a shape the design allows (this section's "one
+ask a frame", §4.3's ordering).
+
+**So: not worth it.** At the cap where it keeps the page set the join answers 8 ranges a frame, ≈12 µs
+of a 11.4 ms stage, and the version that would save real time stops being the layer's page set. It
+cannot do better than 0 in principle either: a join a frame walks at least the bytes its ranges
+cover, so there is no saving to find there, only a redistribution of the same walk. The direction
+that pays is the other one: **ask less, not ask merged.** 142 of the ≈520 asks a frame the price
+line accounts for are ranges of 1 MiB and over, and they carry 2,225 µs of the 2,728 µs — **82% of
+the peek time** — while the 376 asks under 1 MiB carry 503 µs, 18% (`E:\vt\t62\a-off.err`: 88.1
+asks × 7.21 µs at 1-8 MiB, 44.0 × 22.36 at 8-64 MiB, 9.4 × 64.44 above 64 MiB against 233.3 × 1.25,
+65.5 × 1.31 and 77.7 × 1.62 below; the line's median window is 597 asks and 2.90 ms, the buckets
+are means over windows). Cutting the big asks — asking only the ranges this frame reads, and
+leaving a range alone when the title has not written to it — removes time in proportion to the
+bytes it stops walking. Merging them cannot, because the merged walk is a superset of the split one.
+
+Two reporting bugs these runs found in `s1watch`, both fixed with them: the line priced a peek as
+`per_frame_ns / window_total_asks`, the true price divided by the window's frame count (it read
+0.60 µs where a peek cost 5.00 µs), and the census divided a window's *set* of reservations by the
+frame count, which made a join read 82% cheaper where the honest bound is up to 52% dearer.
+
 ### 2.2 Granularity: 4 KiB copies, 64 KiB accounting, 1 MiB as a hint only
 
 The kernel answers in 4 KiB. The question is the unit we **copy** and the unit we **count**.
@@ -712,6 +791,10 @@ of ~1.08 ms). Both are right; they are different copies.
 | a heavy run's ask line: 315 askings over 1,704 MB, 3.70 ms a frame, 7,123 pages named, 248 refused (0.50 µs each) | `E:\vt\t59-watch.err`, §2.1, §8 item 2 |
 | S1's own watch asked over the layer's same ranges in the game: 7,153 pages of 4 KiB a frame (27.9 MiB) against the layer's 7,408, 262 of 584 peeks refused with `ERROR_INVALID_PARAMETER` (the layer's own 262 too), 0.07% of peeks disagreeing | `E:\vt\t58-s1-heavy.err`, `crates/victory-gpu/src/s1watch.rs` (§2.1) |
 | the peek costs 2.97 ms a frame (584 peeks, 5.3 µs each) against the layer's 2.70 ms for its 322 askings over 1,795 MB | `E:\vt\t58-s1-heavy.err`, §2.1, §8 item 2 |
+| the join, one binary, three runs: 597 asks / 2.90 ms a frame with it off, 474 / 2.70 at the 64 MiB cap, 159 / 1.40 at 4,096 MiB; 97% of the ranges fall in reservations above 64 MiB; ONLY_S1 0 pages / 6 pages / 12,190 a frame | `E:\vt\t62\a-off.err`, `b-on.err`, `c-wide.err`, §2.1 |
+| a join a frame walks between the 2,275 MB the ranges cover and the 3,458 MB of the 118 reservations they fall in — +0% to +52%, never less | `E:\vt\t62\a-off.err`, §2.1 |
+| 142 asks of 1 MiB and over carry 2,225 µs of the 2,728 µs a frame the price line accounts for (82%); the 376 under 1 MiB carry 503 µs (18%) | `E:\vt\t62\a-off.err`, §2.1 |
+| the tail over 1 ms: 14 peeks in 222 s, none a reservation's first ask, in every range-size bucket, and in all 14 the thread's own CPU read exactly 0.0 µs against 1.1-13.0 ms of wall | `E:\vt\t62\a-off.err` (`VICTORY2_S1_CPU=1`, `SLOW_US=1000`), §8 item 2 |
 | a heavy frame's kernel pages are 29.2 MB against 13.3 MB changed: 2.2× median, 1.87× summed; the layer's own counter 4.14–4.40×, 90.2% of it the 64 KiB fallback | `E:\vt\t59-watch.err`, §2.4 |
 | the working set is 24 GB because of duplication | `state.md:55-64` |
 
@@ -742,7 +825,32 @@ of ~1.08 ms). Both are right; they are different copies.
    and the two asked about the same pages. That also corrects the join's worth: **at most ≈0.4 ms
    a frame here, not the 0.8–1.4 ms §2.1 first estimated**, because the measured per-range sum
    (2.70 ms) is already at the low end of the one-ask estimate (2.3–2.9 ms) — the ranges are
-   5.6 MB each, not the 8 MiB `AHEAD_GAP` cap, so each ask's walk is small already.
+   5.6 MB each, not the 8 MiB `AHEAD_GAP` cap, so each ask's walk is small already. **And measured
+   against itself** (`E:\vt\t62\`, §2.1): the join saves 0.2 ms of 2.90 (indistinguishable from
+   run-to-run noise) at the cap where it keeps the page set, and costs the page set where it does
+   not — so the estimate above is itself too generous. A per-frame join walks at least the bytes its
+   ranges cover (2,275 MB against the 3,458 MB of the reservations they fall in, §2.1), so its
+   saving is at most zero; at the cap where it keeps the page set it measured ≈12 µs a frame. The
+   join is not the shape to build; asking fewer ranges is (§2.1).
+
+   **The tail, explained.** The 13.7 ms outlier is not the kernel walking a range. Run A logged 14
+   peeks over `VICTORY2_S1_SLOW_US=1000` in 222 s — about 1 in 65,000, since the heavy windows hold
+   ≈900,000 (597 a frame, 10 frames a window, 153 windows). None is a reservation's first ask (13
+   of the 14 are a later ask about one already asked this window), and they fall in **every**
+   range-size bucket — 3 at 64 KiB or less, 2 at 65 KiB-1 MiB, 4 at 1-8 MiB, 2 at 8-64 MiB, 3 above
+   64 MiB — so neither the range's size nor a first-touch setup predicts them. What they share is
+   that the thread was not running: with `VICTORY2_S1_CPU=1` reading `GetThreadTimes` around each
+   ask, **all 14 spent under a tenth of their wall time on the thread's own CPU, and all 14 read
+   exactly 0.0 µs of CPU against 1.1-13.0 ms of wall**. The largest is 13,005 µs of wall and 0.0 µs
+   of CPU; the earlier run of the same shape hit 21,834 µs, and the second and third runs 9,770 and
+   18,264 µs, so the shape repeats run to run and is not a one-off. So the sample is a stall — a
+   descheduled or blocked thread — and not the kernel charging 13 ms for a walk; that is also why
+   the per-peek p95 (5.7 µs) and the per-frame p95 (3.5 ms) look nothing like it. The one tail that
+   *is* work is the wide join's own ask: 374 peeks over 1 ms there, 1,671 µs of the 4,020 µs a peek
+   on the thread's own CPU, walked over whole reservations of 1-2 GB. **Still open**: whether the
+   stall is the scheduler or a wait inside the kernel cannot be told from `GetThreadTimes` alone —
+   the next step is a thread-priority and `WaitReason` sample (or an ETW context-switch trace) taken
+   over the same window, which is a device-side question, not an S1 one.
 3. **The recording cost per `CopyBufferRegion`** and per barrier array: not separately
    measured; the four timers of §6.4 are built for it.
 4. **The copy into video memory under load**: `bandwidth.md:79-84` is an idle queue;

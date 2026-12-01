@@ -25,8 +25,11 @@
 //! reservation, its pages and — when the switch is on — how much of the wall
 //! time the thread itself was running. The bookkeeping this module adds
 //! (the answer buffer, the absolute addresses, the comparison, finding the
-//! reservation) is counted apart from the kernel's time, so the overhead the
-//! switch costs is an account and not an estimate.
+//! reservation, slicing a joined answer down to the range that asked for it)
+//! is counted apart from the kernel's time, so the overhead the switch costs
+//! is an account and not an estimate. Slicing is what a joined ask pays in
+//! place of an ask a range, so the two shapes' totals are comparable only
+//! with it counted.
 //!
 //! `VICTORY2_S1_JOIN=1` asks **once per reservation** instead of once per
 //! range: the ranges of one [`Watch`] reservation are answered from one ask,
@@ -144,13 +147,16 @@ fn tally(what: usize, n: u64) {
 /// The bookkeeping's own nanoseconds, apart from the kernel's: 0 growing the
 /// answer buffer to the range's size, 1 turning the kernel's addresses into
 /// absolute page addresses, 2 comparing the two answers, 3 finding the
-/// reservation a range is in (`VirtualQuery`), 4 reading the thread's CPU.
+/// reservation a range is in (`VirtualQuery`), 4 reading the thread's CPU,
+/// 5 slicing a joined answer down to the range that asked for it (which is
+/// what a joined ask pays instead of an ask a range).
 const SETUP: usize = 0;
 const CONVERT: usize = 1;
 const COMPARE: usize = 2;
 const FINDING: usize = 3;
 const CPU: usize = 4;
-static BOOK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SERVE: usize = 5;
+static BOOK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The range-price buckets, in KiB: 1-16, 17-64, 65-256, 257-1,024, 1,025-8,192, 8,193-65,536,
 /// and above. Each holds the asks in it, their nanoseconds, and the pages they named.
@@ -469,12 +475,15 @@ fn serve(entry: &Joined, first: usize, last: usize) -> Option<Peek> {
             tally(SERVED, 1);
             tally(LAG_NS, ns_since(entry.taken));
             tally(KIB, ((last - first) * (PAGE >> 10)) as u64);
+            let began = Instant::now();
             let (lo, hi) = (first * PAGE, last * PAGE);
             let i = at.partition_point(|&x| x < lo);
             let j = at.partition_point(|&x| x < hi);
             let inside = &at[i..j];
             tally(S1_PAGES, inside.len() as u64);
-            Some(Peek { at: inside.to_vec() })
+            let served = Peek { at: inside.to_vec() };
+            BOOK[SERVE].fetch_add(ns_since(began), Ordering::Relaxed);
+            Some(served)
         }
     }
 }
@@ -643,7 +652,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         return None;
     }
     let (book, sizes, first, warm) = (
-        [0, 1, 2, 3, 4].map(|i| BOOK[i].swap(0, Ordering::Relaxed) as f64),
+        [0, 1, 2, 3, 4, 5].map(|i| BOOK[i].swap(0, Ordering::Relaxed) as f64),
         [0, 1, 2, 3, 4, 5, 6].map(|i| {
             (
                 SIZE_N[i].swap(0, Ordering::Relaxed),
@@ -677,7 +686,9 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         per(c[ONLY_LAYER]),
         per(c[ONLY_S1]),
         per(c[PEEK_NS]) / 1e6,
-        per(c[PEEK_NS]) / c[ASKS].max(1.0) / 1e3,
+        // Per frame divided by per frame: `c[ASKS]` is the window's total, and dividing a frame's
+        // nanoseconds by it would price a peek as one `frames`th of what it costs (t62, §2.1).
+        per(c[PEEK_NS]) / per(c[ASKS]).max(1.0) / 1e3,
         c[LONGEST_NS] / 1e3,
     );
     if join() {
@@ -726,7 +737,8 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         "S1's peek priced, per frame, all threads: by the range it walked ({}); by the window's first ask about a reservation {:.0} × {:.2} \
          µs against {:.0} × {:.2} µs for the rest; by the peek's number since the run began: the first 100 {:.0} × {:.2} µs, the next 900 \
          {:.0} × {:.2} µs, the rest {:.0} × {:.2} µs; its bookkeeping a frame: {:.2} ms growing the answer buffer, {:.2} ms naming the pages \
-         absolutely, {:.2} ms comparing the two answers, {:.2} ms finding the reservation, {:.2} ms reading thread times",
+         absolutely, {:.2} ms comparing the two answers, {:.2} ms finding the reservation, {:.2} ms reading thread times, {:.2} ms slicing a \
+         joined answer to its range",
         if bucket_text.is_empty() { "nothing".to_string() } else { bucket_text.join(", ") },
         first[0].0 as f64 / frames,
         first[0].1 as f64 / first[0].0.max(1) as f64 / 1e3,
@@ -743,17 +755,24 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         per(book[COMPARE]) / 1e6,
         per(book[FINDING]) / 1e6,
         per(book[CPU]) / 1e6,
+        per(book[SERVE]) / 1e6,
     );
+    // The census is a window's set, not a frame's: a range is part of the reservation it is asked
+    // in, so an ask a reservation over one frame's ranges walks at least those ranges' bytes and at
+    // most every reservation they fall in. Both figures are printed whole, with the frames the
+    // window covered, so the reader never has to divide a set by a frame count (t62, §2.1).
     let census_line = format!(
-        "the ranges S1 peeked fell in {:.0} reservations of {:.0} MB ({:.1} ranges each, {:.0} of the peeks found one), so one ask a \
-         reservation would walk {:.0} MB against the {:.0} MB asked now ({:+.0}%)",
-        census.0 as f64 / frames,
-        census.1 / 1048576.0 / frames,
-        per(c[SEEN]) / (census.0 as f64 / frames).max(1.0),
+        "the ranges S1 peeked fell in {:.0} reservations of {:.0} MB over this window's {:.0} frames ({:.1} ranges each, {:.0} of the \
+         peeks found one), so an ask a reservation a frame walks at least the {:.0} MB the ranges cover and at most {:.0} MB ({:+.0}%), \
+         a range being part of the reservation it is asked in",
+        census.0 as f64,
+        census.1 / 1048576.0,
+        frames,
+        per(c[SEEN]) / (census.0 as f64).max(1.0),
         per(c[SEEN]),
-        census.1 / 1048576.0 / frames,
         per(c[KIB]) / 1024.0,
-        (census.1 / 1048576.0 / frames) / (per(c[KIB]) / 1024.0).max(1.0) * 100.0 - 100.0,
+        census.1 / 1048576.0,
+        (census.1 / 1048576.0) / (per(c[KIB]) / 1024.0).max(1.0) * 100.0 - 100.0,
     );
     Some(format!("{text}\n{sizes_line}\n{census_line}"))
 }
