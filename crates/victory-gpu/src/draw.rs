@@ -3346,6 +3346,11 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        crate::oracle_hook::record(
+            "dispatch",
+            0,
+            &[u64::from(x), u64::from(y), u64::from(z), u64::from(flags)],
+        );
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4244,6 +4249,11 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        crate::oracle_hook::record(
+            "draw",
+            0,
+            &[u64::from(vertices), u64::from(instances), u64::from(first), u64::from(first_instance)],
+        );
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -4353,6 +4363,11 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        crate::oracle_hook::record(
+            "indexed",
+            0,
+            &[u64::from(indices), u64::from(instances), u64::from(first), base as u64, u64::from(first_instance)],
+        );
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -4648,6 +4663,11 @@ impl State {
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        crate::oracle_hook::record(
+            "indirect",
+            0,
+            &[u64::from(max), at],
+        );
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,

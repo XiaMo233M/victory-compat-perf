@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+pub(crate) mod oracle_hook;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
