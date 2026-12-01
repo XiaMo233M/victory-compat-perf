@@ -936,6 +936,70 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
     }
 }
 
+/// What of the working set is placed in title memory already (`place`), so
+/// that `Shadow::update` returns at its first line and the refresh costs
+/// nothing for it: the card copies walked, their bytes, how many of those
+/// bytes are placed, and how many are watched (the ones the title writes, so
+/// a copy must stay in front of them).
+///
+/// One line each time the write-watch prints (every 250,000 checks); the
+/// walked and the registered counts are both printed, so a walk that sees
+/// fewer copies than the register says is visible rather than silent.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod place_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static WALKED: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static PLACED: AtomicU64 = AtomicU64::new(0);
+    static PLACED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static WATCHED: AtomicU64 = AtomicU64::new(0);
+    static WATCHED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static WATCHED_PLACED: AtomicU64 = AtomicU64::new(0);
+
+    /// One copy of the working set.
+    pub(super) fn copy(len: u64, placed: bool, watched: bool) {
+        WALKED.fetch_add(1, Relaxed);
+        BYTES.fetch_add(len, Relaxed);
+        if placed {
+            PLACED.fetch_add(1, Relaxed);
+            PLACED_BYTES.fetch_add(len, Relaxed);
+        }
+        if watched {
+            WATCHED.fetch_add(1, Relaxed);
+            WATCHED_BYTES.fetch_add(len, Relaxed);
+            if placed {
+                WATCHED_PLACED.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// The line, with the counts it was made of.
+    pub(super) fn line() {
+        let walked = WALKED.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        let placed = PLACED.swap(0, Relaxed);
+        let placed_bytes = PLACED_BYTES.swap(0, Relaxed);
+        let watched = WATCHED.swap(0, Relaxed);
+        let watched_bytes = WATCHED_BYTES.swap(0, Relaxed);
+        let watched_placed = WATCHED_PLACED.swap(0, Relaxed);
+        let registered = super::CARDED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        tracing::info!(
+            place_walked = walked,
+            place_registered = registered,
+            place_walk_share = if registered > 0 { walked as f64 / registered as f64 } else { 0.0 },
+            place_mb = bytes as f64 / 1e6,
+            place_placed = placed,
+            place_placed_mb = placed_bytes as f64 / 1e6,
+            place_placed_share = if bytes > 0 { placed_bytes as f64 / bytes as f64 } else { 0.0 },
+            place_watched = watched,
+            place_watched_mb = watched_bytes as f64 / 1e6,
+            place_watched_placed = watched_placed,
+            "copies in the card's memory: how much of the working set is placed in title memory already              (a placed copy's refresh is nothing), how much is watched (the title writes it, so a copy              stays in front), and the walk's share of the registered copies (one line with the              write-watch's)"
+        );
+    }
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
@@ -3234,6 +3298,12 @@ fn why(kind: usize) {
     WHY[kind.min(6)].fetch_add(1, Ordering::Relaxed);
     let n = WHY_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if n % 250_000 == 0 {
+        // (The working set beside it: a copy placed in title memory costs no
+        // refresh at all, and one the title writes must stay in front.)
+        for s in carded_copies() {
+            place_work::copy(s.len, s.place.is_some(), s.watched.load(Ordering::Relaxed) != 0);
+        }
+        place_work::line();
         let w: Vec<u64> = WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
         tracing::info!(
             not_watched = w[5],
@@ -4373,7 +4443,27 @@ impl Shadow {
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
+        // (Safe first step of the chunk watch: a chunk the journal never named holds no write at all,
+        // so nothing has to be drained and no run can be cut wrongly. Only whole chunks inside the
+        // range, and only when VICTORY_CHUNK_WATCH is on.)
+        let chunk_watch_on = chunk_watch();
+        let mut skip_until = 0usize;
         for page in from / PAGE..=last {
+            if page < skip_until {
+                continue;
+            }
+            if chunk_watch_on {
+                let each = crate::watch::CHUNK_PAGES;
+                let chunk = page / each;
+                let (first_page, last_page) = (chunk * each, chunk * each + each - 1);
+                if first_page >= from / PAGE && last_page <= last && crate::watch::chunk_last(chunk) == 0 {
+                    if let Some((first, known)) = run.take() {
+                        runs.push(((first * PAGE).max(from), (first_page * PAGE).min(to), known));
+                    }
+                    skip_until = last_page + 1;
+                    continue;
+                }
+            }
             let write = match writes.peek() {
                 Some(&&(p, w)) if p == page => {
                     writes.next();
