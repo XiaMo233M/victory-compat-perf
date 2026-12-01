@@ -1,0 +1,12 @@
+[package]
+name = "victory2-rt"
+description = "Ray tracing in three states, the third one so the price is known before it is paid (see docs/victory2/design.md, F)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
