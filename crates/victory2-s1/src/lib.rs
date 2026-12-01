@@ -766,6 +766,46 @@ mod tests {
         assert_eq!(Switches::off(), Switches::default());
     }
 
+    #[test]
+    fn the_switches_are_read_from_the_environment_and_an_absent_one_is_off() {
+        // (The environment is how the layer will be switched on from a shell, so the read path
+        // is worth a test of its own: a variable that is not `1` — and `whole` for
+        // `VICTORY2_UPLOAD` — leaves its switch off. `set_var` is unsafe in edition 2024
+        // because another thread reading the environment at the same time is undefined
+        // behaviour; nothing else in this crate reads it, and the variables are put back as
+        // they were before this returns.)
+        let names = [SWITCH, WHOLE_SWITCH, DROP_SWITCH];
+        let saved: Vec<Option<String>> =
+            names.iter().map(|name| std::env::var(name).ok()).collect();
+        // SAFETY: as above — this is the only place in the crate that writes the environment,
+        // and no other thread of this crate reads it.
+        unsafe {
+            std::env::set_var(SWITCH, "1");
+            std::env::set_var(WHOLE_SWITCH, "whole");
+            std::env::set_var(DROP_SWITCH, "1");
+        }
+        let on = Switches::from_env();
+        assert!(on.upload_pages, "VICTORY2_S1_UPLOAD=1 turns the page upload on");
+        assert!(on.whole, "VICTORY2_UPLOAD=whole asks for the whole resident");
+        assert!(on.drop_runs, "VICTORY2_VERIFY_DROP=1 drops the run");
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(SWITCH, "0");
+            std::env::set_var(WHOLE_SWITCH, "1");
+            std::env::set_var(DROP_SWITCH, "");
+        }
+        assert_eq!(Switches::from_env(), Switches::off(), "only `1` (and `whole`) turns one on");
+        // SAFETY: as above, and the values are the ones that were there before this test.
+        unsafe {
+            for (name, value) in names.iter().zip(&saved) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
     /// The title's memory, a page-varying ramp: a page the upload did not carry holds a byte
     /// the title no longer has, so a missing copy shows up as a difference at that page.
     fn title_memory(len: usize) -> Vec<u8> {
