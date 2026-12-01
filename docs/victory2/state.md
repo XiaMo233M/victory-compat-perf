@@ -7,18 +7,19 @@ by whoever continues.
 
 ## What is built, and tested
 
-Six crates of rules and machinery, and one that touches the device. **54 tests, all green**,
+Seven crates of rules and machinery, and two that touch the device. **66 tests, all green**,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
 |---|---|---|
 | `victory2-oracle` | records what the title asks of the layer; compares two recordings call by call | 6 |
-| `victory2-mem` | where a resource lives: video memory first, mapped only for a small thing rewritten every frame and read once, front to back | 10 |
+| `victory2-mem` | where a resource lives: video memory first; mapped only for a resource rewritten every frame and read once front to back whose copy cannot ride the frame's own submission, and then only below 64 KiB | 11 |
 | `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
 | `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
-| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 9 |
+| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 11 |
+| `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 9 |
 
 ## What is proven on this machine
 
@@ -36,8 +37,28 @@ Six crates of rules and machinery, and one that touches the device. **54 tests, 
   heap into video memory runs at 34 to 40 GB/s on its own engine, so for a resource the title
   rewrites every frame a copy is cheaper in card time than a mapped read at every size
   measured (1 MiB: 30.8 µs against 43.9 µs). `docs/victory2/bandwidth.md`.
+- **And the CPU half of that trade is measured, in wall clock on the submit thread** (S1, five
+  processes, 40 reps a step): the write costs the same in both routes, and the whole difference
+  is what happens after it. One `CopyBufferRegion` inside a list the frame already submits is
+  **0.80 µs at 64 KiB, 1.00 at 1 MiB, 1.60 at 4 MiB**; a list and submission of the copy's own
+  is 10.0 / 16.2 / 20.5 µs. Against the card time the copy wins back — 12.4 µs at 1 MiB, 130.7
+  at 4 MiB — the command is never the bigger half, which is why `MAPPED_UP_TO` is 0. A fence
+  waited for is 43.4 to 148.4 µs, 38 to 42 µs of it the engine's round trip and not the bytes,
+  so it is named apart from the bookkeeping. `crates/victory2-dev`, `docs/victory2/bandwidth.md`.
 - **A compute shader compiles** (`cs_5_1`), and its reads are shaped to be a bandwidth kernel:
   64 threads, each reading 4096 words, writing its own slot.
+- **S1 v0: the page the title writes reaches video memory in one copy** (`victory2-s1`,
+  design §6). One 4 MiB resource created once in video memory; frame 0 uploads all of it
+  (creation is one path, not a special case); frame 1 writes one 4 KiB page with the upload
+  switch on and records **exactly one** `CopyBufferRegion` of exactly that page; frame 2
+  writes nothing and records **zero**; after every frame the card's whole 4 MiB is compared
+  **byte for byte** with the title's and is equal. The test is falsified on purpose: the same
+  page with the run dropped makes the comparison fail at exactly that page and nowhere else,
+  and the kept run turns it green again. Four timers are printed by the test, from real
+  submissions — one page a frame costs 0.1–0.2 µs of page walk, 0.1 µs of memcpy, 6.7–9.8 µs
+  of recording, and 137–171 µs of submit-and-wait, which is card time on the CPU and belongs
+  to the lane, not to the accounting (`docs/victory2/bench-shapes.md`). What it does **not**
+  prove: the page list is declared by the test, not by the kernel's write watch.
 - **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
   256-word upload buffer, one descriptor table of two ranges (a raw SRV at `t0`, a raw UAV at
   `u0`), one group of 64 threads, each adding four words and storing into its own slot; the
@@ -58,6 +79,8 @@ Six crates of rules and machinery, and one that touches the device. **54 tests, 
 | the card's own time, per pipeline | 33 to 54.6 ms |
 | the card's copy bandwidth here | 12.7 to 18.7 GB/s |
 | the card's read of video memory against a mapped upload buffer | 57 to 104 times |
+| what a copy costs the CPU that a mapping does not | 0.80 to 1.60 µs when the copy rides the frame's list; 10.0 to 20.5 µs with a list and submission of its own |
+| card time the same copy wins back | 12.4 µs at 1 MiB, 130.7 µs at 4 MiB |
 
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
@@ -120,16 +143,32 @@ the way to get a complete recording.
 2. **The measurement it exists for — done, and it changed the rule rather than the number.**
    The card reads video memory 57 to 104 times faster than a mapped upload buffer, and a copy
    into video memory beats a mapped read in card time at every size measured (1 MiB: 30.8 µs
-   against 43.9 µs; 256 MiB: 6,762 against 21,475). So `home()`'s 1 MB line is **not** a
-   bandwidth result: it is where one host read stops being negligible, under ~45 µs, and both
-   routes sit inside a small part of a frame — the choice there falls to CPU bookkeeping, which
-   is **still unmeasured**. `home()` now takes the card's read shape (`CardReads`) as well, so a
-   small resource the card reads more than once a frame, or reads scattered, is not mapped at
-   any size. `docs/victory2/bandwidth.md` has the numbers, design A has the rule, and both
-   name what is still missing.
-3. **S1 proper**: a resource created once, in video memory, written through a dirty-range
-   upload driven by the write watch — the first thing in the new layer that replaces a
-   per-frame walk rather than optimising one.
+   against 43.9 µs; 256 MiB: 6,762 against 21,475). `home()` also takes the card's read shape
+   (`CardReads`), so a small resource the card reads more than once a frame, or reads scattered,
+   is not mapped at any size.
+   The **CPU half** was then measured too, and it closed the line rather than moving it: the
+   copy command is **0.80 to 1.60 µs** inside a list the frame already submits, against 12.4 µs
+   of card time the same copy wins back at 1 MiB — so `MAPPED_UP_TO` is **0**, and no resource
+   is mapped for being small and rewritten every frame. The one exception is a copy that cannot
+   ride that submission: its own list and `ExecuteCommandLists` cost 10.0 to 20.5 µs, which at
+   **64 KiB** is still an order above the ~0.8 µs of card time the copy wins back there, and
+   that is where the line stops — at 1 MiB the two sides meet (16.2 against 12.4) and by 4 MiB
+   the copy is ahead by 110 µs. `Submission` is that fact as an input to `home()`, so the rule
+   says which of the two lines applies instead of guessing one. `docs/victory2/bandwidth.md` has
+   the numbers and design A has the rule; what neither settles is where the crossover sits
+   between 1 MiB and 4 MiB for a copy with its own submission.
+3. **S1 v0 — done, and the upload path is real.** One resource in video memory, written
+   through a page upload: one `CopyBufferRegion` a frame for one written page, zero for a
+   frame that wrote nothing, the card's bytes equal to the title's byte for byte after each
+   frame, and the four timers of design §6.4 printed. `crates/victory2-s1`, built from
+   `docs/victory2/s1-design.md` §6. The **dirty source is still declared by the caller**: v0's
+   page list comes from the test, and the two halves that make it a layer are next.
+4. **The write watch, then v1.** First the source: one `GetWriteWatch` per watched
+   reservation with `WRITE_WATCH_FLAG_RESET`, the pages bucketed per resident and merged into
+   runs (§2.1) — `Pages` is already the seam it drops into. Then v1: the staging ring with two
+   slots and fence-gated reuse, and the frame's read set from a hand-built frame description
+   (§6.3). The page-rounding inflation (`SEND[0] / SEND[2]`) is still the one number that can
+   change the shape of that step, and it is still unmeasured.
 
 ## Shapes that cost attempts, now written down
 
@@ -152,10 +191,11 @@ as broken.**
 
 So: device-touching tests belong in **one** test function that does its steps in order, or the
 crate needs `--test-threads=1` in its instructions. Everything that can be a pure rule stays a
-pure rule (that is why six of the seven crates have no device in them at all), and the device
+pure rule (that is why six of the eight crates have no device in them at all), and the device
 crate keeps one test per resource kind, run serially. Since S3 the guard is one
 `static SERIAL: Mutex<()>` and one `serial()` at the crate root of `victory2-dev`, and every
-test that makes a device holds it — eight of the nine do; `a_compute_shader_compiles` only
-compiles, so it need not.
+test that makes a device holds it — the tests that only compile or compare CPU bytes do not
+need it. `victory2-s1` carries its own `SERIAL` and `serial()` at its crate root for the same
+reason: its one device test makes a device, a queue and three 4 MiB resources.
 
 This is recorded because it cost a round: the descriptor code was right, the run was not.

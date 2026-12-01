@@ -222,3 +222,55 @@ let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
 The test that proves it reads **the shader's** answer, not the CPU's bytes, was falsified once
 on purpose: adding `+ 1` inside the kernel made it fail with `lane 0 ... left: 1165 right: 1164`.
 
+## S1 v0: the dirty upload's shapes, and the one that cost a run
+
+`crates/victory2-s1` is one resource in video memory written through a page upload
+(`docs/victory2/s1-design.md` §6). The device code is `round_trip`'s shapes, with three
+additions. One of them failed first, and the failure is worth the paragraph:
+
+- **A copy-type command list cannot carry the prelude's transition.** The resident lives in
+  `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` and a `CopyBufferRegion` into it needs
+  `COPY_DEST`, so the list records a barrier around the copies. On a
+  `D3D12_COMMAND_LIST_TYPE_COPY` queue the barrier is refused at `Close()` — `E_INVALIDARG`,
+  `0x80070057` ("参数错误"), with no other clue, and the debug layer is not enabled here. A
+  copy queue may only use the copy-compatible states (`COPY_DEST`, `COPY_SOURCE`, `COMMON`,
+  `GENERIC_READ`), so a transition whose `StateBefore` is a shader-read state is invalid
+  there. The prelude belongs on the frame's own **direct** queue and list, which is where
+  §3.1 puts it anyway: same `ExecuteCommandLists`, same fence.
+- **`CopyBufferRegion(&dst, dst_offset, &src, src_offset, bytes)`** — both offsets named. The
+  earlier code in this repository only ever copied from 0 into 0; a run at its own offset in
+  both resources is the same call with the two numbers given.
+- **Reading a DEFAULT resource back** needs both states named: `COPY_SOURCE` around the copy
+  into the `READBACK` buffer, and back to `NON_PIXEL_SHADER_RESOURCE` after it, because the
+  next frame's copies assume that state. An upload heap keeps its persistent `Map` across
+  every frame, as in `frame_costs`.
+
+### The four timers, from real submissions
+
+One page (`4 KiB`) written in a `4 MiB` resident, 20 back-to-back frames, median of each
+block; release build (`cargo test --release -p victory2-s1 -- --nocapture`), three runs:
+
+| block | median, three runs | what it is |
+|---|---|---|
+| `watch` | 0.1–0.2 µs | the pages-to-runs merge and the 3/4 rule — **not** a `GetWriteWatch`: v0's page list is declared by the caller |
+| `memcpy` | 0.1 µs | one `copy_nonoverlapping` of 4 KiB into the staging buffer |
+| `record` | 6.7–9.8 µs | `Reset`, the two barriers, one `CopyBufferRegion`, `Close` |
+| `execute` | 137–171 µs | `ExecuteCommandLists` + `Signal` + the fence wait — **card time exposed on the CPU**, not accounting |
+
+Two things those numbers say, and one they do not:
+
+- The list's fixed `Reset`/`Close` is the whole of `record` at this size: a frame that records
+  **no** copy at all (`nothing` in the test) still pays 12–32 µs, and one 4 KiB
+  `CopyBufferRegion` does not move that off its floor. §3.1's claim — the submission is the
+  expensive unit and recording is the cheap one — holds here.
+- `execute` is the submit and the fence, so it is the number the design says the lane removes
+  rather than makes smaller (§4.2). Do not add it to a frame's accounting bill.
+- The **cost of one `CopyBufferRegion` on its own** is still not measured (§8 item 3): at one
+  copy it is inside the `Reset`/`Close` noise, and separating it needs a list of 1 against a
+  list of 100 in one timed region.
+
+The whole-resident frames in the same test, for scale: `memcpy` 149–392 µs for 4 MiB,
+`record` 24–42 µs, `execute` 243–995 µs. The first frame of all (creation, 4 MiB) records in
+~300 µs rather than ~25 µs: the first `Close` on a fresh list pays the driver's own set-up, so
+frame 0 is a warm-up and not a steady number — the same effect `frame_costs` steps around with
+one untimed rep.
