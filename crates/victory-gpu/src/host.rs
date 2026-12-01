@@ -11522,12 +11522,6 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        // (The frame boundary: what follows in the trace belongs to this present.)
-        crate::oracle_hook::record(
-            "present",
-            0,
-            &[frame],
-        );
         self.present_planes(texture, state, None, frame)
     }
 
@@ -11540,6 +11534,9 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        // (The frame boundary: what follows in the trace belongs to this present.)
+        crate::oracle_hook::at_frame(frame);
+        crate::oracle_hook::record("present", 0, &[frame]);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

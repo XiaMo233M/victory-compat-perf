@@ -30,6 +30,36 @@ fn recording() -> Option<&'static std::sync::Mutex<Recording>> {
         .as_ref()
 }
 
+/// The frame the title is on, told by the present it made.
+static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The frames to record, `VICTORY2_TRACE_FRAMES=<first>-<last>`: a whole run is far too
+/// much to write (156 MB in 95 seconds), and a comparison needs a window, not a film.
+fn window() -> Option<(u64, u64)> {
+    static WINDOW: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let text = std::env::var("VICTORY2_TRACE_FRAMES").ok()?;
+        let (first, last) = text.split_once('-')?;
+        Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
+    })
+}
+
+/// Note the frame a present begins, so that the window is about this frame.
+pub(crate) fn at_frame(frame: u64) {
+    FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the frame under way is one the window asks for.
+fn in_window() -> bool {
+    match window() {
+        None => true,
+        Some((first, last)) => {
+            let frame = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            (first..=last).contains(&frame)
+        }
+    }
+}
+
 /// Whether a recording is under way: asked once, then a load.
 pub(crate) fn on() -> bool {
     recording().is_some()
@@ -37,6 +67,9 @@ pub(crate) fn on() -> bool {
 
 /// One call from the title, with its words.
 pub(crate) fn record(name: &str, result: i64, words: &[u64]) {
+    if !in_window() {
+        return;
+    }
     let Some(recording) = recording() else {
         return;
     };
