@@ -19,8 +19,8 @@ buffer, so it must answer two questions every submission:
 
 1. **Which bytes of our copy did the title change?** It answers by refreshing the copy from
    title memory in 64 KiB pages and diffing each page dword by dword
-   (`Shadow::take`, `shadow.rs:4668-4716`; `SEND[0]` counts bytes read, `SEND[2]` bytes
-   changed, `shadow.rs:4706-4711`), then queueing the changed offsets (`Card::dirty`,
+   (`Shadow::take`, `shadow.rs:4834-4881`; `SEND[0]` counts bytes read, `SEND[2]` bytes
+   changed, `shadow.rs:4870-4875`), then queueing the changed offsets (`Card::dirty`,
    `shadow.rs:115-146`). Only the copies something was put into are looked at
    (`card_dirty`, `shadow.rs:662-723`).
 2. **What may the card's shaders write?** It walks every step of every list of the submission
@@ -218,9 +218,9 @@ The one that must be measured before it is built is the *inflation* of the page 
 42.1 MB of changed bytes arriving as 97,853 runs of 451 bytes (`shadow.rs:662-668`,
 `host/send.rs:44-53`, `VICTORY_SEND_GAP=0`), page rounding sends every page a run touches. The
 first layer already counts both halves — `SEND[0]` bytes sent against `SEND[2]` bytes changed
-(`shadow.rs:4706-4711`) — so the number exists today for the cost of reading a counter. What those
+(`shadow.rs:4870-4875`) — so the number exists today for the cost of reading a counter. What those
 two are, exactly: `SEND[0]` is the ranges a refresh takes, which `by_parts` has already cut to the
-4 KiB parts the write watch named (`shadow.rs:2977`) and which keep whole 64 KiB pages where the
+4 KiB parts the write watch named (`shadow.rs:2987`) and which keep whole 64 KiB pages where the
 journal has no part for the page at all (`watch.rs:85-90` answers `u16::MAX`); `SEND[2]` is the
 dwords that differ, the same comparison `VICTORY_SEND_CHANGED=1` sends up.
 
@@ -263,7 +263,7 @@ and stays the next step if v0's counter comes back above 3×.
 | `picked::declare` over the picked ranges | same |
 | the `CardRange` loop, 1 `card_span` per declared range (`host.rs:5808-5836`) | the plan is the dirty runs, already in order from the kernel |
 | `Shadow::writing` per range: 1–2 locks + a linear `contains` (`host.rs:13804-13808`, `shadow.rs:3477-3497`) | one asker, one consumer, ordered pages |
-| the dword diff over refreshed pages (`shadow.rs:4668-4716`) | the kernel says which pages, not which dwords — and page rounding is the price (2.4) |
+| the dword diff over refreshed pages (`shadow.rs:4834-4881`) | the kernel says which pages, not which dwords — and page rounding is the price (2.4) |
 | `nothing_new` / `chunk_dirt` pre-checks per range (`watch.rs:753-827`) | the gather only visits pages that are dirty; there is nothing to pre-check |
 
 ## 3. The shape of one upload
@@ -606,7 +606,7 @@ of ~1.08 ms). Both are right; they are different copies.
 **Still to verify — in this order, before more than v0 is built**
 
 1. **The page-rounding inflation on a heavy frame**: `SEND[0] / SEND[2]`
-   (`shadow.rs:4706-4711`) — bytes sent against bytes changed. **Measured: 5.03×** on the heavy
+   (`shadow.rs:4870-4875`) — bytes sent against bytes changed. **Measured: 5.03×** on the heavy
    window, 3.26–6.75× frame by frame (`E:\vt\t55-split.err`; §2.4 has the measurement and the
    split). But 91% of `SEND[0]` is the first layer's whole-64 KiB-page fallback, which S1 does not
    have: on the watch's own answer the ratio is 1.4× (the changed bytes rounded to 4 KiB pages) to
