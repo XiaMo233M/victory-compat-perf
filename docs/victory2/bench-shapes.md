@@ -428,3 +428,165 @@ four frames, and a title that hands over faster than the card retires (which thi
 does, since it has no work of its own) waits one card frame per frame from the fifth on — by
 design, and it is the number `waited()` reports. The off-CPU millisecond above is the one part
 of that wait that is not the design's.
+
+## S2 v0.2: the wait itself — the event against the value, and the millisecond that was not off-CPU
+
+S2 v0.1 printed one number and did not explain it: a full-window hand-over costs about one
+card frame, the fence wait inside it about half of that, and the other half — 0.98 to 1.08 ms —
+was printed as **"the thread not running"**. Two clocks read on the same thread, 28 cores
+idle, and a sleep in the service thread all left it where it was. It is now explained, and it
+was neither the scheduler nor the fence.
+
+### The two shapes, and the third that prices one of them
+
+`prelude::{Wait, WaitMode, PollPolicy}` names the wait as something the caller chooses:
+
+- **`WaitMode::Event`** — `SetEventOnCompletion` + `WaitForSingleObject`. What S2 v0.1 did.
+- **`WaitMode::Poll`** — `GetCompletedValue` in a loop, with a policy that says what to do
+  between reads: **spin** (`spin_loop`) for the first 30 µs, then **hand the processor over**
+  (`SwitchToThread`, because the thread that has to run to move the value is *our* recording
+  thread, and a spin would fight it for its core), and after **4 ms** — longer than a card
+  frame here — stop paying for the wait and take the event's way.
+- **`WaitMode::PollProbingEvent`** — the same poll with the event armed but only *observed*
+  after the value was seen. It prices "value visible → event signalled" without letting the
+  wake decide the wait. A diagnostic, and it pays for a driver call the poll does not need.
+
+`service::pair_with` carries the shape into the lane, and `Title::trace` reports where the call
+went, segment by segment:
+
+| segment | what it is |
+|---|---|
+| `entry_lock_ns` | acquiring the shared window, all rounds added up |
+| `probe_ns` | `room()` and the queue's front, all rounds added up |
+| `spin_ns`, `spin_rounds` | the rounds of **"the window is full but nothing of ours has been begun yet"** |
+| `wait_ns`, `wait` | the wait itself, as this side and as the fence measured it |
+| `exit_lock_ns` | the shared window again after the wait |
+| `tail_ns` | pop, push, unlock, return |
+| `cycles` | cycles this thread ran through it (`QueryThreadCycleTime`) |
+
+`tests/end_to_end.rs`, `fn a_full_window_waits_the_same_two_ways_and_the_missing_millisecond_is_ours`,
+`cargo test -p victory2-lane --features device --release -- --nocapture --test-threads=1`,
+NVIDIA GeForce RTX 5070 Ti, 28 cores, 24 frames of 16 MiB (4,096 pages), window 4 — that is 20
+waited hand-overs a pass, **four passes over the same scene and a fifth with the title doing
+900 µs of its own work**, the whole set run **four times**:
+
+### The millisecond, in four pieces
+
+| per waited hand-over, µs | run 1 | run 2 | run 3 | run 4 |
+|---|---|---|---|---|
+| **the whole call**, median | 2,311 | 2,678 | 2,440 | 2,491 |
+| p95 | 2,957 | 3,508 | 3,639 | 3,071 |
+| **the fence wait** (event), median | 1,091 | 1,199 | 1,278 | 1,271 |
+| p95 | 1,350 | 1,584 | 1,523 | 1,505 |
+| **outside the fence wait** | 1,163 | 1,360 | 1,274 | 1,208 |
+| └ **the retry loop** | **588** | **689** | **637** | **599** |
+| └ the two locks | 214 | 258 | 239 | 223 |
+| └ `SetEventOnCompletion` | 5 | 5 | 6 | 5 |
+| └ the probe and the tail | 174 | 197 | 188 | 177 |
+| the thread ran, of the whole call | 1,175 (53%) | 1,362 (50%) | 1,300 (53%) | 1,191 (47%) |
+| the thread ran, of the fence wait | 8.7 (1%) | 9.8 (1%) | 10.5 (1%) | 9.3 (1%) |
+
+**1. It is our own retry loop, and it is a spin.** `Title::hand_over` has a branch for "the
+window is full and nothing of ours has been begun yet": there is no fence value to wait for, so
+it drops the lock, `yield_now()`, and asks again. Median **7,108 to 8,244 rounds** of that a
+full-window hand-over at **81 to 83 ns a round**, which is 588 to 689 µs; the lock acquisition
+of each of those rounds adds another 214 to 258 µs (30 ns a round) and the window probe of each
+another 174 to 197 µs. Together they are **976 to 1,144 µs of the 1,163 to 1,360 µs the call
+spent outside the fence wait — 83 to 84% of the 1.0 to 1.4 ms that was called "the thread not
+running"**. The segment timings S2 v0.1 took
+could not have found it: they timed the lock, the pop, the push and the unlock of the *waiting*
+path, and the retry's own rounds are not one of those segments.
+
+**2. The thread is running through it, not preempted.** `QueryThreadCycleTime` says the thread
+ran 1,191 to 1,362 µs of a 2.3 to 2.7 ms call — 47 to 53% — and the stretch outside the fence
+wait is 1,163 to 1,360 µs: the cycle count matches it to within a few per cent. What is *off*
+the processor is the fence wait itself: 8.7 to 10.5 µs of CPU for 1.1 to 1.3 ms of wall. The
+old label was measuring our own spinning as if it were idleness, and 28 idle cores could not
+have helped because nothing was waiting to be scheduled.
+
+**3. It goes away when the title has work of its own.** Same scene, same lane, same event
+wait, but **900 µs of the title's own work** before each hand-over — more than our recording
+thread needs to begin a frame, less than the card needs to finish one:
+
+| the same event wait, with 900 µs of the title's work | run 1 | run 2 | run 3 | run 4 |
+|---|---|---|---|---|
+| the whole call, median / p95 | 1,519 / 1,973 | 1,307 / 1,751 | 1,300 / 1,695 | 1,663 / 2,071 |
+| the fence wait | 1,263 | 1,176 | 1,143 | 1,272 |
+| outside the fence wait | 343 | 160 | 176 | 370 |
+| └ the retry loop | 172 | 79 | 89 | 194 |
+
+The retry runs only while the title is faster than our recording thread. This test's title has
+6 to 10 µs of frame work of its own; a title at 30 fps has 33 ms.
+
+**4. The fence is not where a millisecond could hide.** Three readings:
+
+- **value visible → event signalled: 0.3 to 0.5 µs** median, 20 of 20 of them, when the event
+  is armed and *observed* rather than waited on. The driver's signalling costs microseconds.
+- **an empty list's fence is visible before the submit returns**: the submit (record, execute,
+  signal) is 2.6 to 2.7 µs median, and in 20 of 20 the value was already reached when it
+  returned. The fence's own lag is **under ~3 µs**.
+- **polling the value gives the same wait**: 1,111 to 1,279 µs against the event's 1,091 to
+  1,278 µs, across four runs. If a millisecond were in the wake, the poll would have found it.
+
+### The poll's price, and which one the default is
+
+| per waited hand-over | run 1 | run 2 | run 3 | run 4 |
+|---|---|---|---|---|
+| the fence wait, event (µs) | 1,091 | 1,199 | 1,278 | 1,271 |
+| the fence wait, poll (µs) | 1,196 | 1,279 | 1,151 | 1,174 |
+| the poll's own CPU, of that wait | 1,197 µs (99%) | 1,248 (98%) | 1,134 (98%) | 1,150 (100%) |
+| reads of the value a wait | 12,099 | 13,067 | 11,737 | 12,325 |
+| reads a second while polling | 9.9 M | 10.1 M | 10.1 M | 10.3 M |
+| the event's own CPU, of its wait | 8.7 µs (1%) | 9.8 (1%) | 10.5 (1%) | 9.3 (1%) |
+| poll 200 µs then event: the wait | 1,125 | 1,159 | 1,132 | 1,169 |
+| └ its CPU, of that wait | 203 µs (18%) | 213 (18%) | 212 (18%) | 219 (18%) |
+
+**Default: the event.** Polling buys no time at all here and costs a full core for the length
+of every wait — 1.1 to 1.3 ms of a 3.4 GHz processor a frame, at 20 waits a run, and the
+process's own CPU goes from 130 to 170% to 181 to 195% while a pass polls. The hybrid (spin 30
+µs, poll to 200 µs, then the event) costs 17 to 18% of the wait for a wait that is 1.1 to 1.2
+ms — it pays its 200 µs and gets nothing back. Polling is worth having in the crate as the
+measured alternative and for a wait known to be microseconds; it is not the default.
+
+**What N has to leave.** A full window always waits for **the oldest** frame, so the wait is
+one card frame (1.1 to 1.3 ms here) whether N is 4 or 40 — N does not shrink it. What N does
+buy is jitter, and one thing is structural: our recording thread must have *begun* the oldest
+frame before the title can wait on it, so N must leave room for one frame being recorded, one
+handed over, and one running — **3 as the floor, 4 with one frame of slack**, which is what
+this lane is built with. The 0.6 to 0.7 ms of spinning above is the title arriving faster than
+our 16 MiB `memcpy`; a title whose own frame is longer than our begin never sees it. The
+measured door out of it, if it ever matters, is not the fence: it is to give the retry loop a
+wake — an event the service thread sets when it begins a frame — so that the title sleeps
+instead of asking 8,000 times.
+
+### Shapes and traps
+
+- **`QueryThreadCycleTime` is in `Win32::System::WindowsProgramming`**, not
+  `Win32::System::Threading` where `GetProcessTimes` lives. Same `windows` crate, one more
+  module feature (`Win32_System_WindowsProgramming`); no new dependency.
+- **A cycle count is not wall time.** Measured here: **3.40 cycles a nanosecond** (a 5 ms
+  calibration loop). Print the rate beside every number converted from cycles.
+- **The trace's own price**: `Instant::now()` is 19 to 20 ns here and `QueryThreadCycleTime`
+  115 ns, so a waited hand-over pays about six clock reads (~0.1 µs) and an open one four
+  (~80 ns) — which is why an open hand-over reads 0.4 µs here against the 0.2 to 0.3 µs S2 v0.1
+  printed before the trace existed.
+- **"Value visible → event" must be measured without a timeout.**
+  `WaitForSingleObject(event, 0)` in a loop; any timeout rounds the answer to milliseconds and
+  the answer is microseconds.
+- **A poll is a spin unless it hands the processor over.** `SwitchToThread` between reads is
+  what keeps the poll from fighting the recording thread; the thread is still on a processor
+  98 to 100% of the wait, and that is the number to compare against the event's 1%.
+- **The trace's parts are a partition, and only that is asserted**: their sum is never greater
+  than the whole. Time numbers in this test are printed, never thresholded.
+
+### What this says and does not say
+
+It says the missing millisecond was ours: a `yield_now` retry of about 8,000 rounds, on a
+thread that was running the whole time, waiting for *our* recording thread to begin a frame
+before the card could be waited on. It says the fence's own lag — signal to visible, value to
+event — is single-digit microseconds, and that polling cannot beat it.
+
+It does not say when the card *actually finished* each frame: that wants a `TIMESTAMP` query
+on the queue and an offset against `QPC` calibrated on an idle device, and it is the next
+experiment rather than a number to guess at. It also does not say the arrangement is right for
+a real frame: the prelude here is still one list of 4,096 copies built for the test.

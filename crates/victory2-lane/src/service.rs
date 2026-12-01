@@ -29,8 +29,9 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
-use crate::prelude::{FenceHandle, Prelude};
+use crate::prelude::{thread_cycles, FenceHandle, Prelude, Wait, WaitCost};
 use crate::{Backend, Frame, Took};
 
 /// The little both threads share: the window and the frames in it.
@@ -64,11 +65,21 @@ impl Shared {
     }
 }
 
+/// The nanoseconds between two readings of the same clock.
+fn nanos(from: Instant, to: Instant) -> u64 {
+    to.saturating_duration_since(from).as_nanos() as u64
+}
+
 /// The title's half: hand a frame over, and wait for one completion only when the window is
 /// full.
 pub struct Title {
     shared: Arc<Mutex<Shared>>,
     fence: FenceHandle,
+    /// How a full window is waited out. The default is the event; the poll is measured
+    /// beside it by `tests/end_to_end.rs`.
+    wait: Wait,
+    /// Where the last hand-over went, in nanoseconds. Read with [`Title::trace`].
+    trace: Trace,
 }
 
 /// Our half: begin the frames the title handed over, and take what the card finished.
@@ -77,13 +88,56 @@ pub struct Service {
     backend: Prelude,
 }
 
+/// Where a full-window hand-over went: the segments of the call, each measured where it
+/// happens, and the cycles the thread ran through them.
+///
+/// This exists because one number was printed and not explained: the call is a card frame
+/// long, the fence wait inside it about half of that, and the rest was called "the thread not
+/// running" without anything having been measured to say so. The segments say which one it
+/// is. Every one of them is printed and **none is asserted** — a threshold on a wall clock
+/// goes red on a busy machine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Trace {
+    /// The whole call, from its first instruction to its return.
+    pub total_ns: u64,
+    /// The shared window: this many acquisitions of the `Mutex`, added up over the retries.
+    pub entry_lock_ns: u64,
+    /// Looking at the window: the room check and the queue's front.
+    pub probe_ns: u64,
+    /// Rounds of *"the window is full but nothing of ours has been begun yet"* — the wait is
+    /// then for our own thread, not for the card — and how long those rounds took.
+    pub spin_ns: u64,
+    pub spin_rounds: u64,
+    /// The wait, as the fence itself measured it.
+    pub wait: WaitCost,
+    /// The wait, as this side measured it: the fence's own parts should add up to it.
+    pub wait_ns: u64,
+    /// The shared window again, after the wait.
+    pub exit_lock_ns: u64,
+    /// Taking the oldest out, pushing the frame in, unlocking and returning.
+    pub tail_ns: u64,
+    /// Cycles this thread ran during the whole call, or 0 when the platform will not say:
+    /// wall time with no cycles is wall time off the processor.
+    pub cycles: u64,
+}
+
 /// A lane of `capacity` frames, split into the thread that hands over and the thread that
 /// records.
 pub fn pair(backend: Prelude, capacity: usize) -> windows::core::Result<(Title, Service)> {
+    pair_with(backend, capacity, Wait::default())
+}
+
+/// The same, with a say in how a full window is waited out.
+pub fn pair_with(
+    backend: Prelude,
+    capacity: usize,
+    wait: Wait,
+) -> windows::core::Result<(Title, Service)> {
     assert!(capacity > 0, "a lane needs room for at least one frame");
     let fence = backend.fence_handle()?;
     let shared = Arc::new(Mutex::new(Shared { capacity, ..Default::default() }));
-    Ok((Title { shared: Arc::clone(&shared), fence }, Service { shared, backend }))
+    let title = Title { shared: Arc::clone(&shared), fence, wait, trace: Trace::default() };
+    Ok((title, Service { shared, backend }))
 }
 
 impl Title {
@@ -92,27 +146,59 @@ impl Title {
     /// thread's lock.
     ///
     /// `clock` is how this learns about time, so that a test can show a wait without sleeping.
+    /// (The [`Trace`] is real time and is not the clock: it is a diagnostic, and it costs four
+    /// clock reads on the open path — about 80 ns, which is most of the 0.4 µs an open
+    /// hand-over reads here against the 0.2 to 0.3 µs it read before the trace existed.)
     pub fn hand_over<C: FnMut() -> u64>(&mut self, frame: Frame, mut clock: C) -> Took {
+        let began = Instant::now();
+        let mut locked_at = began;
+        let mut trace = Trace::default();
+        // (Read only once the window has been seen full, so that a hand-over with room pays
+        // nothing for the diagnostic.)
+        let mut cycles_at_entry: Option<u64> = None;
         loop {
             let mut shared = Shared::lock(&self.shared);
-            if shared.room() {
+            let held_at = Instant::now();
+            trace.entry_lock_ns += nanos(locked_at, held_at);
+            // (Both readings of the window are taken under the one lock: `room` and, when it
+            // is false, the oldest frame that could free it.)
+            let room = shared.room();
+            let oldest = if room { None } else { shared.running.front().copied() };
+            let probed_at = Instant::now();
+            trace.probe_ns += nanos(held_at, probed_at);
+            if room {
                 shared.pending.push_back(frame);
                 shared.handed_over += 1;
-                return Took::AtOnce;
+                drop(shared);
+                trace.tail_ns = nanos(probed_at, Instant::now());
+                return Self::done(&mut self.trace, trace, began, None, Took::AtOnce);
             }
+            let cycles_at = *cycles_at_entry.get_or_insert_with(thread_cycles);
             // (The window is full. If nothing has been begun yet there is no completion to
             // wait for — the title would be waiting for our thread, which is not what the
-            // window is for — so this lets the service thread run and asks again.)
-            let Some(&(oldest, value)) = shared.running.front() else {
+            // window is for — so this lets the service thread run and asks again. This is the
+            // round that `bench-shapes.md` used to call "the thread not running": it is our
+            // own retry, and the trace measures it as one.)
+            let Some((oldest, value)) = oldest else {
                 drop(shared);
+                let before_yield = Instant::now();
                 std::thread::yield_now();
+                let after_yield = Instant::now();
+                trace.spin_ns += nanos(before_yield, after_yield);
+                trace.spin_rounds += 1;
+                locked_at = after_yield;
                 continue;
             };
             drop(shared);
             let started = clock();
-            self.fence.wait(value);
+            let waited_at = Instant::now();
+            trace.wait = self.fence.wait_as(value, &self.wait);
+            let woken_at = Instant::now();
+            trace.wait_ns = nanos(waited_at, woken_at);
             let spent = clock().saturating_sub(started);
             let mut shared = Shared::lock(&self.shared);
+            let relocked_at = Instant::now();
+            trace.exit_lock_ns = nanos(woken_at, relocked_at);
             // (The service thread may have reaped it while this thread waited; then the frame
             // has already left the window and there is nothing to take out here.)
             if shared.running.front().map(|(number, _)| *number) == Some(oldest) {
@@ -123,8 +209,34 @@ impl Title {
             shared.waited_times += 1;
             shared.pending.push_back(frame);
             shared.handed_over += 1;
-            return Took::Waited(spent);
+            drop(shared);
+            trace.tail_ns = nanos(relocked_at, Instant::now());
+            return Self::done(&mut self.trace, trace, began, Some(cycles_at), Took::Waited(spent));
         }
+    }
+
+    /// Close the trace: the whole call, and the cycles the thread ran through the part of it
+    /// that waits — measured from the first sight of a full window, so that "the thread was
+    /// not running" can be told from "the thread was running through its own retry loop".
+    fn done(
+        slot: &mut Trace,
+        mut trace: Trace,
+        began: Instant,
+        cycles_at_entry: Option<u64>,
+        took: Took,
+    ) -> Took {
+        trace.total_ns = nanos(began, Instant::now());
+        if let Some(entry) = cycles_at_entry {
+            trace.cycles = thread_cycles().saturating_sub(entry);
+        }
+        *slot = trace;
+        took
+    }
+
+    /// Where the last hand-over went. Meaningful for the last call only, and for the waiting
+    /// path only in its parts: an open hand-over has nothing but its own microseconds.
+    pub fn trace(&self) -> &Trace {
+        &self.trace
     }
 
     /// What the title lost to the window: microseconds, and how many times.

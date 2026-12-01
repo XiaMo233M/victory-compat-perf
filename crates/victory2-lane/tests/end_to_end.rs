@@ -22,15 +22,18 @@
 //! and says nothing; the numbers are printed, and what is asserted is the structure — the order
 //! of the frames, the count of waits, the window, and the bytes the card ends up holding.
 //!
-//! ## The one number this test does not explain
+//! ## The number the first version of this file could not explain, and the answer
 //!
 //! A hand-over that has to wait costs about a card frame, and the fence wait inside it is
-//! measured at about half of that. The other half is *not* any segment of the hand-over's own
-//! code: while this was being built, the two mutex acquisitions, the pop, the push and the
-//! unlock were each timed with `Instant` and each came out at 0 µs. It is the stretch in which
-//! the title's thread was not running at all — one clock is read in this file and the next
-//! inside the library, on the same thread — and the test prints it under that name instead of
-//! hiding it inside a label. See `docs/victory2/bench-shapes.md`, "S2 v0.1".
+//! measured at about half of that. The other half looked like a stretch in which the title's
+//! thread was not running at all — one clock is read in this file and the next inside the
+//! library, on the same thread, and every segment that was timed came out at 0 µs. It is now
+//! explained by the second test below: **it is the lane's own retry loop**, the rounds where the
+//! window is full and nothing of ours has been begun yet, so there is no fence value to wait
+//! for and the title yields and asks again — 7,000 to 8,000 rounds at 82 ns each, on a thread
+//! that is running the whole time (`QueryThreadCycleTime`), waiting for *our* recording thread
+//! to begin a frame. Not the scheduler, not the fence: the fence's event is signalled half a
+//! microsecond after its value is visible. See `docs/victory2/bench-shapes.md`, "S2 v0.2".
 //!
 //! Run it with `cargo test -p victory2-lane --features device --release -- --nocapture`.
 
@@ -40,9 +43,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use victory2_lane::d3d12;
-use victory2_lane::prelude::{PAGE, Prelude};
+use victory2_lane::prelude::{self, PollPolicy, Prelude, Wait, WaitMode, PAGE};
 use victory2_lane::service;
-use victory2_lane::{Frame, Lane, Took};
+use victory2_lane::{Backend, Frame, Lane, Took};
 
 /// One device test at a time, as in `victory2-dev` and `victory2-s1`.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -290,10 +293,11 @@ fn the_title_hands_frames_over_while_our_thread_records_them() {
         waits.iter().copied().max().unwrap_or(0) as f64,
     );
     println!(
-        "      of which not running          median {:>8} us   (off-CPU; no segment of the hand-over's own",
+        "      of which outside the fence wait  median {:>8} us   (this is the number the S2 report called",
         micros(median(&off_cpu)),
     );
-    println!("                                                 code measured above 0 us)");
+    println!("                                                 \"the thread not running\"; the test below");
+    println!("                                                 splits it into its segments)");
     println!(
         "    gap between hand-overs          median {:>8} us   (the title's own pacing)",
         micros(median(&gap_ns)),
@@ -328,4 +332,377 @@ fn the_title_hands_frames_over_while_our_thread_records_them() {
         wait_median as f64 / card_per_frame.max(1) as f64,
     );
     println!("  ({} pages read back, equal to the title's bytes)", checked);
+}
+
+// =========================================================================================
+// The wait itself: the event against the value, and the millisecond that was not explained.
+// =========================================================================================
+
+/// One waited hand-over's trace, copied out of the library so that a pass can be summarised
+/// after its lane is gone.
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    total_ns: u64,
+    /// The wait as the title's side measured it.
+    wait_ns: u64,
+    /// The wait as the fence measured it, and the poll's own account.
+    arm_ns: u64,
+    polls: u64,
+    yields: u64,
+    fell_back: bool,
+    event_latency_ns: u64,
+    event_signalled: bool,
+    wait_cycles: u64,
+    /// The segments outside the wait: the round that used to be called "the thread not
+    /// running".
+    spin_ns: u64,
+    spin_rounds: u64,
+    entry_lock_ns: u64,
+    exit_lock_ns: u64,
+    probe_ns: u64,
+    tail_ns: u64,
+    cycles: u64,
+}
+
+impl Sample {
+    fn of(trace: &service::Trace) -> Self {
+        Self {
+            total_ns: trace.total_ns,
+            wait_ns: trace.wait_ns,
+            arm_ns: trace.wait.arm_ns,
+            polls: trace.wait.polls,
+            yields: trace.wait.yields,
+            fell_back: trace.wait.fell_back,
+            event_latency_ns: trace.wait.event_latency_ns,
+            event_signalled: trace.wait.event_signalled,
+            wait_cycles: trace.wait.cycles,
+            spin_ns: trace.spin_ns,
+            spin_rounds: trace.spin_rounds,
+            entry_lock_ns: trace.entry_lock_ns,
+            exit_lock_ns: trace.exit_lock_ns,
+            probe_ns: trace.probe_ns,
+            tail_ns: trace.tail_ns,
+            cycles: trace.cycles,
+        }
+    }
+
+    /// Everything the trace accounts for, as one number: the whole call is this or more.
+    fn counted(&self) -> u64 {
+        self.entry_lock_ns + self.probe_ns + self.spin_ns + self.wait_ns + self.exit_lock_ns
+            + self.tail_ns
+    }
+
+    /// The part of the call that is not the fence wait.
+    fn outside_wait(&self) -> u64 {
+        self.total_ns.saturating_sub(self.wait_ns)
+    }
+}
+
+/// A median, a p95 and a max, printed as three numbers in microseconds.
+fn spread(values: &[u64]) -> String {
+    if values.is_empty() {
+        return String::from("-");
+    }
+    format!(
+        "{:>9} / {:>9} / {:>9}",
+        micros(median(values)),
+        micros(percentile(values, 95)),
+        micros(*values.iter().max().unwrap_or(&0)),
+    )
+}
+
+/// The microseconds a cycle count is worth here, from the measured cycles in a nanosecond.
+fn cycles_as_us(cycles: u64, cycles_per_ns: f64) -> f64 {
+    if cycles_per_ns <= 0.0 {
+        return 0.0;
+    }
+    (cycles as f64 / cycles_per_ns) / 1_000.0
+}
+
+/// Sit in a plain loop for `wanted_ns`: the title's own frame work, which a real title has and
+/// this test's title does not.
+fn busy(wanted_ns: u64) {
+    if wanted_ns == 0 {
+        return;
+    }
+    let started = Instant::now();
+    let mut turns = 0u64;
+    while ns(started.elapsed()) < wanted_ns {
+        turns = turns.wrapping_add(1);
+        std::hint::black_box(turns);
+    }
+}
+
+/// The full-window wait, priced four ways, and the millisecond that S2 v0.1 printed as "the
+/// thread not running".
+///
+/// Five passes over the same scene: the event, the value polled, the value polled with the
+/// event *observed* beside it (which prices the wake without letting it decide the wait), a
+/// short poll that gives up at 200 µs, and the event again with 900 µs of the title's own work
+/// before each hand-over. Per waited hand-over it prints the whole call, the fence wait, and
+/// the segments outside it — the retry loop, the two locks, `SetEventOnCompletion`, the tail —
+/// with the cycles the thread ran through them, the reads of the value and the processor time
+/// the wait cost.
+///
+/// **Every time number here is printed, not asserted.** What is asserted is structure: the
+/// order of the frames, the count of waits, the window, and that a trace's parts never sum to
+/// more than its whole.
+#[test]
+fn a_full_window_waits_the_same_two_ways_and_the_missing_millisecond_is_ours() {
+    let _serial = serial();
+    let device = d3d12::device().expect("a device");
+    match d3d12::adapter_name() {
+        Ok(name) => println!("\nadapter: {name}"),
+        Err(e) => println!("\nadapter: (not asked: {e})"),
+    }
+    if let Ok(cores) = thread::available_parallelism() {
+        println!("the process may use {cores} cores");
+    }
+    let pages: Vec<u64> = (0..PAGES).collect();
+
+    // -------------------------------------------------------------------------------------
+    // The instruments' own costs, so that the trace's tax is a number and not a guess.
+    // -------------------------------------------------------------------------------------
+    let cycles_per_ns = prelude::cycles_per_ns();
+    let rounds = 10_000u32;
+    let started = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(Instant::now());
+    }
+    let clock_ns = ns(started.elapsed()) / rounds as u64;
+    let started = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(prelude::thread_cycles());
+    }
+    let cycles_ns = ns(started.elapsed()) / rounds as u64;
+    println!(
+        "\n  instruments: {:.2} cycles a nanosecond, Instant::now {} ns, QueryThreadCycleTime {} ns",
+        cycles_per_ns, clock_ns, cycles_ns,
+    );
+
+    // -------------------------------------------------------------------------------------
+    // The fence's own lag, with nothing for the card to do. An empty list is finished as soon
+    // as the queue picks it up, so what is left between `Signal` and the value becoming
+    // visible on the CPU is the fence's round trip alone — the floor under every wait here.
+    // -------------------------------------------------------------------------------------
+    let mut empty = Prelude::new(&device, PAGE as usize, 1).expect("a prelude");
+    let handle = empty.fence_handle().expect("a fence handle");
+    let started = Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(handle.reached());
+    }
+    let read_ns = ns(started.elapsed()) / rounds as u64;
+    let quick = Wait {
+        mode: WaitMode::Poll,
+        policy: PollPolicy { spin_ns: 5_000_000, fallback_ns: 5_000_000 },
+    };
+    let mut fence_lag: Vec<u64> = Vec::new();
+    let mut submit_ns: Vec<u64> = Vec::new();
+    let mut already_visible = 0;
+    for number in 1..=20u64 {
+        let before_submit = Instant::now();
+        empty.begin(&Frame { number, work: Vec::new() });
+        submit_ns.push(ns(before_submit.elapsed()));
+        let value = empty.value_of(number).expect("a value");
+        if handle.reached() >= value {
+            already_visible += 1;
+            continue;
+        }
+        let cost = handle.wait_as(value, &quick);
+        fence_lag.push(cost.wait_ns);
+    }
+    println!(
+        "  the fence alone (empty list; {} reads of the value at {} ns each):",
+        rounds, read_ns,
+    );
+    println!(
+        "    the submit itself        us  {}   (record, execute, signal; median / p95 / max)",
+        spread(&submit_ns),
+    );
+    println!(
+        "    signal to visible        us  {}   ({} of 20 were already visible when the submit returned,",
+        spread(&fence_lag),
+        already_visible,
+    );
+    println!("                                   so the lag is below the submit call's own cost)");
+
+    // -------------------------------------------------------------------------------------
+    // Five passes over the same scene: one wait shape each, and the last one with the title
+    // doing work of its own between hand-overs.
+    // -------------------------------------------------------------------------------------
+    let pure_poll = PollPolicy { spin_ns: 30_000, fallback_ns: 20_000_000 };
+    let passes: [(&str, Wait, u64, bool); 5] = [
+        ("event", Wait { mode: WaitMode::Event, policy: PollPolicy::default() }, 0, true),
+        ("poll", Wait { mode: WaitMode::Poll, policy: pure_poll }, 0, true),
+        ("poll+probe", Wait { mode: WaitMode::PollProbingEvent, policy: pure_poll }, 0, true),
+        (
+            "poll 200 us then event",
+            Wait { mode: WaitMode::Poll, policy: PollPolicy { spin_ns: 30_000, fallback_ns: 200_000 } },
+            0,
+            true,
+        ),
+        // (The same event wait, with 900 µs of the title's own work between hand-overs — more
+        // than our thread needs to begin a frame, less than the card needs to finish one. If
+        // the retry loop is the title arriving before our thread has begun, it should go.)
+        ("event, 900 us of the title's work", Wait { mode: WaitMode::Event, policy: PollPolicy::default() }, 900_000, false),
+    ];
+
+    let run = |wait: Wait, busy_ns: u64, strict: bool| -> (Vec<Sample>, Vec<u64>, u64, u64) {
+        let backend = Prelude::new(&device, (PAGES * PAGE) as usize, CAPACITY).expect("a prelude");
+        let (mut title, mut service) = service::pair_with(backend, CAPACITY, wait).expect("a pair");
+        let cpu_before = prelude::process_cpu_100ns();
+        let wall_start = Instant::now();
+        let served = thread::spawn(move || {
+            let mut begins: Vec<u64> = Vec::new();
+            let mut dones: Vec<u64> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while dones.len() < FRAMES as usize && Instant::now() < deadline {
+                if let Some(number) = service.begin_next() {
+                    begins.push(number);
+                    continue;
+                }
+                let finished = service.reap();
+                if finished.is_empty() {
+                    thread::yield_now();
+                } else {
+                    dones.extend(finished);
+                }
+            }
+            (begins, dones, service)
+        });
+        let mut samples: Vec<Sample> = Vec::new();
+        let mut open: Vec<u64> = Vec::new();
+        for number in 1..=FRAMES {
+            let this = Frame { number, work: pages.clone() };
+            // (The title's own work: a frame of a real title is far longer than the lane's
+            // hand-over, and this is what stands in for it.)
+            busy(busy_ns);
+            match title.hand_over(this, || 0) {
+                Took::AtOnce => open.push(title.trace().total_ns),
+                Took::Waited(_) => samples.push(Sample::of(title.trace())),
+            }
+        }
+        let (begins, dones, service) = served.join().expect("the service thread");
+        let wall_ns = ns(wall_start.elapsed());
+        let cpu_100ns = prelude::process_cpu_100ns().saturating_sub(cpu_before);
+        // (Structure, not a clock: the window is the window, the order is the title's, and
+        // every frame came back.)
+        assert_eq!(begins, (1..=FRAMES).collect::<Vec<u64>>(), "our thread begins them in order");
+        assert_eq!(dones, (1..=FRAMES).collect::<Vec<u64>>(), "completions come back in order");
+        assert_eq!(open.len() + samples.len(), FRAMES as usize, "every hand-over is one or the other");
+        if strict {
+            assert_eq!(open.len(), CAPACITY, "exactly the window is handed over without a wait");
+            assert_eq!(samples.len() as u64, FRAMES - CAPACITY as u64, "every frame after it waits");
+        }
+        assert_eq!(title.in_window(), 0, "nothing left in the window at the end");
+        assert_eq!(service.begun(), FRAMES, "every frame was begun");
+        // (An invariant of the trace, not a threshold: the segments partition the call, so
+        // their sum can only be less than it — by the clock reads between them.)
+        for sample in &samples {
+            assert!(sample.counted() <= sample.total_ns, "a trace's parts cannot exceed its whole");
+        }
+        (samples, open, wall_ns, cpu_100ns)
+    };
+
+    let mut summary: Vec<(&str, Vec<Sample>, Vec<u64>, u64, u64)> = Vec::new();
+    for (name, wait, busy_ns, strict) in passes {
+        let (samples, open, wall_ns, cpu_100ns) = run(wait, busy_ns, strict);
+        summary.push((name, samples, open, wall_ns, cpu_100ns));
+    }
+
+    // -------------------------------------------------------------------------------------
+    // The numbers, printed and not asserted.
+    // -------------------------------------------------------------------------------------
+    println!(
+        "\n  {} frames of {} pages ({} MiB), window {}, four wait shapes:",
+        FRAMES, PAGES, PAGES * PAGE / (1 << 20), CAPACITY,
+    );
+    for (name, samples, open, wall_ns, cpu_100ns) in &summary {
+        let total: Vec<u64> = samples.iter().map(|s| s.total_ns).collect();
+        let wait: Vec<u64> = samples.iter().map(|s| s.wait_ns).collect();
+        let outside: Vec<u64> = samples.iter().map(|s| s.outside_wait()).collect();
+        let spin: Vec<u64> = samples.iter().map(|s| s.spin_ns).collect();
+        let locks: Vec<u64> = samples.iter().map(|s| s.entry_lock_ns + s.exit_lock_ns).collect();
+        let tail: Vec<u64> = samples.iter().map(|s| s.tail_ns + s.probe_ns).collect();
+        let arm: Vec<u64> = samples.iter().map(|s| s.arm_ns).collect();
+        let polls: Vec<u64> = samples.iter().map(|s| s.polls).collect();
+        let yields: Vec<u64> = samples.iter().map(|s| s.yields).collect();
+        let spin_rounds: Vec<u64> = samples.iter().map(|s| s.spin_rounds).collect();
+        // The discrminator: the cycles this thread ran through the call, against the call's
+        // wall time. Wall without cycles is wall off the processor; wall with cycles is a
+        // thread that was running and slow.
+        let call_cpu_ns: Vec<u64> = samples
+            .iter()
+            .map(|s| if cycles_per_ns > 0.0 { (s.cycles as f64 / cycles_per_ns) as u64 } else { 0 })
+            .collect();
+        let call_share: Vec<u64> =
+            samples.iter().zip(call_cpu_ns.iter()).map(|(s, cpu)| cpu * 100 / s.total_ns.max(1)).collect();
+        let wait_cpu_us: f64 =
+            samples.iter().map(|s| cycles_as_us(s.wait_cycles, cycles_per_ns)).sum::<f64>();
+        let wait_us = wait.iter().sum::<u64>() as f64 / 1_000.0;
+        let fell_back = samples.iter().filter(|s| s.fell_back).count();
+        let poll_total: u64 = polls.iter().sum();
+        let poll_rate = if wait_us > 0.0 { poll_total as f64 / wait_us * 1.0e6 } else { 0.0 };
+        let cpu_us = *cpu_100ns as f64 / 10.0;
+        let wall_us = *wall_ns as f64 / 1_000.0;
+
+        println!("\n  --- {name} ---");
+        println!("    the whole call            us  median / p95 / max {}", spread(&total));
+        println!("    the fence wait            us  {}", spread(&wait));
+        println!("    outside the fence wait    us  {}", spread(&outside));
+        println!(
+            "    the thread on a processor us  {}   (median {}% of the call running)",
+            spread(&call_cpu_ns),
+            median(&call_share),
+        );
+        println!(
+            "      the retry loop          us  {}   (median {} rounds a wait, {} ns a round)",
+            spread(&spin),
+            median(&spin_rounds),
+            median(&spin) / median(&spin_rounds).max(1),
+        );
+        println!("      the two locks           us  {}", spread(&locks));
+        println!("      set-event-on-completion us  {}", spread(&arm));
+        println!("      the probe and the tail  us  {}", spread(&tail));
+        println!(
+            "    the value read a wait         median {}   ({} reads in all, {:.0} a second)",
+            median(&polls),
+            poll_total,
+            poll_rate,
+        );
+        println!(
+            "    the processor handed over     median {}   ({} of {} fell back to the event)",
+            median(&yields),
+            fell_back,
+            samples.len(),
+        );
+        if name.starts_with("poll") {
+            let latency: Vec<u64> = samples.iter().map(|s| s.event_latency_ns).collect();
+            let signalled = samples.iter().filter(|s| s.event_signalled).count();
+            println!(
+                "    value visible -> event    us  {}   ({} of {} saw the event at all)",
+                spread(&latency),
+                signalled,
+                samples.len(),
+            );
+        }
+        println!(
+            "    the wait's processor time     {:.1} us a wait, {:.0}% of the wait; the pass: {:.1} us wall, {:.1} us CPU ({:.0}% CPU)",
+            wait_cpu_us / samples.len().max(1) as f64,
+            if wait_us > 0.0 { wait_cpu_us / wait_us * 100.0 } else { 0.0 },
+            wall_us,
+            cpu_us,
+            if wall_us > 0.0 { cpu_us / wall_us * 100.0 } else { 0.0 },
+        );
+        println!(
+            "    open hand-overs           us  median {}   ({} of {})",
+            spread(open),
+            open.len(),
+            FRAMES,
+        );
+    }
+
+    // (What the trace cannot say: the card's own completion, as against the value becoming
+    // visible. That wants a timestamp query on the queue; it is written down as the next step
+    // in `docs/victory2/bench-shapes.md` rather than guessed at here.)
 }
