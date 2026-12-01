@@ -478,7 +478,8 @@ waited hand-overs a pass, **four passes over the same scene and a fifth with the
 | p95 | 2,957 | 3,508 | 3,639 | 3,071 |
 | **the fence wait** (event), median | 1,091 | 1,199 | 1,278 | 1,271 |
 | p95 | 1,350 | 1,584 | 1,523 | 1,505 |
-| **outside the fence wait** | 1,163 | 1,360 | 1,274 | 1,208 |
+| **outside the fence wait**, median | 1,163 | 1,360 | 1,274 | 1,208 |
+| p95 | 1,865 | 2,019 | 2,186 | 1,905 |
 | └ **the retry loop** | **588** | **689** | **637** | **599** |
 | └ the two locks | 214 | 258 | 239 | 223 |
 | └ `SetEventOnCompletion` | 5 | 5 | 6 | 5 |
@@ -534,6 +535,7 @@ The retry runs only while the title is faster than our recording thread. This te
 |---|---|---|---|---|
 | the fence wait, event (µs) | 1,091 | 1,199 | 1,278 | 1,271 |
 | the fence wait, poll (µs) | 1,196 | 1,279 | 1,151 | 1,174 |
+| p95 | 1,449 | 1,482 | 1,337 | 1,331 |
 | the poll's own CPU, of that wait | 1,197 µs (99%) | 1,248 (98%) | 1,134 (98%) | 1,150 (100%) |
 | reads of the value a wait | 12,099 | 13,067 | 11,737 | 12,325 |
 | reads a second while polling | 9.9 M | 10.1 M | 10.1 M | 10.3 M |
