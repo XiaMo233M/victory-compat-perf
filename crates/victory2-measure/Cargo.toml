@@ -1,0 +1,12 @@
+[package]
+name = "victory2-measure"
+description = "Frame distributions and two configurations inside one run (see docs/victory2/design.md, G)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
