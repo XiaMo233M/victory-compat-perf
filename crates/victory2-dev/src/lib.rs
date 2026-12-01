@@ -31,8 +31,108 @@ pub fn nodes(device: &ID3D12Device) -> u32 {
     unsafe { device.GetNodeCount() }
 }
 
+// ---------------------------------------------------------------------------------
+// What decision A needs to be true: the title's bytes, written once on the CPU, read
+// by the card where they lie. The compute shader comes next; first the machinery —
+// a mapped upload buffer, a copy on the card, a fence, and the bytes read back.
+// ---------------------------------------------------------------------------------
+
+use windows::core::Interface;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_SAMPLE_DESC, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+/// A buffer of the given size, in a heap both sides can reach.
+fn buffer(
+    device: &ID3D12Device,
+    kind: D3D12_HEAP_TYPE,
+    initial: D3D12_RESOURCE_STATES,
+    bytes: u64,
+) -> windows::core::Result<ID3D12Resource> {
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain object creation; the out parameter is a live local.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            },
+            initial,
+            None,
+            &mut made,
+        )?
+    };
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// Write `bytes` on the CPU into an upload buffer, have the card copy them into a readback
+/// buffer, wait for it, and read them back.
+///
+/// This is the whole of the memory machinery decision A rests on, without a shader: the
+/// CPU writes the bytes once, the card moves them, and the answer that comes back is the
+/// title's bytes rather than a copy maintained by a per-frame walk.
+pub fn round_trip(bytes: &[u8]) -> windows::core::Result<Vec<u8>> {
+    let device = device()?;
+    let size = bytes.len().max(1) as u64;
+    let from = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, size)?;
+    let to = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, size)?;
+    // SAFETY: a live resource made in an upload heap, written once while nothing reads it.
+    unsafe {
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        from.Map(0, None, Some(&mut at))?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        from.Unmap(0, None);
+    }
+    let queue: ID3D12CommandQueue = {
+        // SAFETY: plain object creation.
+        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })? }
+    };
+    // SAFETY: plain object creation, and a list used once.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+        list.CopyBufferRegion(&to, 0, &from, 0, size);
+        list.Close()?;
+        let generic: ID3D12CommandList = list.cast()?;
+        queue.ExecuteCommandLists(&[Some(generic)]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        queue.Signal(&fence, 1)?;
+        fence.SetEventOnCompletion(1, event)?;
+        let waited = WaitForSingleObject(event, INFINITE);
+        let _ = CloseHandle(event);
+        if waited != windows::Win32::Foundation::WAIT_EVENT(0) {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        to.Map(0, None, Some(&mut at))?;
+        let mut back = vec![0u8; bytes.len()];
+        std::ptr::copy_nonoverlapping(at as *const u8, back.as_mut_ptr(), bytes.len());
+        to.Unmap(0, None);
+        Ok(back)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_bytes_of_the_title_go_to_the_card_and_come_back() {
+        let written = [7u8, 11, 13, 17, 19, 23, 29, 31];
+        let back = super::round_trip(&written).expect("a round trip");
+        assert_eq!(back, written, "the card must see the title's own bytes");
+    }
+
     #[test]
     fn a_device_can_be_made_and_answers() {
         let device = match super::device() {
