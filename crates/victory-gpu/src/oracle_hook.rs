@@ -45,8 +45,10 @@ fn window() -> Option<(u64, u64)> {
 }
 
 /// Note the frame a present begins, so that the window is about this frame.
-pub(crate) fn at_frame(frame: u64) {
-    FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn at_frame(_frame: u64) {
+    // (Our own count, not the title's: the boundary is ours to number, and a title's frame number
+    // is not promised to move one at a time.)
+    FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the frame under way is one the window asks for.
