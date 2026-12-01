@@ -11,7 +11,14 @@
 //! can still put our work back on the title's critical path.
 //!
 //! Written against a [`Backend`] a test drives by hand, so that the ordering and the
-//! back-pressure are pinned down before any of this points at a device.
+//! back-pressure are pinned down before any of this points at a device. The device is
+//! there too (`d3d12`, behind the non-default `device` feature): the same rules with a
+//! real copy queue, one command list per in-flight slot and one fence, and one test that
+//! puts a clock on the claim this crate exists for — [`Lane::submit`] returns to the
+//! title's thread long before the card is done with the frame.
+
+#[cfg(feature = "device")]
+pub mod d3d12;
 
 /// A frame as far as the lane is concerned: a number and its work.
 #[derive(Clone, Debug, PartialEq, Eq)]

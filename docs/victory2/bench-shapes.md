@@ -274,3 +274,73 @@ The whole-resident frames in the same test, for scale: `memcpy` 149–392 µs fo
 ~300 µs rather than ~25 µs: the first `Close` on a fresh list pays the driver's own set-up, so
 frame 0 is a warm-up and not a steady number — the same effect `frame_costs` steps around with
 one untimed rep.
+
+## S2 v0: the lane on a real queue, and the clock that proves `submit` returns
+
+`crates/victory2-lane`'s rules were written against a `Backend` a test drives by hand. The
+device behind that trait (`src/d3d12.rs`) is a **copy** queue, `slots` command lists with one
+allocator each, and one fence; the test that puts a clock on it is `tests/device.rs`, behind
+the crate's non-default `device` feature. `[[test]] required-features = ["device"]` keeps the
+device test out of a `cargo test --workspace` run, so the workspace stays device-free.
+
+**The measurement** — `cargo test -p victory2-lane --features device --release -- --nocapture`,
+NVIDIA GeForce RTX 5070 Ti, three runs. `submit` is the microseconds the call took on the
+title's thread (record, close, `ExecuteCommandLists`, `Signal`); `fence` is how long the fence
+behind that same frame took to be reached **after** `submit` had already returned:
+
+| frame work | submit µs, three runs | fence µs, three runs |
+|---|---|---|
+| 1 MiB | 61 / 17 / 31 | 88 / 92 / 87 |
+| 4 MiB | 20 / 25 / 17 | 235 / 237 / 235 |
+| 16 MiB | 17 / 21 / 14 | 888 / 833 / 1,048 |
+| 64 MiB | 46 / 14 / 33 | 3,612 / 3,649 / 3,845 |
+| 128 MiB | 40 / 38 / 42 | 7,261 / 6,836 / 7,498 |
+
+The claim is asserted twice, and neither way is "it looked fast": on the clock
+(`fence` > `submit`, by 40 to 180 times at 16 MiB and above, and the lane reports
+`waited() == (0, 0)` because it never made the title wait), and on the **fence** — at the
+moment `submit` returned, the value it had just signalled was still ahead of
+`GetCompletedValue()`. A card that had already finished the frame would fail that.
+
+**Back-pressure, in the same test.** Capacity 2, two 64 MiB frames handed over, then a third
+submission: it blocked 2,609 to 4,057 µs — a real block, well over a fence read — the lane
+counted exactly one wait (`waited() == 1`), the backend's own record of what it waited for was
+`[101]` (the oldest, one frame), and `in_flight()` was 2 afterwards, so one frame left and one
+entered. The remaining pair then drained in 3,037 to 4,872 µs more: wait plus drain is about
+the card time of **both** frames, which is what "waited for one of two" looks like. `reap`
+returned the completions in the order they were handed over (`[102, 103]`), and four frames in
+a capacity-4 lane were handed over with no wait at all and reaped as `[201, 202, 203, 204]`.
+
+### Shapes and traps
+
+- **One allocator and one list per in-flight slot, not one of each.** A command allocator may
+  not be reset while the card may still be executing a list recorded from it, and a list may
+  not be reset while it may still be executing. `begin` takes the next slot and, before
+  `Reset`, waits on the fence value that slot last signalled if the card has not reached it.
+  With the lane's capacity no larger than the slot count that wait never happens; it is there
+  so that being handed more frames than the lane allows is slow rather than wrong.
+- **A list from `CreateCommandList` is already recording, and `Reset` refuses a recording
+  list.** Close it once at creation, then every `begin` starts from `Reset` — the same fact
+  `victory2-s1`'s `Machine::new` records.
+- **A copy list carries no barrier.** An upload-heap source sits in `GENERIC_READ` and the
+  readback destination in `COPY_DEST`, both copy-compatible, so `CopyBufferRegion` needs no
+  transition. This is also why the failure S1 costed (a shader-read state inside a barrier on
+  a copy queue, refused at `Close()` with `E_INVALIDARG`) cannot arise on this path.
+- **Every slot's first use pays the driver's set-up.** One warm-up frame is not enough: with
+  only slot 0 warmed, the next slot's first `Close` read **312 µs** against 14–46 µs after all
+  eight slots had been used once. The warm-up now hands over one frame per slot and throws
+  them away, as `frame_costs` does with its untimed rep.
+- **A hand-over on a queue that has work in it is not free either.** In the capacity-2 part,
+  the record and the signal *after* the wait cost **499 to 658 µs** while two 64 MiB copies
+  were outstanding, against 14 to 46 µs for the same shape on an idle queue. That is driver
+  time under contention, not a constant to add to a frame's bill; it is reported, not modelled.
+
+### What the numbers do and do not say
+
+`submit` is 14 to 61 µs whatever the frame's size, and the card's time behind it is
+milliseconds — at 64 MiB, one hand-over is about **1/100** of the frame it starts. That is
+decision C's claim, with a clock on it. What this does **not** say: the lane is not wired into
+`victory.exe`. `victory2-lane` has no dependents in this workspace, the device lives behind a
+non-default feature, and the backend here copies one buffer into another — a real frame's
+work would be the frame's own command lists. The ordering and back-pressure rules are the same
+whichever lists the queue receives.

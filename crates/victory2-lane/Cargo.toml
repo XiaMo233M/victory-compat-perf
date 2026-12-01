@@ -7,6 +7,25 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[dependencies]
+[features]
+# The device behind the lane: a D3D12 copy queue, one command list per in-flight slot and
+# one fence. Off by default, so that the rules above this line stay pure logic and a
+# `cargo test --workspace` run never makes a device. `cargo test -p victory2-lane
+# --features device -- --nocapture` runs the one device test.
+device = ["dep:windows"]
 
-[dev-dependencies]
+[dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[[test]]
+name = "device"
+path = "tests/device.rs"
+# (Built and run only with `--features device`: a workspace test run stays device-free.)
+required-features = ["device"]

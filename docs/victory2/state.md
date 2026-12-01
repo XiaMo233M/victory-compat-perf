@@ -7,7 +7,8 @@ by whoever continues.
 
 ## What is built, and tested
 
-Seven crates of rules and machinery, and two that touch the device. **67 tests, all green**,
+Seven crates of rules and machinery, and two that touch the device. **67 tests in a
+`cargo test --workspace` run, 68 with `victory2-lane`'s `device` feature on**, all green,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
@@ -16,7 +17,7 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests, 
 | `victory2-mem` | where a resource lives: video memory first; mapped only for a resource rewritten every frame and read once front to back whose copy cannot ride the frame's own submission, and then only below 64 KiB | 11 |
 | `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
-| `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
+| `victory2-lane` | the title hands a frame over and has control back; any wait is reported — and, since S2 v0, measured on a real copy queue | 7 `+ 1 device (feature)` |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
 | `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 11 |
 | `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 10 |
@@ -59,6 +60,18 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests, 
   of recording, and 137–171 µs of submit-and-wait, which is card time on the CPU and belongs
   to the lane, not to the accounting (`docs/victory2/bench-shapes.md`). What it does **not**
   prove: the page list is declared by the test, not by the kernel's write watch.
+- **S2 v0: the lane's promise holds on a real card** (`victory2-lane`, `--features device`).
+  A D3D12 copy queue, one command list per in-flight slot and one fence behind the `Backend`
+  trait; `tests/device.rs` hands a 64 MiB frame over and reads the clock twice — `submit`
+  returned in **14 to 46 µs** (three runs), the fence behind that same frame was reached
+  **3,612 to 3,845 µs later**, and at the moment `submit` returned the card had *not* reached
+  the value the frame had just signalled. At 128 MiB: 38 to 42 µs against 6,836 to 7,498 µs.
+  With the lane at capacity 2, the third submission blocked **2,609 to 4,057 µs for one
+  frame** — the oldest, `[101]` in the backend's own record, one wait in the lane's count —
+  the other frame was still in flight, and the pair then drained in 3,037 to 4,872 µs more, so
+  the wait plus the drain is the card time of *both*. Numbers and the traps behind them:
+  `docs/victory2/bench-shapes.md`. **Not on `victory.exe`'s path**: the crate has no
+  dependents and the device is behind a non-default feature.
 - **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
   256-word upload buffer, one descriptor table of two ranges (a raw SRV at `t0`, a raw UAV at
   `u0`), one group of 64 threads, each adding four words and storing into its own slot; the
@@ -81,6 +94,7 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests, 
 | the card's read of video memory against a mapped upload buffer | 57 to 104 times |
 | what a copy costs the CPU that a mapping does not | 0.80 to 1.60 µs when the copy rides the frame's list; 10.0 to 20.5 µs with a list and submission of its own |
 | card time the same copy wins back | 12.4 µs at 1 MiB, 130.7 µs at 4 MiB |
+| the lane's hand-over against the card's time behind it | 14 to 61 µs of `submit`, against 3.6 to 3.8 ms at 64 MiB and 6.8 to 7.5 ms at 128 MiB |
 
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
@@ -169,6 +183,18 @@ the way to get a complete recording.
    slots and fence-gated reuse, and the frame's read set from a hand-built frame description
    (§6.3). The page-rounding inflation (`SEND[0] / SEND[2]`) is still the one number that can
    change the shape of that step, and it is still unmeasured.
+5. **S2 v0 — done, and it is a rule proven on a device rather than one wired into the game.**
+   `victory2-lane` now has a D3D12 backend behind a non-default `device` feature: a copy
+   queue, one command list and allocator per in-flight slot, one fence. `begin` records,
+   closes, executes and signals and waits for nothing; `wait_one` blocks on the oldest frame
+   only; `finished` reads the fence without blocking. The one device test reports the clock
+   twice per frame size (hand-over against card time) and pins the ordering and the
+   back-pressure with the backend's own record of what it waited for. **It is not on
+   `victory.exe`'s path**: the crate has no dependents, the feature is off by default, and a
+   `cargo test --workspace` run still makes no device. What S2 needs next is the other half of
+   the claim — the lane driving the *frame's own* command lists (`victory2-s1`'s prelude)
+   rather than a stand-in copy, and a title thread shown to lose nothing while the queue is
+   deep.
 
 ## Shapes that cost attempts, now written down
 
@@ -177,8 +203,12 @@ an empty root signature, the six arguments of `CreateCommittedResource`, why
 `SetComputeRootUnorderedAccessResourceView` does not exist in `windows` 0.62, the two HLSL
 mistakes (`out` is reserved; an unguarded multi-thread write is `X3694`), and — since S3 —
 the two-range table, the heap handles, the raw views' required flags, the transition barrier
-a read-back needs, and the mapped read-back. Read it before writing device code: the same
-shapes have cost this project four attempts.
+a read-back needs, and the mapped read-back. Since S2 v0 it also holds the lane's shapes: one
+allocator and one list per in-flight slot, a list from `CreateCommandList` that is already
+recording, a copy list that needs no barrier, and the two things the first numbers hid (each
+slot's first use pays the driver's set-up; a hand-over on a queue with work in it is hundreds
+of microseconds, not tens). Read it before writing device code: the same shapes have cost this
+project four attempts.
 
 ## Device tests must not run in parallel
 
