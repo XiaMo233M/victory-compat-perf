@@ -1,0 +1,50 @@
+# The bandwidth bench: the shapes, already established
+
+Two attempts at `crates/victory2-bench` ran out of budget on `windows` 0.62 API shapes,
+not on the measurement. This note exists so that a third attempt starts from the
+answers instead of rediscovering them. Everything below was checked against code in
+this repository that already compiles; the line numbers are the evidence.
+
+## What the crate needs
+
+- A crate of its own (`crates/*` is a workspace member automatically), depending on
+  `windows` with the same features `crates/victory-gpu/Cargo.toml` names, plus
+  `Win32_Security` (for `CreateEventW`).
+- `D3D_FEATURE_LEVEL_12_0` comes from `Win32::Graphics::Direct3D`, not from
+  `Direct3D12`.
+
+## Shapes that must be copied, not composed
+
+| call | where the working shape is |
+|---|---|
+| `D3D12CreateDevice` | `host.rs`, the device creation there; the return must be bound to a named type when the never-type fallback is involved (edition 2024 makes it an error) |
+| `CreateCommittedResource` (6 arguments), `D3D12_RESOURCE_DESC` with `Alignment: 0` | `host.rs:259-290` |
+| `CreateDescriptorHeap` | `book.rs:259` |
+| `D3DCompile` (11 arguments) | `compose.rs:45-65` |
+| `CreateRootSignature(0, &code)` — the second argument is `&[u8]` | `ambient.rs:362` |
+| PSO's root signature field: `pRootSignature: std::mem::transmute_copy(&root)`, with `root: Option<ID3D12RootSignature>` | `ambient.rs:362-368` |
+| `CreateCommandList`, then `Interface::cast` once into `ID3D12CommandList` and keep that; later `ExecuteCommandLists(&[Some(list.clone())])` needs no cast | `host.rs:231` |
+
+An **empty** root signature needs no compiled blob: four `u32`s written by hand —
+`[1, 0, 0, 0]` (version 1, no flags, no parameters, no static samplers).
+
+`SetComputeRootUnorderedAccessResourceView` **does not exist** in 0.62. Read and write
+through a descriptor table instead: two descriptors in a `CBV_SRV_UAV` heap (a raw SRV
+and a raw UAV), then `SetComputeRootDescriptorTable(0, gpu_handle)`; see `raw_at` for
+how a GPU handle is taken.
+
+## Two traps that cost a whole attempt each
+
+1. `let _: () = unsafe { CALL(...)? };` is not a statement — the `?` belongs outside the
+   `unsafe` block, and the bindings must have names.
+2. Edition 2024 turned the never-type fallback into an error: a call whose result is
+   `Result<()>` must be bound (`let created = unsafe { ... };`) before `?`.
+
+## What the bench must show
+
+The same bytes and the same dispatch, once from an upload heap and once from video
+memory, at 4, 64 and 256 MiB, timing from before `ExecuteCommandLists` to after
+`WaitForSingleObject` returns on the fence — the card's time, not the CPU's estimate.
+Three medians a size. The number that matters is the ratio, because it decides how much
+of the working set may live in upload memory (see the conservative split in
+`docs/victory2/design.md`).
