@@ -77,3 +77,21 @@ The route that remains: build a `D3D12_ROOT_SIGNATURE_DESC` with no parameters a
 `D3D12SerializeVersionedRootSignature` (or `D3D12SerializeRootSignature`), then pass that
 blob's bytes to `CreateRootSignature`. Recorded here because the four-word claim was
 repeated twice before it was tried on a device.
+
+## Serialising an empty root signature: three import facts, for the next attempt
+
+The route through `D3D12SerializeRootSignature` needs a `D3D12_ROOT_SIGNATURE_DESC` with no
+parameters, then `CreateRootSignature(0, blob bytes)`. Three things about the bindings, found
+by compiling:
+
+1. **`ID3DBlob` lives in `Win32::Graphics::Direct3D`, not in `Direct3D12`.** This crate
+   already imports it from there; importing it again from `Direct3D12` is
+   `E0432: unresolved import`.
+2. **`D3D_ROOT_SIGNATURE_VERSION_1` is not in `Win32::Graphics::Direct3D`.** The compiler's
+   own suggestion is to refer to it directly, which locates it in the `Direct3D12` module
+   alongside the call.
+3. After those two, one `E0282` remains (a type annotation the call needs), which is where
+   the attempt stopped.
+
+The four-word attempt before this one is recorded above: `[1,0,0,0]` is refused with
+`E_INVALIDARG`.
