@@ -31,9 +31,12 @@ best — video memory — and the title's bytes reach it through a heap both can
 (`D3D12_HEAP_TYPE_UPLOAD`, or a custom heap with the same property): one copy of the
 ranges the title changed, when it changes them, not a copy of everything every frame.
 A resource the card writes alone goes to a default heap; one the card writes and the
-title reads back, to a readback heap. Only a small resource the title rewrites every
-frame and the card reads once, front to back, keeps a permanent mapping instead of a
-copy a frame.
+title reads back, to a readback heap. A permanent mapping is kept for one case only:
+a small resource the title rewrites every frame, that the card reads once front to
+back, and whose copy cannot ride a command list the frame already submits — and then
+only below 64 KiB. Everything else is copied, because the copy is cheaper on the
+card's time at every size measured and on the CPU's time as well once it rides the
+frame's own list.
 
 What this gives up: write-combined reads by the CPU are slow, and a resource must be
 told apart as "written by the CPU" or "written by the card" when it is created, not
@@ -160,29 +163,53 @@ So, per frame, for a resource the title rewrites every frame and the card reads 
 | 64 MiB | 5,836 | 1,690 + 60 |
 | 256 MiB | 21,475 | 6,762 + 376 |
 
-Three consequences, and they are what the rule says now.
+#### The CPU side of the same trade, measured
+
+The 1 MB line that used to sit below this table rested on one number nobody had measured: the
+CPU a copy costs that a mapping does not. It is measured now (`docs/victory2/bandwidth.md`,
+`crates/victory2-dev`: wall clock on the submit thread, 40 reps a step a size, medians of five
+processes), split into the steps a frame pays:
+
+| bytes | `CopyBufferRegion` alone | reset + copy + close | `ExecuteCommandLists` | the write both routes pay |
+|---|---|---|---|---|
+| 64 KiB | **0.80 µs** | 3.90 | 6.10 | 1.40 |
+| 1 MiB | **1.00** | 6.30 | 9.90 | 30.10 |
+| 4 MiB | **1.60** | 8.40 | 12.10 | 120.60 |
+
+So the only thing a mapping wins is a **command**: 0.80 to 1.60 µs when the copy rides a list
+the frame already submits, or — when it cannot — a whole list and submission of its own, 10.0
+to 20.5 µs. Set against the card's side, the copy is ahead at every size measured, by 12.4 µs
+at 1 MiB and 130.7 µs at 4 MiB: an order bigger than the command at the first and 80 times
+bigger at the second.
+
+Four consequences, and they are what the rule says now.
 
 1. **A resource the card reads heavily belongs in video memory at every size.** 57x to 104x
    per byte is not a threshold to weigh: 1.45 TB/s against 23.9 GB/s is the difference
    between a frame and a slideshow. This is the branch that protects the frame.
-2. **The 1 MB line below which a small rewritten resource is mapped is not a bandwidth
-   result.** In card time the copy wins at every size measured, the 1 MiB row included
-   (30.8 µs against 43.9 µs). What the line marks is where *one host read stops being
-   negligible*: at or below 1 MiB both routes cost under ~45 µs of a frame, so card time
-   cannot tell them apart, and the mapping is chosen on **CPU cost** — no command list, no
-   submission, no fence a frame, against three for a copy. That CPU side is **not measured**;
-   it is the one number this rule still rests on.
-3. **A small resource is mapped only in the shape the measurement used.** The kernel read
+2. **No resource is mapped for being small and rewritten every frame.** The line is zero. It
+   stood at 1 MiB on the guess that a frame's copy costs the CPU a list and a submission; the
+   command is 0.80 to 1.60 µs, and it wins back 12.4 to 130.7 µs of the card's time, so the
+   copy route is ahead on both sides. `victory2-mem` therefore takes the frame's shape as an
+   input — `Submission` — instead of pretending there is one.
+3. **The one exception is a copy that cannot ride the frame's own list, and its line is
+   64 KiB.** Its own list and submission cost 10.0 to 20.5 µs, which at 64 KiB is an order
+   above the ~0.8 µs of card time the copy wins back there, is down to a few microseconds at
+   1 MiB (16.2 against 12.4), and is reversed by 4 MiB (20.5 against 130.7). 64 KiB is the
+   last size at which the mapping is plainly ahead. If a per-resource copy ever has to bring
+   its own submission, that is the line it gets; nothing else is mapped.
+4. **A small resource is mapped only in the shape the measurement used.** The kernel read
    front to back, once — the best case a mapping will ever have, since a mapped read stalls
    the draws waiting on it while a copy runs on its own engine. So a resource the card reads
    more than once a frame, or reads scattered (a texture through its own coordinates, a mesh
-   through its indices), is not mapped at any size. `CardReads` in `victory2-mem` is that
-   guard; it is a rule drawn *from* the measurement of one shape, not a measurement of the
-   other two.
+   through its indices), is not mapped at any size, the 64 KiB exception included. `CardReads`
+   in `victory2-mem` is that guard; it is a rule drawn *from* the measurement of one shape,
+   not a measurement of the other two.
 
 What is not measured, and is therefore not claimed: how many times a frame the card reads a
-given resource, the CPU cost of the two routes, scattered reads from a mapping, and the copy
-engine under a loaded frame (a frame already copies about 42 MB of the title's bytes).
+given resource, scattered reads from a mapping, the copy engine under a loaded frame (a frame
+already copies about 42 MB of the title's bytes), and where exactly the crossover sits between
+1 MiB and 4 MiB for a copy that must bring a list of its own.
 
 The point that survives either way: the decision belongs to the resource, not to the frame,
 and the per-frame walk of every page is what has to go.

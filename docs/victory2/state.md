@@ -7,7 +7,7 @@ by whoever continues.
 
 ## What is built, and tested
 
-Seven crates of rules and machinery, and two that touch the device. **66 tests, all green**,
+Seven crates of rules and machinery, and two that touch the device. **67 tests, all green**,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
@@ -19,7 +19,7 @@ Seven crates of rules and machinery, and two that touch the device. **66 tests, 
 | `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
 | `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 11 |
-| `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 9 |
+| `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 10 |
 
 ## What is proven on this machine
 
