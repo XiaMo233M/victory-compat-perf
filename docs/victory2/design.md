@@ -150,3 +150,20 @@ So the rule needs a second axis, which is a measurement before it is a design:
 
 The point that survives either way: the decision belongs to the resource, not to the
 frame, and the per-frame walk of every page is what has to go.
+
+### The rule as it stands until the numbers arrive
+
+Conservative on purpose, so that nothing is built on an unmeasured assumption:
+
+- **Upload, mapped once:** a resource the title rewrites often and the card reads a
+  little — constant buffers, small per-frame tables. Here upload is strictly better:
+  the alternative is a copy every frame.
+- **Video memory, uploaded once when the title writes:** geometry, textures, anything
+  the card reads a lot and the title writes rarely. A dirty copy, but paid when the
+  title writes, not every frame.
+- **The threshold to revisit:** only move a large, read-heavy resource to upload if the
+  card's read bandwidth from upload is at least half of its read from video memory. That
+  number is being measured (`crates/victory2-bench`); until it exists, this stays the rule.
+
+Either way the per-frame walk of every page is gone, which is the part that costs the
+first layer 22 ms.
