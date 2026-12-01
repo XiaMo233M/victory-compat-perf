@@ -104,3 +104,15 @@ The route through the serialiser works, and the `E0282` above was the **untyped 
 `ID3DBlob` taken from `Direct3D` while `D3D_ROOT_SIGNATURE_VERSION_1` comes from `Direct3D12`,
 `D3D12SerializeRootSignature` produces a blob and `CreateRootSignature(0, bytes)` accepts it.
 Verified on the machine: `an_empty_root_signature_is_made` passes.
+
+## A pipeline is validated against its root signature
+
+`CreateComputePipelineState` refused a shader that binds `t0`/`u0` under an **empty** root
+signature with `E_INVALIDARG (0x80070057)`. The description was otherwise right — the shape
+that works is `pRootSignature: transmute_copy(&Some(signature))` and
+`CS: D3D12_SHADER_BYTECODE { pShaderBytecode, BytecodeLength }` from the blob — so the fault
+was the pairing, not the call.
+
+Consequence for the next step: the reading kernel needs a root signature **with a parameter**
+(a descriptor table), not the empty one. An empty signature admits only a shader that binds
+nothing, which is what the passing test uses.

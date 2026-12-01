@@ -274,8 +274,46 @@ pub fn empty_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D
     unsafe { device.CreateRootSignature(0, bytes) }
 }
 
+/// The compute pipeline: the empty root signature and the compiled shader.
+///
+/// The root signature goes into the description the way this repository already puts it
+/// there: `transmute_copy` of an option, because the field is a raw pointer and the
+/// interface is what the runtime wants behind it.
+pub fn compute_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    shader: &ID3DBlob,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_SHADER_BYTECODE,
+    };
+    let held = Some(root.clone());
+    // SAFETY: a live blob; its bytes outlive the call, which copies what it needs.
+    let (code, size) = unsafe { (shader.GetBufferPointer(), shader.GetBufferSize()) };
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: the option holds a live interface, which is what the field means.
+        pRootSignature: unsafe { std::mem::transmute_copy(&held) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code, BytecodeLength: size },
+        ..Default::default()
+    };
+    // SAFETY: a live description naming a live signature and a live blob.
+    unsafe { device.CreateComputePipelineState(&desc) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_compute_pipeline_is_made() {
+        // (A pipeline is validated against its root signature's bindings: a shader that
+        // binds nothing is what an empty signature admits. The reading kernel below needs a
+        // descriptor table, which is the next step.)
+        const SOURCE: &str = "[numthreads(1, 1, 1)]\n\
+            void cs(uint id : SV_DispatchThreadID) { }\n";
+        let device = super::device().expect("a device");
+        let root = super::empty_root_signature(&device).expect("a root signature");
+        let shader = super::compile(SOURCE, "cs", "cs_5_1").expect("a shader");
+        super::compute_pipeline(&device, &root, &shader).expect("a compute pipeline");
+    }
     #[test]
     fn an_empty_root_signature_is_made() {
         let device = super::device().expect("a device");
