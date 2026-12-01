@@ -300,8 +300,79 @@ pub fn compute_pipeline(
     unsafe { device.CreateComputePipelineState(&desc) }
 }
 
+/// A root signature with one descriptor table: one SRV at `t0`, visible to every stage.
+///
+/// The reading kernel binds a buffer, so it needs a parameter — an empty signature refuses
+/// it (the pipeline is validated against the signature's bindings, `bench-shapes.md`).
+pub fn table_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12SerializeRootSignature, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+        D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL, D3D_ROOT_SIGNATURE_VERSION_1,
+    };
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let parameter = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: &range,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 1,
+        pParameters: &parameter,
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    serialise_and_make(device, &desc, D3D_ROOT_SIGNATURE_VERSION_1)
+}
+
+/// Serialise `desc` and make a root signature of it, with the serialiser's own reason on
+/// failure — never a bare HRESULT.
+fn serialise_and_make(
+    device: &ID3D12Device,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_ROOT_SIGNATURE_DESC,
+    version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION,
+) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D12::D3D12SerializeRootSignature;
+    let mut blob: Option<ID3DBlob> = None;
+    let mut why: Option<ID3DBlob> = None;
+    let serialised = unsafe { D3D12SerializeRootSignature(desc, version, &mut blob, Some(&mut why)) };
+    if let Err(error) = serialised {
+        let said = why.map(|blob| unsafe {
+            let at = blob.GetBufferPointer() as *const u8;
+            let len = blob.GetBufferSize();
+            String::from_utf8_lossy(std::slice::from_raw_parts(at, len)).into_owned()
+        });
+        return Err(match said {
+            Some(text) => windows::core::Error::new(error.code(), format!("{error}: {text}")),
+            None => error,
+        });
+    }
+    let blob = blob.ok_or_else(windows::core::Error::empty)?;
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    unsafe { device.CreateRootSignature(0, bytes) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_table_root_signature_is_made() {
+        let device = super::device().expect("a device");
+        super::table_root_signature(&device).expect("a signature with a table");
+    }
+
     #[test]
     fn a_compute_pipeline_is_made() {
         // (A pipeline is validated against its root signature's bindings: a shader that

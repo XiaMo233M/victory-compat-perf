@@ -116,3 +116,22 @@ was the pairing, not the call.
 Consequence for the next step: the reading kernel needs a root signature **with a parameter**
 (a descriptor table), not the empty one. An empty signature admits only a shader that binds
 nothing, which is what the passing test uses.
+
+## A root signature with a descriptor table, first try
+
+The shape that works, for the next reader:
+
+```
+D3D12_DESCRIPTOR_RANGE { RangeType: SRV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0,
+                         OffsetInDescriptorsFromTableStart: 0 }
+D3D12_ROOT_PARAMETER { ParameterType: DESCRIPTOR_TABLE,
+                       Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable:
+                           D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range } },
+                       ShaderVisibility: ALL }
+D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: &parameter, NumStaticSamplers: 0,
+                            pStaticSamplers: null(), Flags: NONE }
+```
+
+The union field in `windows` 0.62 is `Anonymous`, holding `D3D12_ROOT_PARAMETER_0`. Serialised
+through `D3D12SerializeRootSignature` and made with `CreateRootSignature(0, bytes)`; verified
+on the machine (`a_table_root_signature_is_made`).
