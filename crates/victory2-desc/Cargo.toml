@@ -1,0 +1,12 @@
+[package]
+name = "victory2-desc"
+description = "Which descriptor entries a binding rewrites: identity slots, and only what changed (see docs/victory2/design.md, B)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
