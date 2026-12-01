@@ -782,6 +782,7 @@ name = "victory2-s1"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "windows-sys",
 ]
 
 [[package]]

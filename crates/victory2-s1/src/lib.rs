@@ -21,6 +21,15 @@
 //! frame copies the whole resident and reads no page list at all — the behaviour of the first
 //! layer's stage today. Nothing else in the repository calls this crate, so off means exactly
 //! that and nothing more.
+//!
+//! `VICTORY2_S1_WATCH=1` replaces the declared list with the kernel's own answer
+//! ([`Watch`], §2.1). It is a second switch and off by default too: with it off the caller's
+//! declaration is what the frame reads, exactly as before.
+
+// The kernel's write watch: the source the design's §2.1 names, and the calls that answer §8
+// item 6 (is the title's own memory watchable?) with the kernel's own codes.
+pub mod watch;
+pub use watch::Watch;
 
 // ---------------------------------------------------------------------------------
 // The rules, with no device in them: what one resident's page list becomes this frame.
@@ -195,6 +204,9 @@ pub const WHOLE_SWITCH: &str = "VICTORY2_UPLOAD";
 /// `VICTORY2_VERIFY_DROP=1`: do not record the frame's runs, so a byte comparison must fail
 /// at the page they would have carried (§6.1 step 6 — a check that cannot fail is not one).
 pub const DROP_SWITCH: &str = "VICTORY2_VERIFY_DROP";
+/// `VICTORY2_S1_WATCH=1`: the dirty pages are the kernel's answer ([`Watch::take`], §2.1) and not
+/// the caller's declaration. **Off** unless asked; a title range whose ask fails goes whole (§2.4).
+pub const WATCH_SWITCH: &str = "VICTORY2_S1_WATCH";
 
 /// The three switches v0 has, as values, so that a test names them instead of the environment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +217,8 @@ pub struct Switches {
     pub whole: bool,
     /// Record the runs but do not send them: the falsified run of §6.1.
     pub drop_runs: bool,
+    /// Take the dirty pages from the kernel's watch instead of the caller's declaration (§2.1).
+    pub watch_pages: bool,
 }
 
 impl Switches {
@@ -219,6 +233,11 @@ impl Switches {
         Self { upload_pages: true, ..Self::default() }
     }
 
+    /// The dirty pages from the kernel's watch, as the watched test runs them.
+    pub fn watched() -> Self {
+        Self { upload_pages: true, watch_pages: true, ..Self::default() }
+    }
+
     /// Read the three environment variables from [`Switches::off`]: a variable that is not
     /// exactly `1` (or `whole` for `VICTORY2_UPLOAD`) leaves its switch off.
     pub fn from_env() -> Self {
@@ -227,6 +246,7 @@ impl Switches {
             upload_pages: on(SWITCH),
             whole: std::env::var(WHOLE_SWITCH).is_ok_and(|value| value.trim() == "whole"),
             drop_runs: on(DROP_SWITCH),
+            watch_pages: on(WATCH_SWITCH),
         }
     }
 }
@@ -610,6 +630,51 @@ impl Resident {
         })
     }
 
+    /// One frame whose dirty pages come from **the kernel's watch** (§2.1) instead of a declared
+    /// list: the switch [`WATCH_SWITCH`] turned on, and `watch` being the title's own memory.
+    ///
+    /// The ask happens once a frame, whatever the plan turns out to be, because the kernel's bits
+    /// must be consumed by the frame that covers them: a frame that sends the whole resident
+    /// covers every page, so its answer is taken and dropped, not carried into the next frame. And
+    /// when the ask **fails** — a range that is not watched, which is what a physical-page view is
+    /// (§8 item 6) — the whole resident goes, never nothing (§2.4: "memory not watchable → the
+    /// call fails, and the fallback must be `Whole`").
+    pub fn frame_from_watch(
+        &mut self,
+        machine: &mut Machine,
+        watch: &mut Watch,
+        switches: &Switches,
+    ) -> windows::core::Result<Frame> {
+        if (watch.len() as u64) < self.len {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        let mut plan_whole = *switches;
+        // With the switch off nothing is asked and the whole resident goes: the stage's behaviour
+        // today, because no page list was declared in this call.
+        if !switches.watch_pages {
+            plan_whole.whole = true;
+            return self.frame(machine, watch.bytes(), &Pages::empty(), &plan_whole);
+        }
+        let dirty = match watch.take_result() {
+            // The pages the ask named, planned against a resident that is not waiting for its
+            // creation upload: one ask serves the reservation, and v0's reservation is the
+            // resident's own.
+            Ok(pages) if !self.whole && !switches.whole && switches.upload_pages => Pages::new(0, pages),
+            // The whole resident goes anyway (creation, or a switch that asks for it), so the
+            // frame covers every page the ask named: the answer is dropped here.
+            Ok(_) => {
+                plan_whole.whole = true;
+                Pages::empty()
+            }
+            // Not watchable, or the ask failed: the whole resident, never nothing.
+            Err(_) => {
+                plan_whole.whole = true;
+                Pages::empty()
+            }
+        };
+        self.frame(machine, watch.bytes(), &dirty, &plan_whole)
+    }
+
     /// The resource's bytes as the card has them: a copy into a readback buffer, the list
     /// executed and waited for, the buffer mapped. The resident is moved to `COPY_SOURCE` and
     /// back, so the card's next frame still finds it where the draws want it.
@@ -762,7 +827,9 @@ mod tests {
         assert!(!off.upload_pages, "VICTORY2_S1_UPLOAD is off by default");
         assert!(!off.whole, "VICTORY2_UPLOAD is not `whole` by default");
         assert!(!off.drop_runs, "VICTORY2_VERIFY_DROP is off by default");
+        assert!(!off.watch_pages, "VICTORY2_S1_WATCH is off by default");
         assert!(Switches::pages().upload_pages);
+        assert!(Switches::watched().watch_pages);
         assert_eq!(Switches::off(), Switches::default());
     }
 
@@ -774,7 +841,7 @@ mod tests {
         // because another thread reading the environment at the same time is undefined
         // behaviour; nothing else in this crate reads it, and the variables are put back as
         // they were before this returns.)
-        let names = [SWITCH, WHOLE_SWITCH, DROP_SWITCH];
+        let names = [SWITCH, WHOLE_SWITCH, DROP_SWITCH, WATCH_SWITCH];
         let saved: Vec<Option<String>> =
             names.iter().map(|name| std::env::var(name).ok()).collect();
         // SAFETY: as above — this is the only place in the crate that writes the environment,
@@ -783,16 +850,19 @@ mod tests {
             std::env::set_var(SWITCH, "1");
             std::env::set_var(WHOLE_SWITCH, "whole");
             std::env::set_var(DROP_SWITCH, "1");
+            std::env::set_var(WATCH_SWITCH, "1");
         }
         let on = Switches::from_env();
         assert!(on.upload_pages, "VICTORY2_S1_UPLOAD=1 turns the page upload on");
         assert!(on.whole, "VICTORY2_UPLOAD=whole asks for the whole resident");
         assert!(on.drop_runs, "VICTORY2_VERIFY_DROP=1 drops the run");
+        assert!(on.watch_pages, "VICTORY2_S1_WATCH=1 takes the pages from the kernel");
         // SAFETY: as above.
         unsafe {
             std::env::set_var(SWITCH, "0");
             std::env::set_var(WHOLE_SWITCH, "1");
             std::env::set_var(DROP_SWITCH, "");
+            std::env::set_var(WATCH_SWITCH, "");
         }
         assert_eq!(Switches::from_env(), Switches::off(), "only `1` (and `whole`) turns one on");
         // SAFETY: as above, and the values are the ones that were there before this test.
@@ -961,5 +1031,70 @@ mod tests {
             assert_eq!(offset % 4, 0, "offset {offset} is 4-byte aligned");
             assert_eq!(bytes % 4, 0, "{bytes} bytes keeps the end aligned");
         }
+    }
+
+    /// §2.1's seam, with the switch on: the dirty pages are **the kernel's answer** for the title's
+    /// own memory, and the card's bytes are still the title's, byte for byte.
+    ///
+    /// This is v0's proof with the declared list replaced: the title's memory is a [`Watch`]
+    /// (`VirtualAlloc` with `MEM_WRITE_WATCH`, the shape `xmem.rs:126-139` gives every title range),
+    /// the page the title writes is the page the ask returns, and the frame that follows is one
+    /// 4 KiB copy. With the switch off the same call sends the whole resident — the stage today.
+    #[test]
+    fn the_pages_the_kernel_watch_names_reach_video_memory() {
+        let _serial = serial();
+        let device = device().expect("a device");
+        let len = 4 << 20;
+        let mut machine = Machine::new(&device).expect("a copy queue, a list and a fence");
+        let mut resident = Resident::new(&device, len as u64).expect("one resource in video memory");
+        // The title's own memory, watched: the allocation the design asks about (§8 item 6).
+        let mut watch = Watch::allocate(len).expect("a watched 4 MiB reservation, the title's shape");
+        for (i, byte) in watch.bytes_mut().iter_mut().enumerate() {
+            *byte = ((i / PAGE as usize) as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let watched = Switches::watched();
+
+        // Frame 0 — creation, and the ask has nothing to say: the whole resident goes once.
+        let frame = resident.frame_from_watch(&mut machine, &mut watch, &watched).expect("frame 0");
+        println!("{}", frame.line());
+        assert_eq!(frame.plan, Upload::Whole, "creation uploads all of it, one path");
+        assert_eq!(frame.copies, 1);
+        assert_eq!(resident.read_back(&device, &mut machine).expect("the card's bytes"), watch.bytes());
+
+        // Frame 1 — the title writes one page. **The ask names exactly that page**, and the frame is
+        // one copy of 4 KiB, not the 4 MiB the stage would copy today.
+        let page = 37u64;
+        let at = (page * PAGE) as usize;
+        for (k, byte) in watch.bytes_mut()[at..at + PAGE as usize].iter_mut().enumerate() {
+            *byte = (k as u8) ^ 0x5A;
+        }
+        let named = watch.peek().expect("the ask answers");
+        println!("the ask over the title's 4 MiB after one page written -> {named:?}");
+        assert_eq!(named, vec![page], "exactly the page the title wrote");
+        // The same page handed back as this frame's dirty list: v0's seam, now fed by the kernel.
+        let frame = resident.frame_from_watch(&mut machine, &mut watch, &watched).expect("frame 1");
+        println!("{}", frame.line());
+        assert_eq!(frame.plan, Upload::Runs(vec![(page * PAGE, PAGE)]), "one page, one run");
+        assert_eq!(frame.copies, 1, "exactly one CopyBufferRegion");
+        assert_eq!(frame.recorded, vec![(page * PAGE, PAGE)], "at exactly that page");
+        assert_eq!(
+            resident.read_back(&device, &mut machine).expect("the card's bytes"),
+            watch.bytes(),
+            "the card's 4 MiB is the title's, byte for byte"
+        );
+
+        // Frame 2 — nothing written since the ask: no page, no run, no copy, and the card still
+        // holds the title's bytes.
+        let frame = resident.frame_from_watch(&mut machine, &mut watch, &watched).expect("frame 2");
+        println!("{}", frame.line());
+        assert_eq!(frame.plan, Upload::Nothing, "nothing was written");
+        assert_eq!(frame.copies, 0, "zero copies recorded");
+        assert_eq!(resident.read_back(&device, &mut machine).expect("the card's bytes"), watch.bytes());
+
+        // Frame 3 — the watch switch off: the whole resident goes, the stage's behaviour today.
+        let frame = resident.frame_from_watch(&mut machine, &mut watch, &Switches::pages()).expect("switch off");
+        println!("{}", frame.line());
+        assert_eq!(frame.plan, Upload::Whole, "watch off means the whole resident");
+        assert_eq!(frame.recorded, vec![(0, len as u64)]);
     }
 }

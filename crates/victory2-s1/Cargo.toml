@@ -15,3 +15,12 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+# The kernel's write watch (§2.1): `VirtualAlloc` with `MEM_WRITE_WATCH` and `GetWriteWatch`.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
