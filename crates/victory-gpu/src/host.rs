@@ -11803,6 +11803,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // (The one place a frame really reaches the screen: the trace's frame boundary.)
+            crate::oracle_hook::record("present", 0, &[]);
+            crate::oracle_hook::at_frame(0);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
