@@ -95,3 +95,19 @@ an empty root signature, the six arguments of `CreateCommittedResource`, why
 `SetComputeRootUnorderedAccessResourceView` does not exist in `windows` 0.62, and the two HLSL
 mistakes (`out` is reserved; an unguarded multi-thread write is `X3694`). Read it before
 writing device code: the same shapes have cost this project four attempts.
+
+## Device tests must not run in parallel
+
+Adding a descriptor-heap test alongside the four existing device tests made **four of them
+fail in the same run** while the new one passed (`3 passed; 4 failed`). Each test creates its
+own device, its own heaps and its own resources, and cargo runs tests in parallel threads by
+default. Whether the fault is the driver, the memory budget or the debug layer, the effect is
+the same and it looks like a code regression: **a new test that passes reports four old ones
+as broken.**
+
+So: device-touching tests belong in **one** test function that does its steps in order, or the
+crate needs `--test-threads=1` in its instructions. Everything that can be a pure rule stays a
+pure rule (that is why six of the seven crates have no device in them at all), and the device
+crate keeps one test per resource kind, run serially.
+
+This is recorded because it cost a round: the descriptor code was right, the run was not.
