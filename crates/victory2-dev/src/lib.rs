@@ -367,8 +367,18 @@ fn serialise_and_make(
 
 #[cfg(test)]
 mod tests {
+    /// One device test at a time: each makes its own device and heaps, and in parallel
+    /// they take each other down (see docs/victory2/state.md).
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Hold this for the length of a test that touches the device.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_table_root_signature_is_made() {
+        let _serial = serial();
         let device = super::device().expect("a device");
         super::table_root_signature(&device).expect("a signature with a table");
     }
@@ -380,6 +390,7 @@ mod tests {
         // descriptor table, which is the next step.)
         const SOURCE: &str = "[numthreads(1, 1, 1)]\n\
             void cs(uint id : SV_DispatchThreadID) { }\n";
+        let _serial = serial();
         let device = super::device().expect("a device");
         let root = super::empty_root_signature(&device).expect("a root signature");
         let shader = super::compile(SOURCE, "cs", "cs_5_1").expect("a shader");
@@ -387,6 +398,7 @@ mod tests {
     }
     #[test]
     fn an_empty_root_signature_is_made() {
+        let _serial = serial();
         let device = super::device().expect("a device");
         super::empty_root_signature(&device).expect("an empty root signature");
     }
