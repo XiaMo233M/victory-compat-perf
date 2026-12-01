@@ -1,0 +1,12 @@
+[package]
+name = "victory2-lane"
+description = "The title hands a frame over and gets control back; one thread of ours takes from the lane in order (see docs/victory2/design.md, C and D)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
