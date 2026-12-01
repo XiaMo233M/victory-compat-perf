@@ -26,13 +26,18 @@
     /// (`VICTORY2_LANE=1`): the time the title still pays for the bytes the lane moved.
     /// Zero without the lane, where that list goes to the queue inside [`THE_LIST`].
     pub(super) const UPLOAD: usize = 10;
+    /// The lane's `turn_in` where it happens *inside* [`THE_LIST`] — the shape the
+    /// relay's submissions take (`deferring` is false there): the upload list must go to
+    /// the queue right where it always did, so the wait for the bytes lands inside the
+    /// recording's own block instead of [`UPLOAD`]. What the copy costs shows up here.
+    pub(super) const WAIT: usize = 11;
 
     /// How many submissions one line covers.
     pub(super) const EVERY: u64 = 120;
 
     /// Nanoseconds a submission in each block; the line's submissions. (A window is 119
     /// submissions' blocks and one start.)
-    static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    static NS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
     static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
     /// The frame of the last line, for the frames a line covers.
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -147,7 +152,7 @@
         let submissions = SUBMISSIONS.swap(0, Relaxed).max(1);
         let frame = crate::frame::current();
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed));
-        let ns: [u64; 11] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
+        let ns: [u64; 12] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
         // What the lane carried in this window (`VICTORY2_LANE=1`), and what the title paid
         // for it: the hand-overs it made, the bytes, the waits — and of those waits, the
         // ones that were a hand-over finding the window full, which is the only wait the
@@ -156,8 +161,11 @@
         let each = |n: u64| n as f64 / submissions as f64;
         let us = |nanos: u64| each(nanos) / 1e3;
         // (At the submissions a frame has: what the blocks come to a frame,
-        // where the bytes and the driver's calls are, not the submissions.)
-        let ms_frame = |nanos: u64| (nanos as f64 / 1e3) / frames.max(1) as f64;
+        // where the bytes and the driver's calls are, not the submissions. Nanoseconds
+        // over a thousand is microseconds, so these are **microseconds a frame** — the
+        // fields said `_ms_frame` until t67 while holding microseconds, which read as a
+        // thousand times the cost. `us()` above is the same unit a submission.)
+        let us_frame = |nanos: u64| (nanos as f64 / 1e3) / frames.max(1) as f64;
         let count = |cell: &AtomicU64| each(cell.swap(0, Relaxed));
         tracing::info!(
             copies_submissions = submissions,
@@ -168,22 +176,24 @@
             copies_the_list_us = us(ns[THE_LIST]),
             copies_compare_us = us(ns[COMPARE]),
             copies_upload_us = us(ns[UPLOAD]),
-            copies_what_changed_ms_frame = ms_frame(ns[WHAT_CHANGED]),
-            copies_whole_ms_frame = ms_frame(ns[WHOLE_BUFFERS]),
-            copies_taken_ms_frame = ms_frame(ns[TAKEN]),
-            copies_the_list_ms_frame = ms_frame(ns[THE_LIST]),
-            copies_compare_ms_frame = ms_frame(ns[COMPARE]),
-            copies_upload_ms_frame = ms_frame(ns[UPLOAD]),
+            copies_wait_in_list_us = us(ns[WAIT]),
+            copies_what_changed_us_frame = us_frame(ns[WHAT_CHANGED]),
+            copies_whole_us_frame = us_frame(ns[WHOLE_BUFFERS]),
+            copies_taken_us_frame = us_frame(ns[TAKEN]),
+            copies_the_list_us_frame = us_frame(ns[THE_LIST]),
+            copies_compare_us_frame = us_frame(ns[COMPARE]),
+            copies_upload_us_frame = us_frame(ns[UPLOAD]),
+            copies_wait_in_list_us_frame = us_frame(ns[WAIT]),
             copies_picked_us = us(ns[PICKED]),
             copies_declared_us = us(ns[DECLARED]),
             copies_placed_us = us(ns[PLACED]),
-            copies_picked_ms_frame = ms_frame(ns[PICKED]),
-            copies_declared_ms_frame = ms_frame(ns[DECLARED]),
-            copies_placed_ms_frame = ms_frame(ns[PLACED]),
+            copies_picked_us_frame = us_frame(ns[PICKED]),
+            copies_declared_us_frame = us_frame(ns[DECLARED]),
+            copies_placed_us_frame = us_frame(ns[PLACED]),
             copies_pre_us = us(ns[PRE]),
-            copies_pre_ms_frame = ms_frame(ns[PRE]),
+            copies_pre_us_frame = us_frame(ns[PRE]),
             copies_total_us = us(ns[TOTAL]),
-            copies_total_ms_frame = ms_frame(ns[TOTAL]),
+            copies_total_us_frame = us_frame(ns[TOTAL]),
             // (The lane: whether it is on, and what it did in this window. `waited_*` is the
             // title's own clock — a turn-in that had to wait, and a hand-over that found the
             // window full; `full_waits` should be 0, since the title turns one frame in
@@ -196,6 +206,10 @@
             copies_lane_waits = lane.map_or(0, |l| l.waited_times),
             copies_lane_wait_us = lane.map_or(0.0, |l| each(l.waited_us)),
             copies_lane_full_waits = lane.map_or(0, |l| l.full_waits),
+            // (What the lane spent copying, a frame carried, and a frame — so that the
+            // bytes' own cost can be read beside the wait the title paid for them.)
+            copies_lane_carry_us = lane.map_or(0.0, |l| l.carried_us as f64 / l.carried.max(1) as f64),
+            copies_lane_carried_us_frame = lane.map_or(0.0, |l| us_frame(l.carried_us)),
             // (Not of this stage: what one title copy into a copy in the
             // card's memory costs it, `shadow::send_copied` walking every
             // copy there is — 0.04 ms a call on 3,442 copies.)
@@ -217,9 +231,10 @@
             copies_checks = count(&COUNTS.checks),
             copies_heaps_waits = count(&HEAPS[0]),
             copies_heaps_wait_us = us(HEAPS[1].swap(0, Relaxed)),
-            "copies in the card's memory: microseconds a submission and milliseconds a frame in its \
-             blocks (what changed, the before buffers, taken, the list, compare, upload — the last one the \
-             lane's wait, `VICTORY2_LANE` — and the stage's picked, declared and placed), and what the blocks \
-             worked on in a submission (one line per 120 submissions)"
+            "copies in the card's memory: microseconds a submission and microseconds a frame in its \
+             blocks (what changed, the before buffers, taken, the list, compare, upload; upload and the wait \
+             inside the list are the lane's, `VICTORY2_LANE`, and the second is the shape the relay's \
+             submissions take; then the stage's picked, declared and placed), and what the blocks worked \
+             on in a submission (one line per 120 submissions)"
         );
     }

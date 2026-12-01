@@ -48,7 +48,15 @@ pub(super) fn own() -> bool {
 
 /// Whether the bytes are carried by a thread of the lane's (`VICTORY2_LANE=1`;
 /// unset or `0`: the submitting thread copies them, as before).
+///
+/// A switch named in `VICTORY_AB` changes while the title runs, and then this is asked anew
+/// every time: the A/B is the only way to compare the two sides in the same scene, because
+/// the walk the game is driven by is a clock and a faster frame goes further in it.
 pub(crate) fn lane_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY2_LANE") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| lane_from(std::env::var_os("VICTORY2_LANE").as_deref()))
 }
@@ -59,18 +67,24 @@ fn lane_from(setting: Option<&std::ffi::OsStr>) -> bool {
     crate::switch::value_is_on(setting)
 }
 
-/// The lane, made at its first ask; `None` when the switch is off or its
-/// thread cannot be made (and then the copy stays here, which is correct).
+/// The lane, made at its first ask and kept: the thread outlives every window the switch is
+/// on in. `None` when the switch is off *now*, or when the thread cannot be made (and then
+/// the copy stays here, which is correct).
 fn lane() -> Option<&'static Carrier> {
+    if !lane_on() {
+        return None;
+    }
+    carrier().as_ref()
+}
+
+/// The lane's thread and its bookkeeping, made once.
+fn carrier() -> &'static Option<Carrier> {
     static LANE: OnceLock<Option<Carrier>> = OnceLock::new();
     LANE.get_or_init(|| {
-        if !lane_on() {
-            return None;
-        }
         match Carrier::spawn("victory2-carry", 1, |name| crate::cores::keep_helper_on_fast_cores(name)) {
             Some(lane) => {
                 tracing::info!(
-                    "the upload's bytes are carried by a thread of the lane's (VICTORY2_LANE=1): the title hands the \
+                    "the upload's bytes are carried by a thread of the lane's (VICTORY2_LANE): the title hands the \
                      ranges over and waits only where the list that copies them goes to the queue"
                 );
                 Some(lane)
@@ -81,7 +95,6 @@ fn lane() -> Option<&'static Carrier> {
             }
         }
     })
-    .as_ref()
 }
 
 /// What the lane carried since the last ask, for the copies line.

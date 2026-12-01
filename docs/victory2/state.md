@@ -17,7 +17,7 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
 | `victory2-mem` | where a resource lives: video memory first; mapped only for a resource rewritten every frame and read once front to back whose copy cannot ride the frame's own submission, and then only below 64 KiB | 11 |
 | `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
-| `victory2-lane` | the title hands a frame over and has control back; any wait is reported — and, since S2, measured on a real copy queue and on two threads driving S1's prelude, with the wait's two shapes and its segments; since S2 v0.3 the same window for the bytes an upload must move through the CPU (`carry`) | 13 `+ 3 device (feature)` |
+| `victory2-lane` | the title hands a frame over and has control back; any wait is reported — and, since S2, measured on a real copy queue and on two threads driving S1's prelude, with the wait's two shapes and its segments; since S2 v0.3 the same window for the bytes an upload must move through the CPU (`carry`), measured in the game and kept off | 14 `+ 3 device (feature)` |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
 | `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 11 |
 | `victory2-s1` | one resource in video memory, written by the title through a page upload: the page list, the 3/4 rule, and the four timers of that upload | 10 |
@@ -87,37 +87,65 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
   own code measures 0 µs, 28 cores were free, and a sleeping service thread changes nothing).
   `docs/victory2/bench-shapes.md`, "S2 v0.1".
 - **S2 v0.3: the upload's bytes leave the submitting thread, and the first layer's own path
-  has the seam** (`victory2-lane::carry`, `VICTORY2_LANE=1`, **off by default**). The one thing
-  a frame must move through the CPU as well as through the card is the upload's memcpy: 42 MB a
-  frame, 1.36 MB over 90 ranges a submission, 121 µs each and 2.9 ms a frame on the submitting
-  thread. `carry::Carrier` is S2's window with *ranges* for a frame — raw addresses and a
-  length, so no device object crosses a thread — and `crates/victory-gpu/src/host/send.rs`
-  hands the submission's ranges over as soon as it has laid them out. The title then records
-  the upload list and plans and records the compare, and turns the frame in at the last
-  moment: just before that list goes to the queue, which is the earliest point the card may
-  read the bytes. **Off is the code that was there** — `shadow::copy_all` on the submitting
-  thread, the list executed where it always was — and the switch is only the `if` around it.
-  Measured without a device (`cargo test -p victory2-lane --release --lib carry_bench --
-  --ignored --nocapture`), a frame of 42 MB in 24 submissions of 90 ranges: copied on the
-  caller's thread **4,069 µs**; with 1 MiB a submission of the caller's own work in between,
-  **4,808 µs** on one thread against **4,172 µs through the lane** — the work is hidden, all
-  623 µs of it, and the hand-over and the turn-ins together cost about 20 µs a frame (0.9 µs a
-  submission). The lane's own tests say the rest: bytes equal to the source, in the order
-  given, on a thread that is not the caller's; a hand-over that finds the window full waits
-  for the turn-in that frees it and counts it apart; the counters add up and a report clears
-  them. **What is not proven: none of this has been in a game.** What it is worth there is the
-  title's own work between the hand-over and the turn-in — the list's recording plus the
-  compare's plan and recording, which the copies line has as `copies_the_list_us` (65 µs, its
-  queue submit included) and `copies_compare_us` (35 µs) in the numbers t5 took — against the
-  121 µs of memcpy: what the title stops paying is `min(copy, that work)`, and what it still
-  pays is the rest of the copy as `copies_upload_us`, with the lane's own counters
-  (`copies_lane_handed_over`, `_carried`, `_bytes`, `_waits`, `_wait_us`, `_full_waits`) beside
-  them. **The list's recording is deliberately not on the lane**: a command list is recorded by
-  the thread that owns its allocator and must be executed on the frame's own queue just before
-  the frame's lists, and by the time the dirty ranges are known the title has the compare to
-  plan anyway — so recording it elsewhere would be the same wait with a hand-over added, which
-  is a wash, not a win. What would make it a win is the submission itself leaving the title's
-  thread (S3), and that is not this step.
+  has the seam** (`victory2-lane::carry`, `VICTORY2_LANE=1`, **off by default, and it stays
+  off**). The one thing a frame must move through the CPU as well as through the card is the
+  upload's memcpy. `carry::Carrier` is S2's window with *ranges* for a frame — raw addresses
+  and a length, so no device object crosses a thread — and `crates/victory-gpu/src/host/send.rs`
+  hands the submission's ranges over as soon as it has laid them out. **Off is the code that
+  was there**: `shadow::copy_all` on the submitting thread, the upload list executed where it
+  always was.
+  What the in-game A/B says (`docs/victory2/state.md` §"S2 v0.3, measured in the game" below,
+  one run, `VICTORY_AB=4,VICTORY2_LANE`, both sides interleaved in the same scene, matched
+  work): **the copy does not disappear — it comes back as a wait.** Per submission, the stage
+  goes 176.3 → 189.2 µs and per frame 5.29 → 5.68 ms, a loss of **+0.39 ms a frame**. Inside
+  it, `taken` falls 91.7 → 9.1 µs (the memcpy left `take`) and `the_list` rises 56.5 → 150.8,
+  of which **100.9 µs is the lane's `turn_in`** and the rest (49.9 against 56.5) is the
+  recording, unchanged. The reason that wait has nowhere to hide: **the relay is on by
+  default** (`VICTORY_RELAY=2`), and there the upload list must go to the queue right where it
+  always did, so the switch's end-of-`card_before` deferral never runs in a game — the wait
+  lands inside the recording's own block. And what the title waits for is the hand-over's
+  round trip, not the bytes: the lane's own clock has the copy at about 24 µs a hand-over
+  (which does not reconcile with 4.7 MB handed over, so that clock is not trusted) while the
+  title waits ~101 µs a submission by two independent counters — a thread asleep on a condvar,
+  woken under everything else the layer keeps on the fast cores. **The list's recording is
+  deliberately not on the lane**: a command list is recorded by the thread that owns its
+  allocator and must be executed on the frame's own queue just before the frame's lists, and
+  by the time the dirty ranges are known the title has the compare to plan anyway. What could
+  make it a win is the submission itself leaving the title's thread (S3) — and then the round
+  trip must still be cheaper than the copy it saves, which at these numbers (≈480 µs a
+  hand-over against 92 µs of memcpy a submission) it is not.
+
+## S2 v0.3, measured in the game
+
+One run, `target\diag\victory.exe` (sha256 `94f5dd87…`), 220 s, `VICTORY_AB=4,VICTORY2_LANE`
+so that the two sides alternate every 4 s **in the same scene** — the walk the game is driven
+by is a clock, so two runs see different scenes (the first phase-2 attempt had 3,290 and 3,691
+draws a frame and could not be compared). `E:\vt\t67\b-ab4.err`, `b-ab4.out.meta`.
+The 20 s alternation of the other run (`a-ab20.err`) drifted with the scene (draws 1,669 to
+4,735 between neighbouring phases), which is why 4 s is the one quoted.
+
+Gameplay windows only (dirty ranges > 20), 131 off and 135 on, medians; the work is the same
+on both sides (1.05 against 1.07 MB a submission, 92 against 89 ranges, 6.11 against 5.90
+passes, 30 submissions a frame on both):
+
+| a submission | lane off | lane on |
+|---|---|---|
+| `copies_taken_us` | 91.67 | **9.12** |
+| `copies_the_list_us` | 56.52 | **150.78** |
+| └ `copies_wait_in_list_us` (the lane's `turn_in`) | 0.03 | **100.87** |
+| └ the recording (list − wait) | 56.49 | 49.91 |
+| `copies_compare_us` | 28.09 | 29.27 |
+| the stage (taken + list + compare) | **176.27** | **189.18** |
+| per frame (× 30 submissions) | **5.29 ms** | **5.68 ms** |
+
+The minutes the reading depends on: **`copies_*_us_frame` are microseconds a frame, not
+milliseconds.** `copies_work`'s `us_frame` is `nanoseconds / 1e3 / frames` — the same unit as
+`us()` a submission — and the fields were named `_ms_frame` until t67, which read as a
+thousand times the cost (`copies_taken_ms_frame = 2,630` is 2.63 ms a frame, and 42 MB at
+≈16 GB/s is 2.6 ms, which is how the trap was found). `refresh_*_ms_frame` (the refresh line)
+had the same name over the same arithmetic and was renamed too; the other `ms_frame` closures
+(`/1e6`) were right.
+
 - **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
   256-word upload buffer, one descriptor table of two ranges (a raw SRV at `t0`, a raw UAV at
   `u0`), one group of 64 threads, each adding four words and storing into its own slot; the
@@ -143,8 +171,8 @@ Seven crates of rules and machinery, and two that touch the device. **67 tests i
 | the lane's hand-over against the card's time behind it | 14 to 61 µs of `submit`, against 3.6 to 3.8 ms at 64 MiB and 6.8 to 7.5 ms at 128 MiB |
 | the two-thread lane, a 16 MiB prelude a frame | hand-over **0.2 to 0.3 µs** with the window open, 2.1 to 2.7 ms with it full (one card frame: 1.1 to 1.3 ms of fence and 0.6 to 1.4 ms of our own `yield_now` retry — not the thread being off-CPU, see S2 v0.2); our thread records in 2.1 to 2.3 ms; recording it on the title's own thread instead is 2.6 to 3.1 ms |
 | the upload's memcpy, a frame of the first layer | 42 MB in 24 submissions of 90 ranges: 121 µs a submission, **2.9 ms a frame** on the submitting thread (`copies_taken_us`, t5) |
-| the title's own work beside it, a submission | 100 µs: the upload list's recording and its queue submit 65, the compare's plan and recording 35 (`copies_the_list_us`, `copies_compare_us`, t5) — the window the lane's copy can hide behind |
-| the same frame's copy through the lane, no device | 42 MB copied in 4,069 µs on one thread against 4,172 µs through the lane with 623 µs of the caller's own work in between (4,808 µs inline): the work is hidden, and 336 hand-overs and turn-ins cost 20 µs a frame |
+| the title's own work beside it, a submission | the upload list's recording and its queue submit 56.5, the compare's plan and recording 28.1 (t67, lane off, medians) |
+| the same stage with the lane on, a submission | 189.2 µs against 176.3: `taken` 91.7 → 9.1, `the_list` 56.5 → 150.8 with **100.9 µs of it the lane's wait** — a loss of **+0.39 ms a frame** (t67, one run, both sides in the same scene) |
 
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
@@ -268,19 +296,22 @@ the way to get a complete recording.
    full window always waits for the oldest frame; the spinning is the title arriving faster
    than our 16 MiB `memcpy` and the door out of it, if it ever matters, is a wake on the
    service thread's first begin. **Still not on `victory.exe`'s path.**
-8. **S2 v0.3 — done: the upload's bytes leave the submitting thread, and this one IS on the
-   title's path** (`VICTORY2_LANE=1`, off by default; `crates/victory-gpu/src/host/send.rs`).
-   `carry::Carrier` is the window for raw ranges, the switch points `send::take` at it, and
-   that list's execution moved to the end of `Host::card_before`, where the lane's wait is the
-   last thing before the card may read the bytes. No device object crosses a thread, so this
-   is the seam that could be taken without `unsafe impl Sync` on the shadows or a list whose
-   allocator lives on another thread. Device-free numbers in "What is proven on this machine".
-   **The next thing to run is the game**: `target\diag\victory.exe` with `VICTORY_LOG=info`
-   and the switch both ways on the same walk, and read `copies_taken_ms_frame` (should fall by
-   the copy), `copies_upload_ms_frame` (the wait the title still pays), `copies_lane_*` (the
-   hand-overs and the waits, of which `_full_waits` should be 0), and the frame's own ms. If
-   the wait comes out as big as the copy, the title's work in the window is not the 100 µs
-   above and the trade is not there — that is what the numbers decide, not the shape.
+8. **S2 v0.3 — measured in the game, and it is a loss: keep it off.** `carry::Carrier` is
+   the window for raw ranges, the switch points `send::take` at it, and that list's
+   execution moved to the end of `Host::card_before` — a deferral the **relay's default**
+   (`VICTORY_RELAY=2`) never reaches, because there the list must go to the queue where it
+   always did. So in a game the title simply hands the copy over and then waits for it, and
+   what it waits for is the round trip, not the bytes: the stage goes **176.3 → 189.2 µs a
+   submission, 5.29 → 5.68 ms a frame (+0.39 ms)**, with `taken` 91.7 → 9.1 and `the_list`
+   56.5 → 150.8 of which 100.9 is the wait (`copies_wait_in_list_us`). Two A/B runs, one
+   configuration at a time: `E:\vt\t67\b-ab4.err` (4 s phases, the one quoted) and
+   `a-ab20.err` (20 s phases; the scene drifted 1,669 to 4,735 draws between neighbouring
+   phases, which is why the shorter phase is the one used). **The switch stays off**; the
+   code stays because the seam is the safe one (no device object crosses a thread) and
+   because the next step — the submission itself leaving the title's thread (S3) — needs
+   exactly this piece. But the round trip measured here (~480 µs a hand-over against the
+   92 µs of memcpy a submission) says S3 must hide it behind the card's own work, or it will
+   not pay either.
 9. **What would make the list's recording worth moving, too** — the one thing left in this
    stage that the lane cannot take: the upload list's `CopyBufferRegion`s are 0.8 µs each in
    `victory2-dev`'s measurement and 90 a submission, so the recording is some 70 µs a

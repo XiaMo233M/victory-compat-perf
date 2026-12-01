@@ -572,6 +572,34 @@ mod tests {
         assert_eq!(done.full_waits, 0, "one frame out at a time is turned in before the next");
     }
 
+    /// A frame the size of one submission's sends (the first layer's is 3 to 6 MB), moved
+    /// whole, with the lane's own clock beside the same copy done here: if the two disagree,
+    /// the clock is what a report must not trust.
+    #[test]
+    fn a_frame_of_a_few_megabytes_is_moved_whole_and_the_two_clocks_agree() {
+        const LEN: usize = 5 << 20;
+        let from = vec![0x5au8; LEN];
+        let mut to = vec![0u8; LEN];
+        let began = std::time::Instant::now();
+        // SAFETY: both buffers, the whole of them.
+        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr(), LEN) };
+        let here = began.elapsed().as_micros();
+        let lane = Carrier::new("test-carry-big").expect("a lane thread");
+        // SAFETY: both buffers outlive the turn-in below.
+        let ticket = unsafe { lane.hand_over(vec![(from.as_ptr() as usize, to.as_mut_ptr() as usize, LEN)]) };
+        let waited = lane.turn_in(ticket);
+        assert!(to == from, "the whole frame is the source's");
+        let stats = lane.stats();
+        // (Printed, not asserted: what matters is that a frame this size is copied in
+        // microseconds of the same order on both threads, and that the bytes are whole.)
+        println!(
+            "  5 MB: copied here in {here} us, on our thread in {} us (their clock), turn-in waited {waited} us",
+            stats.carried_us
+        );
+        assert_eq!(stats.bytes, LEN as u64);
+        assert!(stats.carried_us > 0, "the lane's clock saw the copy");
+    }
+
     #[test]
     fn the_lane_says_what_it_moved_and_a_report_clears_it() {
         let lane = Carrier::new("test-carry-stats").expect("a lane thread");

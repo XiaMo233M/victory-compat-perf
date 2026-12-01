@@ -4186,41 +4186,43 @@ mod refresh_work {
         let frames = frame.saturating_sub(LAST_FRAME.swap(frame, Relaxed)).max(1);
         let ns: [u64; 15] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
         let us = |nanos: u64| nanos as f64 / flushes as f64 / 1e3;
-        let ms_frame = |nanos: u64| nanos as f64 / 1e3 / frames as f64;
+        // (Nanoseconds over a thousand is microseconds: these fields are microseconds a
+        // frame, and said `_ms_frame` until t67.)
+        let us_frame = |nanos: u64| nanos as f64 / 1e3 / frames as f64;
         let count = |cell: &AtomicU64| cell.swap(0, Relaxed) as f64 / flushes as f64;
         tracing::info!(
             refresh_flushes = flushes,
             refresh_frames = frames,
             refresh_front_steps_us = us(ns[FRONT_STEPS]),
-            refresh_front_steps_ms_frame = ms_frame(ns[FRONT_STEPS]),
+            refresh_front_steps_us_frame = us_frame(ns[FRONT_STEPS]),
             refresh_front_nothing_us = us(ns[FRONT_NOTHING]),
-            refresh_front_nothing_ms_frame = ms_frame(ns[FRONT_NOTHING]),
+            refresh_front_nothing_us_frame = us_frame(ns[FRONT_NOTHING]),
             refresh_front_insert_us = us(ns[FRONT_INSERT]),
-            refresh_front_insert_ms_frame = ms_frame(ns[FRONT_INSERT]),
+            refresh_front_insert_us_frame = us_frame(ns[FRONT_INSERT]),
             refresh_front_ask_us = us(ns[FRONT_ASK]),
-            refresh_front_ask_ms_frame = ms_frame(ns[FRONT_ASK]),
+            refresh_front_ask_us_frame = us_frame(ns[FRONT_ASK]),
             refresh_front_copy_us = us(ns[FRONT_COPY]),
-            refresh_front_copy_ms_frame = ms_frame(ns[FRONT_COPY]),
+            refresh_front_copy_us_frame = us_frame(ns[FRONT_COPY]),
             refresh_front_book_us = us(ns[FRONT_BOOK]),
-            refresh_front_book_ms_frame = ms_frame(ns[FRONT_BOOK]),
+            refresh_front_book_us_frame = us_frame(ns[FRONT_BOOK]),
             refresh_pending_apart_us = us(ns[PENDING_APART]),
-            refresh_pending_apart_ms_frame = ms_frame(ns[PENDING_APART]),
+            refresh_pending_apart_us_frame = us_frame(ns[PENDING_APART]),
             refresh_pending_nothing_us = us(ns[PENDING_NOTHING]),
-            refresh_pending_nothing_ms_frame = ms_frame(ns[PENDING_NOTHING]),
+            refresh_pending_nothing_us_frame = us_frame(ns[PENDING_NOTHING]),
             refresh_pending_ask_us = us(ns[PENDING_ASK]),
-            refresh_pending_ask_ms_frame = ms_frame(ns[PENDING_ASK]),
+            refresh_pending_ask_us_frame = us_frame(ns[PENDING_ASK]),
             refresh_pending_copy_us = us(ns[PENDING_COPY]),
-            refresh_pending_copy_ms_frame = ms_frame(ns[PENDING_COPY]),
+            refresh_pending_copy_us_frame = us_frame(ns[PENDING_COPY]),
             refresh_pending_book_us = us(ns[PENDING_BOOK]),
-            refresh_pending_book_ms_frame = ms_frame(ns[PENDING_BOOK]),
+            refresh_pending_book_us_frame = us_frame(ns[PENDING_BOOK]),
             refresh_one_us = us(ns[ONE]),
-            refresh_one_ms_frame = ms_frame(ns[ONE]),
+            refresh_one_us_frame = us_frame(ns[ONE]),
             refresh_one_nothing_us = us(ns[ONE_NOTHING]),
-            refresh_one_nothing_ms_frame = ms_frame(ns[ONE_NOTHING]),
+            refresh_one_nothing_us_frame = us_frame(ns[ONE_NOTHING]),
             refresh_nothing_dropped_us = us(ns[NOTHING_DROPPED]),
-            refresh_nothing_dropped_ms_frame = ms_frame(ns[NOTHING_DROPPED]),
+            refresh_nothing_dropped_us_frame = us_frame(ns[NOTHING_DROPPED]),
             refresh_nothing_kept_us = us(ns[NOTHING_KEPT]),
-            refresh_nothing_kept_ms_frame = ms_frame(ns[NOTHING_KEPT]),
+            refresh_nothing_kept_us_frame = us_frame(ns[NOTHING_KEPT]),
             refresh_spans = count(&COUNTS.spans),
             refresh_dropped = count(&COUNTS.dropped),
             refresh_pending = count(&COUNTS.pending),
@@ -4231,7 +4233,7 @@ mod refresh_work {
             refresh_checks_pages_dropped = count(&COUNTS.checks_pages_dropped),
             refresh_copy_wide = count(&COUNTS.copy_wide),
             refresh_copy_serial = count(&COUNTS.copy_serial),
-            "refreshes: microseconds a flush and milliseconds a frame in each block (front: the steps' \
+            "refreshes: microseconds a flush and microseconds a frame in each block (front: the steps' \
              walk, the checks, the rest of ahead_and_pending, the asking, the copies, the accounting; \
              pending: taking apart, the checks, the asking, the copies, the rest; one: a copy's pending \
              refresh), the checks by what they found (nothing to copy, bytes), and what a flush worked \
@@ -5790,11 +5792,17 @@ impl Host {
                     // title's own work allows. Otherwise it goes now, and the
                     // lane's wait — if it moved these bytes at all — comes
                     // first, because the card reads them the moment this list
-                    // runs.)
+                    // runs. That wait is timed apart (`WAIT`): in the relay's
+                    // shape it lands inside this block, and it is the copy's
+                    // cost showing up as a wait for it.)
                     if !deferring {
+                        #[cfg(feature = "diagnostics")]
+                        let wait_at = std::time::Instant::now();
                         if let Some(own) = own.as_mut() {
                             own.wait();
                         }
+                        #[cfg(feature = "diagnostics")]
+                        copies_work::block(copies_work::WAIT, wait_at);
                         self.queue.ExecuteCommandLists(&[Some(sent.clone())]);
                     }
                     Ok(sent)
