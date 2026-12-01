@@ -4045,10 +4045,11 @@ impl State {
             // (A table this thread mirrored before, its records unchanged: its whole range is
             // copied from the mirror and none of the per-entry work below runs
             // (VICTORY_TABLE_MIRROR=1, off by default).)
-            if let Some(mirrored) = crate::descriptor::host::table_mirror_look(key.2, n) {
-                crate::descriptor::host::table_mirror_apply(mirrored, host, first);
-                made.push((slot, first * 32));
-                continue;
+            // (A table kept whole has its bytes copied in one range; the bookkeeping below still runs,
+            // and only the descriptor write is skipped. Off unless VICTORY_TABLE_MIRROR=1.)
+            let mirrored = crate::descriptor::host::table_mirror_look(key.2, n);
+            if let Some(kept_at) = mirrored {
+                crate::descriptor::host::table_mirror_apply(kept_at, host, first);
             }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
@@ -4077,7 +4078,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, mirrored.is_none())
                 {
                     let kind = group
                         .entry(k)
@@ -4158,7 +4159,9 @@ impl State {
                 }
             }
             // (Kept whole for the next table with the same records.)
-            crate::descriptor::host::table_mirror_keep(key.2, n, host, first);
+            if mirrored.is_none() {
+                crate::descriptor::host::table_mirror_keep(key.2, n, host, first);
+            }
             made.push((slot, first * 32));
         }
         made

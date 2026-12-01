@@ -2905,7 +2905,10 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `write`: whether the descriptor bytes are written to `index`. A table kept whole and copied
+    /// in one range (`VICTORY_TABLE_MIRROR`) has them there already, and asks for the bookkeeping
+    /// alone — the state `listed` carries, not the bytes.
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32, write: bool) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -2944,15 +2947,17 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                self.clear_twin(index);
+            if write {
+                self.copy_from(index, views.slot(made.at));
+                if made.twin && twins {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                self.write_slot(index, made.stride_word, slot_address(&made.view));
+                self.keep(index, made.kept.clone());
             }
-            self.write_slot(index, made.stride_word, slot_address(&made.view));
-            self.keep(index, made.kept.clone());
             Some(made.listed)
         })
     }
