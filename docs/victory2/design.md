@@ -21,15 +21,19 @@ reach 60 a second. Three structural choices have to be different, not faster.
 
 ## The three choices, and why
 
-### A. Memory: map the title's memory, do not copy it
+### A. Memory: video memory first, and the title's bytes copied there when it writes
 
 The first layer keeps a copy of everything the card might read and brings it up to
 date each frame, because it decides per resource that the title may write it.
 
-Here a resource the title writes and the card reads lives in a heap both can see
-(`D3D12_HEAP_TYPE_UPLOAD`, or a custom heap with the same property), and the card
-reads the title's bytes where they are. Zero copies, no per-frame refresh, no write
-watch on that path. Only a resource the card writes alone goes to a default heap.
+Here a resource the title writes and the card reads lives where the card reads it
+best — video memory — and the title's bytes reach it through a heap both can see
+(`D3D12_HEAP_TYPE_UPLOAD`, or a custom heap with the same property): one copy of the
+ranges the title changed, when it changes them, not a copy of everything every frame.
+A resource the card writes alone goes to a default heap; one the card writes and the
+title reads back, to a readback heap. Only a small resource the title rewrites every
+frame and the card reads once, front to back, keeps a permanent mapping instead of a
+copy a frame.
 
 What this gives up: write-combined reads by the CPU are slow, and a resource must be
 told apart as "written by the CPU" or "written by the card" when it is created, not
@@ -130,40 +134,55 @@ Each stage is verifiable on its own; none waits for the whole.
 | S4 | draws and state; the picture matches the first layer's |
 | S5 | at 2,800 draws a frame: preparing ≤ 10 ms, the card's own time ≤ 16.7 ms |
 
-### A caveat on A, found while writing it down
+### A, measured: the card reads video memory 57 to 104 times faster than a mapping
 
-An upload heap is system memory the card reads over the bus: on this machine that is
-tens of GB/s, while a resource in video memory is read at hundreds. So "the title writes
-it, therefore it is upload" is only safe while the card does not read it much. For a
-resource the card reads a lot and the title writes once, upload would trade a 22 ms copy
-per frame for a much slower read every frame — worse, not better.
+The open question in A was how much an upload heap costs the card. It is now answered
+(`docs/victory2/bandwidth.md`, `crates/victory2-dev`: one kernel over the same bytes, only
+the heap changed, five processes, medians of five passes):
 
-So the rule needs a second axis, which is a measurement before it is a design:
+| bytes | read from video memory | read from a mapping | ratio |
+|---|---|---|---|
+| 1 MiB | 1,447.9 GB/s | 23.9 GB/s | 60.6x |
+| 4 MiB | 1,815.0 | 17.4 | 104.3x |
+| 64 MiB | 1,116.2 | 11.5 | 97.1x |
+| 256 MiB (DRAM; the smaller rows are L2) | 713.5 | 12.5 | 57.1x |
 
-1. measure the card's read bandwidth from an upload heap against video memory, on this
-   machine, at the sizes the title actually uses;
-2. decide the split by *how much the card reads* against *how often the title writes*:
-   written every frame and read a little → upload; read a lot → video memory with a
-   one-time upload when the title writes (a dirty copy, but one that happens when the
-   title writes, not every frame);
-3. keep the first layer's write watch as the fallback for anything that falls between.
+And the other side of the same trade — a copy from the upload heap into video memory, on the
+copy engine: 34.1 GB/s (30.8 µs) at 1 MiB, 38.8 (108 µs) at 4 MiB, 39.7 (1,690 µs) at 64 MiB
+and 39.7 (6,762 µs) at 256 MiB.
 
-The point that survives either way: the decision belongs to the resource, not to the
-frame, and the per-frame walk of every page is what has to go.
+So, per frame, for a resource the title rewrites every frame and the card reads once:
 
-### The rule as it stands until the numbers arrive
+| bytes | mapped: one host read | video memory: one copy, then the read |
+|---|---|---|
+| 1 MiB | 43.9 µs | 30.8 + 0.7 µs |
+| 4 MiB | 241 | 108 + 2.3 |
+| 64 MiB | 5,836 | 1,690 + 60 |
+| 256 MiB | 21,475 | 6,762 + 376 |
 
-Conservative on purpose, so that nothing is built on an unmeasured assumption:
+Three consequences, and they are what the rule says now.
 
-- **Upload, mapped once:** a resource the title rewrites often and the card reads a
-  little — constant buffers, small per-frame tables. Here upload is strictly better:
-  the alternative is a copy every frame.
-- **Video memory, uploaded once when the title writes:** geometry, textures, anything
-  the card reads a lot and the title writes rarely. A dirty copy, but paid when the
-  title writes, not every frame.
-- **The threshold to revisit:** only move a large, read-heavy resource to upload if the
-  card's read bandwidth from upload is at least half of its read from video memory. That
-  number is being measured (`crates/victory2-bench`); until it exists, this stays the rule.
+1. **A resource the card reads heavily belongs in video memory at every size.** 57x to 104x
+   per byte is not a threshold to weigh: 1.45 TB/s against 23.9 GB/s is the difference
+   between a frame and a slideshow. This is the branch that protects the frame.
+2. **The 1 MB line below which a small rewritten resource is mapped is not a bandwidth
+   result.** In card time the copy wins at every size measured, the 1 MiB row included
+   (30.8 µs against 43.9 µs). What the line marks is where *one host read stops being
+   negligible*: at or below 1 MiB both routes cost under ~45 µs of a frame, so card time
+   cannot tell them apart, and the mapping is chosen on **CPU cost** — no command list, no
+   submission, no fence a frame, against three for a copy. That CPU side is **not measured**;
+   it is the one number this rule still rests on.
+3. **A small resource is mapped only in the shape the measurement used.** The kernel read
+   front to back, once — the best case a mapping will ever have, since a mapped read stalls
+   the draws waiting on it while a copy runs on its own engine. So a resource the card reads
+   more than once a frame, or reads scattered (a texture through its own coordinates, a mesh
+   through its indices), is not mapped at any size. `CardReads` in `victory2-mem` is that
+   guard; it is a rule drawn *from* the measurement of one shape, not a measurement of the
+   other two.
 
-Either way the per-frame walk of every page is gone, which is the part that costs the
-first layer 22 ms.
+What is not measured, and is therefore not claimed: how many times a frame the card reads a
+given resource, the CPU cost of the two routes, scattered reads from a mapping, and the copy
+engine under a loaded frame (a frame already copies about 42 MB of the title's bytes).
+
+The point that survives either way: the decision belongs to the resource, not to the frame,
+and the per-frame walk of every page is what has to go.

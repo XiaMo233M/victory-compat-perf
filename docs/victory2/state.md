@@ -7,18 +7,18 @@ by whoever continues.
 
 ## What is built, and tested
 
-Six crates of rules and machinery, and one that touches the device. **50 tests, all green**,
+Six crates of rules and machinery, and one that touches the device. **54 tests, all green**,
 `cargo test --workspace` exit 0.
 
 | crate | what it decides | tests |
 |---|---|---|
 | `victory2-oracle` | records what the title asks of the layer; compares two recordings call by call | 6 |
-| `victory2-mem` | where a resource lives: video memory first, mapped only for small things rewritten every frame | 7 |
+| `victory2-mem` | where a resource lives: video memory first, mapped only for a small thing rewritten every frame and read once, front to back | 10 |
 | `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
 | `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
 | `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
 | `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
-| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, and a compute dispatch read back | 8 |
+| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, a compiling shader, a compute dispatch read back, and the card's read of video memory against a mapping | 9 |
 
 ## What is proven on this machine
 
@@ -30,6 +30,12 @@ Six crates of rules and machinery, and one that touches the device. **50 tests, 
   on the card. The 4 MB figure agrees with the first layer's own measurement of what it
   moves a frame (12.8 GB/s over 326 MB), from an independent path — which says both are
   right.
+- **The card reads video memory 57 to 104 times faster than a mapped upload buffer** (S1):
+  the same kernel over the same bytes, only the heap changed, five independent processes —
+  1,447.9 GB/s against 23.9 at 1 MiB, 713.5 against 12.5 at 256 MiB. A copy from the upload
+  heap into video memory runs at 34 to 40 GB/s on its own engine, so for a resource the title
+  rewrites every frame a copy is cheaper in card time than a mapped read at every size
+  measured (1 MiB: 30.8 µs against 43.9 µs). `docs/victory2/bandwidth.md`.
 - **A compute shader compiles** (`cs_5_1`), and its reads are shaped to be a bandwidth kernel:
   64 threads, each reading 4096 words, writing its own slot.
 - **The card reads the bytes the CPU wrote** (S3, the machinery decision A rests on). A
@@ -51,6 +57,7 @@ Six crates of rules and machinery, and one that touches the device. **50 tests, 
 | of which the layer's own allocations and heaps | about 4.4 GB |
 | the card's own time, per pipeline | 33 to 54.6 ms |
 | the card's copy bandwidth here | 12.7 to 18.7 GB/s |
+| the card's read of video memory against a mapped upload buffer | 57 to 104 times |
 
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
@@ -110,9 +117,16 @@ the way to get a complete recording.
    refused), a `D3D12_COMPUTE_PIPELINE_STATE_DESC`, a `CBV_SRV_UAV` heap whose one table
    holds a raw SRV at `t0` and a raw UAV at `u0`, a dispatch, then a copy and a map to read
    back. `the_card_reads_the_bytes_the_cpu_wrote` checks all 64 lanes.
-2. **The measurement it exists for**: the same kernel reading the same bytes, once from video
-   memory and once from a mapped upload buffer. That ratio decides the 1 MB line in `home()`,
-   which is currently a reasoned guess rather than a measured one.
+2. **The measurement it exists for — done, and it changed the rule rather than the number.**
+   The card reads video memory 57 to 104 times faster than a mapped upload buffer, and a copy
+   into video memory beats a mapped read in card time at every size measured (1 MiB: 30.8 µs
+   against 43.9 µs; 256 MiB: 6,762 against 21,475). So `home()`'s 1 MB line is **not** a
+   bandwidth result: it is where one host read stops being negligible, under ~45 µs, and both
+   routes sit inside a small part of a frame — the choice there falls to CPU bookkeeping, which
+   is **still unmeasured**. `home()` now takes the card's read shape (`CardReads`) as well, so a
+   small resource the card reads more than once a frame, or reads scattered, is not mapped at
+   any size. `docs/victory2/bandwidth.md` has the numbers, design A has the rule, and both
+   name what is still missing.
 3. **S1 proper**: a resource created once, in video memory, written through a dirty-range
    upload driven by the write watch — the first thing in the new layer that replaces a
    per-frame walk rather than optimising one.
@@ -141,7 +155,7 @@ crate needs `--test-threads=1` in its instructions. Everything that can be a pur
 pure rule (that is why six of the seven crates have no device in them at all), and the device
 crate keeps one test per resource kind, run serially. Since S3 the guard is one
 `static SERIAL: Mutex<()>` and one `serial()` at the crate root of `victory2-dev`, and every
-test that makes a device holds it — seven of the eight do; `a_compute_shader_compiles` only
+test that makes a device holds it — eight of the nine do; `a_compute_shader_compiles` only
 compiles, so it need not.
 
 This is recorded because it cost a round: the descriptor code was right, the run was not.
