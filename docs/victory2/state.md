@@ -1,0 +1,97 @@
+# victory2: where it stands
+
+A second compatibility layer, written against the first one's measured costs rather than
+around them. This page is the state of it: what is built, what is proven on the machine,
+what is deliberately not started, and what the next step is. It is meant to be read first
+by whoever continues.
+
+## What is built, and tested
+
+Six crates of rules and machinery, and one that touches the device. **44 tests, all green**,
+`cargo test --workspace` exit 0.
+
+| crate | what it decides | tests |
+|---|---|---|
+| `victory2-oracle` | records what the title asks of the layer; compares two recordings call by call | 6 |
+| `victory2-mem` | where a resource lives: video memory first, mapped only for small things rewritten every frame | 7 |
+| `victory2-desc` | identity slots, and only the entries that changed, with a threshold for a whole copy | 6 |
+| `victory2-measure` | a frame's distribution (p25/median/p75/p95) and two configurations inside one run | 10 |
+| `victory2-lane` | the title hands a frame over and has control back; any wait is reported | 7 |
+| `victory2-rt` | ray tracing in three states, the third so the price is known before it is paid | 6 |
+| `victory2-dev` | a device, a mapped round trip, the copy engine's bandwidth, and a compiling shader | 3 |
+
+## What is proven on this machine
+
+- **A device** at feature level 12.0 is created (0.35 s).
+- **The title's bytes go to the card and come back**: a mapped upload buffer, a copy on the
+  card, a fence, the bytes read back, equal to what was written. This is the machinery
+  decision A rests on, without a shader.
+- **The copy engine's bandwidth**: 12.7 GB/s at 4 MB, 16.2 at 64 MB, 18.7 at 256 MB, timed
+  on the card. The 4 MB figure agrees with the first layer's own measurement of what it
+  moves a frame (12.8 GB/s over 326 MB), from an independent path — which says both are
+  right.
+- **A compute shader compiles** (`cs_5_1`), and its reads are shaped to be a bandwidth kernel:
+  64 threads, each reading 4096 words, writing its own slot.
+
+## The numbers that shaped the decisions
+
+| | |
+|---|---|
+| the first layer's preparing | 40 to 60 ms a frame |
+| of that, the host-copy refresh | 22 ms: 7.4 GB *checked*, 86 to 100 MB *changed* |
+| of that, descriptor mirroring | 12 to 13 ms: about 200 entries a draw at 25 ns |
+| the whole working set on the card | 24 GB (15.9 dedicated + 7.8 shared) |
+| of which the title's own textures | about 11 GB |
+| of which the layer's own allocations and heaps | about 4.4 GB |
+| the card's own time, per pipeline | 33 to 54.6 ms |
+| the card's copy bandwidth here | 12.7 to 18.7 GB/s |
+
+The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
+11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
+build is not a smaller copy but a cheaper answer to *which bytes changed*.
+
+## What S0 proved about the title
+
+From a 60-second recording (no window; a windowed run is a known open bug — see below):
+
+```
+present   2,740
+indirect  331,659      ← 13 times the draws
+dispatch  188,506      ← 8 times the draws
+draw       16,375
+indexed     8,465
+         199 work calls a present
+```
+
+Two consequences. The new layer's S4 must do `ExecuteIndirect` and dispatch before it does
+draws. And the first layer's `draws/frame` (2,800+) is **not** a count of drawing calls — 199
+work calls a present says so — so a clean-room layer must be judged by the trace, not by that
+counter.
+
+## One open bug
+
+`VICTORY2_TRACE_FRAMES=<first>-<last>` never records anything, while the same binary without
+it records 2,740 presents. The parse is pure and tested (`300-303` parses; `9-7` does not), so
+the fault is in the counter, not the parse. **Workaround in use**: record a short run instead
+of a window. **Next thing to try**: print `FRAME` at exit under the switch.
+
+## The next step, in order
+
+1. **The compute pipeline**, one object at a time, compiling between each: root signature
+   (the four words `[1, 0, 0, 0]` serialise an empty one; `CreateRootSignature(0, &bytes)`
+   takes bytes), then a `D3D12_COMPUTE_PIPELINE_STATE_DESC`, then a `CBV_SRV_UAV` descriptor
+   heap with a raw SRV and a raw UAV, then a dispatch, then read back.
+2. **The measurement it exists for**: the same kernel reading the same bytes, once from video
+   memory and once from a mapped upload buffer. That ratio decides the 1 MB line in `home()`,
+   which is currently a reasoned guess rather than a measured one.
+3. **S1 proper**: a resource created once, in video memory, written through a dirty-range
+   upload driven by the write watch — the first thing in the new layer that replaces a
+   per-frame walk rather than optimising one.
+
+## Shapes that cost attempts, now written down
+
+`docs/victory2/bench-shapes.md` holds the eleven arguments of `D3DCompile`, the four words of
+an empty root signature, the six arguments of `CreateCommittedResource`, why
+`SetComputeRootUnorderedAccessResourceView` does not exist in `windows` 0.62, and the two HLSL
+mistakes (`out` is reserved; an unguarded multi-thread write is `X3694`). Read it before
+writing device code: the same shapes have cost this project four attempts.
