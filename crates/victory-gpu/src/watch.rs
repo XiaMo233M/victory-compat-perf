@@ -342,6 +342,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    // The ranges these asks are about, told to S1's watch before it is asked:
+    // what its peek narrows to when `VICTORY2_S1_ASK` says so (`s1watch`).
+    #[cfg(feature = "diagnostics")]
+    crate::s1watch::note_reads(&pieces);
     if pieces.len() < 2 {
         return;
     }
@@ -707,7 +711,15 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused {
+        None
+    } else {
+        // The range this ask is about, told to S1's watch before it is asked
+        // (`VICTORY2_S1_ASK`, `s1watch`).
+        #[cfg(feature = "diagnostics")]
+        crate::s1watch::note_reads(&[(first, last)]);
+        kernel_written(first, last)
+    } {
         Some(pages) => pages,
         None => {
             guards_asked = true;

@@ -39,6 +39,23 @@
 //! too, and it answers the ranges after the first with an answer that is
 //! older than the layer's own. The line counts all three.
 //!
+//! `VICTORY2_S1_ASK=read-set|chunk` asks **less**: t62 priced the asks by
+//! the bytes they walk (82% of the peek time is in the 142 asks of 1 MiB and
+//! over), and what a peek walks is the span the first layer chose — the
+//! frame's read ranges **merged** with gaps of up to 8 MiB, and each copy's
+//! own span around its ranges. The gaps are not read: nothing of the frame
+//! touches them, so an ask that walks them pays for bytes no page of which
+//! can matter. `read-set` therefore asks only the parts of the layer's span
+//! that the frame reads, and `chunk` rounds those parts out to the 1 MiB
+//! chunks the first layer already counts dirt in (`crate::watch::CHUNK_PAGES`),
+//! which is fewer asks and a little more walked. The read set is told to this
+//! module by the asking line itself ([`note_reads`], called from
+//! `crate::watch` with the page ranges it is about to ask about), so nothing
+//! here guesses it: a span whose ranges were never noted is asked as the layer
+//! asks it, and a peek whose read set says nothing is skipped whole. Pages
+//! the layer names outside the read set are counted apart ([`OUTSIDE_READ`]),
+//! never as pages S1 missed: the frame does not read them.
+//!
 //! `VICTORY2_S1_WATCH=1` (`victory2_s1::WATCH_SWITCH`), and off unless
 //! given: with it off nothing here runs, no `Watch` is made and the frame
 //! line says nothing new.
@@ -63,6 +80,53 @@ const SLOW_SWITCH: &str = "VICTORY2_S1_SLOW_US";
 /// `VICTORY2_S1_CPU=1`: read the thread's own CPU time around every peek (off unless given;
 /// it costs about a third of a microsecond a peek, counted in the line's bookkeeping).
 const CPU_SWITCH: &str = "VICTORY2_S1_CPU";
+/// `VICTORY2_S1_ASK=read-set|chunk`: ask only the parts of the layer's span the frame reads
+/// (off: the layer's span, as t62 measured it).
+const ASK_SWITCH: &str = "VICTORY2_S1_ASK";
+/// `VICTORY2_S1_ASK_GAP=<KiB>`: read ranges closer than this are asked together (0 unless given).
+const ASK_GAP_SWITCH: &str = "VICTORY2_S1_ASK_GAP";
+/// `VICTORY2_S1_ASK_CHUNK_KIB=<KiB>`: the chunk the `chunk` shape rounds its parts out to (1,024).
+const ASK_CHUNK_SWITCH: &str = "VICTORY2_S1_ASK_CHUNK_KIB";
+
+/// What a peek asks: the span the layer asks about, or only what the frame reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shape {
+    /// One ask over the layer's whole span (`VICTORY2_S1_ASK` unset).
+    Span,
+    /// One ask a read part of the span (`VICTORY2_S1_ASK=read-set`).
+    ReadSet,
+    /// One ask a chunk of the span that a read part falls in (`VICTORY2_S1_ASK=chunk`).
+    Chunk,
+}
+
+/// Which shape the peek asks in (`VICTORY2_S1_ASK`; `Span` unless given).
+fn shape() -> Shape {
+    static SHAPE: OnceLock<Shape> = OnceLock::new();
+    *SHAPE.get_or_init(|| match std::env::var(ASK_SWITCH).ok().map(|v| v.trim().to_owned()).as_deref() {
+        Some("read-set" | "readset" | "read") => Shape::ReadSet,
+        Some("chunk") => Shape::Chunk,
+        _ => Shape::Span,
+    })
+}
+
+/// The gap, in pages, under which two read ranges are one ask (`VICTORY2_S1_ASK_GAP`, KiB).
+fn ask_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        let kib = std::env::var(ASK_GAP_SWITCH).ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        (kib.max(0.0) as usize) / (PAGE >> 10)
+    })
+}
+
+/// The pages a part of the `chunk` shape is rounded out to (`VICTORY2_S1_ASK_CHUNK_KIB`, 1 MiB by
+/// default — the chunk `crate::watch::CHUNK_PAGES` counts dirt in).
+fn ask_chunk() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let kib = std::env::var(ASK_CHUNK_SWITCH).ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(1024.0);
+        ((kib.max(64.0) as usize) / (PAGE >> 10)).max(1)
+    })
+}
 
 /// Whether S1's watch is asked alongside the first layer's (`VICTORY2_S1_WATCH=1`; off otherwise).
 fn on() -> bool {
@@ -105,6 +169,11 @@ fn cpu_split() -> bool {
 /// [`compare`] sorts them; the kernel's answer comes in its own order).
 pub(crate) struct Peek {
     at: Vec<usize>,
+    /// The page ranges `[first, last)` the peek asked about, when it asked
+    /// less than the layer's span (`None`: the whole span, as t62 measured):
+    /// what [`compare`] clips the layer's answer to, since the frame reads
+    /// nothing outside them.
+    scope: Option<Vec<(usize, usize)>>,
 }
 
 /// What the line counts. The first twelve are t58's; the rest are t60's
@@ -135,10 +204,27 @@ const UNJOINED: usize = 16;
 const SEEN: usize = 17;
 /// The KiB a joined ask walked (the whole reservation).
 const JOIN_KIB: usize = 18;
+/// The layer's spans S1 was asked about (one a `peek`), which the narrowed shapes make into
+/// more asks or none.
+const SPANS: usize = 19;
+/// The peeks a narrowed shape skipped whole: nothing of the span is read this frame.
+const SKIPPED: usize = 20;
+/// The KiB of the layer's spans a narrowed shape did not ask (the frame does not read them).
+const SKIPPED_KIB: usize = 21;
+/// The peeks a narrowed shape asked as the layer's span: the read set had nothing to say.
+const FALLBACK: usize = 22;
+/// The KiB of the layer's spans a narrowed shape asked (part of `KIB`).
+const NARROWED_KIB: usize = 23;
+/// The KiB the frame reads, as the asking line noted it (`note_reads`), asked or not.
+const READ_KIB: usize = 24;
+/// The read ranges noted this frame.
+const READ_RANGES: usize = 25;
+/// The 4 KiB pages the layer named outside the read set: counted apart, never as pages S1 missed.
+const OUTSIDE_READ: usize = 26;
 
 /// Since the last frame line: what one range's two askings found, and what
 /// the peeks cost — all threads, taken by [`line`].
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static COUNTS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 
 fn tally(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
@@ -261,7 +347,133 @@ pub(crate) fn peek(first: usize, last: usize) -> Option<Peek> {
     if first >= last {
         return None;
     }
-    if join() { joined(first, last) } else { per_range(first, last) }
+    tally(SPANS, 1);
+    match shape() {
+        Shape::Span => {
+            if join() { joined(first, last) } else { per_range(first, last) }
+        }
+        shape => narrowed(first, last, shape),
+    }
+}
+
+/// The ranges this frame reads, as 64 KiB page ranges `[first, last)`: what
+/// the asking line (`crate::watch`) is about to ask the kernel about. Told
+/// before the ask it belongs to, so a peek inside that ask knows it: the
+/// first layer merges its ranges into spans (8 MiB apart at most, and a
+/// copy's span around its own ranges) and only the parts that were noted are
+/// read.
+pub(crate) fn note_reads(pieces: &[(usize, usize)]) {
+    if !on() || shape() == Shape::Span {
+        return;
+    }
+    note_reads_always(pieces);
+}
+
+/// [`note_reads`] without the switches, for the tests.
+fn note_reads_always(pieces: &[(usize, usize)]) {
+    if pieces.is_empty() {
+        return;
+    }
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let kib: u64 = pieces.iter().map(|&(a, b)| (b.saturating_sub(a) * (PAGE >> 10)) as u64).sum();
+    tally(READ_RANGES, pieces.len() as u64);
+    tally(READ_KIB, kib);
+    reads.ranges.extend(pieces.iter().copied().filter(|&(a, b)| a < b));
+    reads.sorted = false;
+}
+
+/// The frame's read ranges, merged when a peek needs them.
+static READS: Mutex<Reads> = Mutex::new(Reads { ranges: Vec::new(), sorted: true });
+
+struct Reads {
+    /// Page ranges `[first, last)`, in the order noted until something sorts them.
+    ranges: Vec<(usize, usize)>,
+    /// Are they sorted and disjoint?
+    sorted: bool,
+}
+
+impl Reads {
+    /// The parts of `[first, last)` the frame reads: its ranges cut to the
+    /// span, cut again to `chunk`-page chunks for [`Shape::Chunk`], and
+    /// merged when nearer than [`ask_gap`]. Empty when the frame reads none
+    /// of the span.
+    fn parts(&mut self, first: usize, last: usize, shape: Shape) -> Vec<(usize, usize)> {
+        if !self.sorted {
+            self.ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.ranges.len());
+            for &(a, b) in &self.ranges {
+                match merged.last_mut() {
+                    Some((_, e)) if a <= *e => *e = (*e).max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            self.ranges = merged;
+            self.sorted = true;
+        }
+        let from = self.ranges.partition_point(|r| r.1 <= first);
+        let gap = ask_gap();
+        let chunk = ask_chunk();
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in &self.ranges[from..] {
+            if a >= last {
+                break;
+            }
+            let (mut a, mut b) = (a.max(first), b.min(last));
+            if shape == Shape::Chunk {
+                a = a / chunk * chunk;
+                b = b.div_ceil(chunk) * chunk;
+            }
+            let (a, b) = (a.max(first), b.min(last));
+            if a >= b {
+                continue;
+            }
+            match parts.last_mut() {
+                Some((_, e)) if a <= *e + gap => *e = (*e).max(b),
+                _ => parts.push((a, b)),
+            }
+        }
+        parts
+    }
+}
+
+/// [`Shape::ReadSet`] and [`Shape::Chunk`]: one ask a read part of the layer's
+/// span, and none for a part that is not read. A span whose read set says
+/// nothing (the note came after this ask, or there is none) is asked as the
+/// layer asks it, counted apart.
+fn narrowed(first: usize, last: usize, shape: Shape) -> Option<Peek> {
+    let span_kib = ((last - first) * (PAGE >> 10)) as u64;
+    let (parts, noted) = {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        let noted = !reads.ranges.is_empty();
+        (reads.parts(first, last, shape), noted)
+    };
+    if parts.is_empty() {
+        if !noted {
+            // Nothing noted at all: the read set cannot say, so ask the span.
+            tally(FALLBACK, 1);
+            return per_range(first, last);
+        }
+        // Nothing of this span is read this frame: no ask, and nothing to compare.
+        tally(SKIPPED, 1);
+        tally(SKIPPED_KIB, span_kib);
+        return None;
+    }
+    tally(SKIPPED_KIB, span_kib.saturating_sub(((parts.iter().map(|&(a, b)| b - a).sum::<usize>()) * (PAGE >> 10)) as u64));
+    let mut at: Vec<usize> = Vec::new();
+    for &(a, b) in &parts {
+        let kib = ((b - a) * (PAGE >> 10)) as u64;
+        let where_ = where_(a);
+        let (answered, ns) = ask_kernel(a * PAGE, (b - a) * PAGE);
+        tally(KIB, kib);
+        tally(NARROWED_KIB, kib);
+        match finish(a, b, a * PAGE, kib, where_, answered, ns, false) {
+            Ok(mut pages) => at.append(&mut pages),
+            // A part the kernel refused: the peek answers nothing, as a
+            // refused ask over the whole span would.
+            Err(_) => return None,
+        }
+    }
+    Some(Peek { at, scope: Some(parts) })
 }
 
 /// One ask a range: the shape t58 measured.
@@ -270,7 +482,7 @@ fn per_range(first: usize, last: usize) -> Option<Peek> {
     let where_ = where_(first);
     let (answered, ns) = ask_kernel(first * PAGE, (last - first) * PAGE);
     tally(KIB, kib);
-    finish(first, last, first * PAGE, kib, where_, answered, ns, false).ok().map(|at| Peek { at })
+    finish(first, last, first * PAGE, kib, where_, answered, ns, false).ok().map(|at| Peek { at, scope: None })
 }
 
 /// One ask a reservation, the answer kept for the window's other ranges in it
@@ -481,7 +693,7 @@ fn serve(entry: &Joined, first: usize, last: usize) -> Option<Peek> {
             let j = at.partition_point(|&x| x < hi);
             let inside = &at[i..j];
             tally(S1_PAGES, inside.len() as u64);
-            let served = Peek { at: inside.to_vec() };
+            let served = Peek { at: inside.to_vec(), scope: None };
             BOOK[SERVE].fetch_add(ns_since(began), Ordering::Relaxed);
             Some(served)
         }
@@ -593,13 +805,31 @@ fn size_bucket(kib: u64) -> usize {
 /// The layer's own ask of the same range answered `found` (absolute
 /// addresses of written 4 KiB pages): counts the two answers against each
 /// other. Pages a write between the two askings marked are a disagreement,
-/// which is what the counter is for.
+/// which is what the counter is for. When S1 asked less than the span
+/// (`peek`'s scope), the layer's pages outside the read set are counted
+/// apart: the frame reads none of them, so they are no page S1 missed.
 pub(crate) fn compare(peeked: Peek, found: &[usize]) {
     let began = Instant::now();
-    tally(LAYER_PAGES, found.len() as u64);
-    let mut theirs = peeked.at;
+    let Peek { at: theirs, scope } = peeked;
+    let ours: Vec<usize> = match &scope {
+        None => found.to_vec(),
+        Some(parts) => {
+            let inside = |at: usize| parts.iter().any(|&(a, b)| a * PAGE <= at && at < b * PAGE);
+            let mut ours = Vec::with_capacity(found.len());
+            for &at in found {
+                if inside(at) {
+                    ours.push(at);
+                } else {
+                    tally(OUTSIDE_READ, 1);
+                }
+            }
+            ours
+        }
+    };
+    tally(LAYER_PAGES, ours.len() as u64);
+    let mut theirs = theirs;
     theirs.sort_unstable();
-    let mut ours = found.to_vec();
+    let mut ours = ours;
     ours.sort_unstable();
     let (mut missing, mut extra) = (0u64, 0u64);
     let (mut i, mut j) = (0usize, 0usize);
@@ -648,7 +878,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         return None;
     }
     let c: Vec<f64> = COUNTS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
-    if c[ASKS] == 0.0 && c[SERVED] == 0.0 {
+    if c[ASKS] == 0.0 && c[SERVED] == 0.0 && c[SPANS] == 0.0 {
         return None;
     }
     let (book, sizes, first, warm) = (
@@ -706,6 +936,35 @@ pub(crate) fn line(frames: f64) -> Option<String> {
             per(c[UNJOINED]),
         ));
     }
+    if shape() != Shape::Span {
+        // What the frame reads against what the layer's spans walk: the bytes
+        // the shape stops asking for, and what it asks them as.
+        let span_kib = c[KIB] + c[SKIPPED_KIB];
+        text.push_str(&format!(
+            "; {ASK_SWITCH} = {} asks only what the frame reads: the asking line noted {:.0} ranges of {:.0} MB a frame, and the \
+             {:.0} spans it made of them were {:.0} MB, of which {:.0} MB was asked in {:.0} asks ({:.0} MB, {:+.0}% of the spans' bytes) \
+             and {:.0} MB was not asked (not read: {:+.0}%), {:.0} peeks skipped whole, {:.0} asked as the layer's span (no note yet or \
+             none of it read), {:.0} pages of 4 KiB the layer named outside the read set (not compared)",
+            match shape() {
+                Shape::ReadSet => "read-set",
+                Shape::Chunk => "chunk",
+                Shape::Span => "off",
+            },
+            per(c[READ_RANGES]),
+            per(c[READ_KIB]) / 1024.0,
+            per(c[SPANS]),
+            span_kib / frames / 1024.0,
+            per(c[NARROWED_KIB]) / 1024.0,
+            per(c[ASKS]),
+            per(c[KIB]) / 1024.0,
+            (per(c[KIB]) / (span_kib / frames).max(1.0)) * 100.0 - 100.0,
+            per(c[SKIPPED_KIB]) / 1024.0,
+            (per(c[SKIPPED_KIB]) / (span_kib / frames).max(1.0)) * 100.0 - 100.0,
+            per(c[SKIPPED]),
+            per(c[FALLBACK]),
+            per(c[OUTSIDE_READ]),
+        ));
+    }
     let bucket_text: Vec<String> = sizes
         .iter()
         .enumerate()
@@ -721,8 +980,31 @@ pub(crate) fn line(frames: f64) -> Option<String> {
             )
         })
         .collect();
+    // The task's two buckets: under 1 MiB (the first four) and 1 MiB and over (the rest).
+    let under = sizes[..4].iter().fold((0.0, 0.0, 0.0), |a, s| (a.0 + s.0 as f64, a.1 + s.1 as f64, a.2 + s.3 as f64));
+    let over = sizes[4..].iter().fold((0.0, 0.0, 0.0), |a, s| (a.0 + s.0 as f64, a.1 + s.1 as f64, a.2 + s.3 as f64));
+    let two = format!(
+        "the two buckets a frame: under 1 MiB {:.0} asks of {:.0} MB in {:.2} ms ({:.2} µs an ask), 1 MiB and over {:.0} asks of {:.0} MB \
+         in {:.2} ms ({:.2} µs an ask), so the big ones are {:.0}% of the peek time",
+        under.0 / frames,
+        under.2 / frames / 1024.0,
+        under.1 / frames / 1e6,
+        under.1 / under.0.max(1.0) / 1e3,
+        over.0 / frames,
+        over.2 / frames / 1024.0,
+        over.1 / frames / 1e6,
+        over.1 / over.0.max(1.0) / 1e3,
+        (over.1 / (under.1 + over.1).max(1.0)) * 100.0,
+    );
     // The window's joined answers stand for this window only.
     joined_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // So does the read set: a span whose ranges were not noted in this window
+    // is asked as the layer asks it (`FALLBACK`, counted).
+    {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        reads.ranges.clear();
+        reads.sorted = true;
+    }
     let census = {
         let mut seen = WINDOW_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let taken = std::mem::take(&mut *seen);
@@ -774,7 +1056,7 @@ pub(crate) fn line(frames: f64) -> Option<String> {
         census.1 / 1048576.0,
         (census.1 / 1048576.0) / (per(c[KIB]) / 1024.0).max(1.0) * 100.0 - 100.0,
     );
-    Some(format!("{text}\n{sizes_line}\n{census_line}"))
+    Some(format!("{text}\n{two}; {sizes_line}\n{census_line}"))
 }
 
 #[cfg(test)]
@@ -835,5 +1117,118 @@ mod tests {
         let (answered, _) = ask_kernel(base, 2 * PAGE);
         assert!(answered.is_err(), "a range without MEM_WRITE_WATCH is refused");
         plain[0] = 1;
+    }
+
+    /// The tests note read sets in one process: they take this one at a time.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Forgets the read set the other tests noted.
+    fn reset_reads() {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        reads.ranges.clear();
+        reads.sorted = true;
+    }
+
+    /// The read set cuts the layer's span to the ranges the frame reads, and
+    /// the chunk shape rounds those out to the chunks the first layer counts
+    /// dirt in (16 pages, 1 MiB by default).
+    #[test]
+    fn the_read_set_cuts_the_span_to_what_the_frame_reads() {
+        let mut reads = Reads { ranges: vec![(10, 12), (20, 21), (11, 13)], sorted: false };
+        assert_eq!(reads.parts(0, 100, Shape::ReadSet), vec![(10, 13), (20, 21)], "merged, still two parts");
+        assert_eq!(reads.parts(11, 20, Shape::ReadSet), vec![(11, 13)], "cut to the span it is asked in");
+        assert_eq!(reads.parts(21, 30, Shape::ReadSet), Vec::new(), "nothing of the span is read");
+        assert_eq!(reads.parts(0, 100, Shape::Chunk), vec![(0, 32)], "the chunks of both parts, merged");
+        // A read range wider than a chunk keeps its chunks apart only where they are not adjacent.
+        let mut wide = Reads { ranges: vec![(0, 17), (70, 71)], sorted: false };
+        assert_eq!(wide.parts(0, 100, Shape::Chunk), vec![(0, 32), (64, 80)]);
+        assert_eq!(ask_chunk(), 16, "1 MiB of 64 KiB pages");
+    }
+
+    /// A peek over a read set names the pages of the ranges it asked, and the
+    /// layer's pages outside them are counted apart — not as pages S1 missed.
+    #[test]
+    fn a_read_set_peek_names_only_the_pages_the_frame_reads() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut watched = Watch::allocate(8 * PAGE).expect("a watched reservation");
+        let base = watched.base() as usize;
+        watched.bytes_mut()[KERNEL_PAGE] = 1;
+        watched.bytes_mut()[4 * PAGE + KERNEL_PAGE] = 2;
+        let (first, last) = (base / PAGE, base / PAGE + 8);
+        reset_reads();
+        // The frame reads the first 64 KiB page of the eight and nothing else.
+        note_reads_always(&[(first, first + 1)]);
+        let peeked = narrowed(first, last, Shape::ReadSet).expect("the kernel answers the read part");
+        assert_eq!(peeked.at, vec![base + KERNEL_PAGE], "only the page inside the read set");
+        assert_eq!(peeked.scope, Some(vec![(first, first + 1)]), "what it asked, for the comparison");
+        // The layer asks the whole span and names both pages.
+        let (answered, _) = ask_kernel(base, 8 * PAGE);
+        let found: Vec<usize> = answered.expect("the layer's ask").iter().map(|&p| base + p as usize * KERNEL_PAGE).collect();
+        assert_eq!(found, vec![base + KERNEL_PAGE, base + 4 * PAGE + KERNEL_PAGE], "the layer's answer over the span");
+        let before = [DISAGREED, ONLY_LAYER, ONLY_S1, OUTSIDE_READ, LAYER_PAGES].map(|i| COUNTS[i].load(Ordering::Relaxed));
+        compare(peeked, &found);
+        let after = [DISAGREED, ONLY_LAYER, ONLY_S1, OUTSIDE_READ, LAYER_PAGES].map(|i| COUNTS[i].load(Ordering::Relaxed));
+        let got: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(got, vec![0, 0, 0, 1, 1], "no disagreement, one page outside the read set, one page compared");
+        reset_reads();
+    }
+
+    /// A span the read set says nothing about is asked as the layer asks it
+    /// (the note may come after the ask), and one nothing of which is read is
+    /// skipped whole — never asked over a guess.
+    #[test]
+    fn a_span_the_read_set_says_nothing_about_is_asked_as_the_layer_asks_it() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut watched = Watch::allocate(4 * PAGE).expect("a watched reservation");
+        let base = watched.base() as usize;
+        watched.bytes_mut()[KERNEL_PAGE] = 3;
+        let (first, last) = (base / PAGE, base / PAGE + 4);
+        reset_reads();
+        let nothing_noted = narrowed(first, last, Shape::ReadSet).expect("no read set: the span, as the layer asks it");
+        assert_eq!(nothing_noted.at, vec![base + KERNEL_PAGE], "the page the test wrote");
+        assert_eq!(nothing_noted.scope, None, "the whole span was asked");
+        // Noted elsewhere: nothing of this span is read this frame.
+        note_reads_always(&[(first + 100, first + 101)]);
+        assert!(narrowed(first, last, Shape::ReadSet).is_none(), "no ask over memory the frame does not read");
+        reset_reads();
+    }
+
+    /// What asking only the read set costs against the layer's span, on
+    /// watched memory this process made itself: a device-free figure, printed
+    /// and not asserted (a busy machine must not fail the suite).
+    #[test]
+    fn a_read_set_peek_is_priced_by_the_bytes_it_asks() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const MIB: usize = 1 << 20;
+        let mut watched = Watch::allocate(32 * MIB).expect("a watched reservation");
+        let base = watched.base() as usize;
+        // Ten pages written, 3 MiB apart: what a title leaves in a range of
+        // this size, and the shape t62 priced at 0.6-0.8 ns a KiB walked.
+        for i in 0..10 {
+            watched.bytes_mut()[i * 3 * MIB + KERNEL_PAGE] = 1;
+        }
+        let (first, last) = (base / PAGE, base / PAGE + 32 * MIB / PAGE);
+        // One ask first, so neither figure pays for the answer buffer's growth.
+        let _ = per_range(first, last);
+        let began = Instant::now();
+        let whole = per_range(first, last).expect("the kernel answers the span");
+        let whole_ns = began.elapsed().as_nanos();
+        reset_reads();
+        let reads: Vec<(usize, usize)> = (0..10).map(|i| (first + i * 3 * MIB / PAGE, first + i * 3 * MIB / PAGE + 1)).collect();
+        note_reads_always(&reads);
+        let began = Instant::now();
+        let narrow = narrowed(first, last, Shape::ReadSet).expect("the kernel answers the read parts");
+        let narrow_ns = began.elapsed().as_nanos();
+        let mut sorted = narrow.at.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, whole.at, "the same pages, asked as ten parts instead of one span");
+        let (whole_kib, narrow_kib) = (32.0 * 1024.0, (reads.len() * (PAGE >> 10)) as f64);
+        println!(
+            "a 32 MiB span written in ten pages: {whole_ns} ns over {whole_kib:.0} KiB as the layer asks it, {narrow_ns} ns over \
+             {narrow_kib:.0} KiB as the read set asks it ({:.2} ns a KiB against {:.2} ns a KiB), 10 parts against 1",
+            whole_ns as f64 / whole_kib,
+            narrow_ns as f64 / narrow_kib,
+        );
+        reset_reads();
     }
 }

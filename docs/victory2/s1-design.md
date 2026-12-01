@@ -317,6 +317,93 @@ Two reporting bugs these runs found in `s1watch`, both fixed with them: the line
 0.60 µs where a peek cost 5.00 µs), and the census divided a window's *set* of reservations by the
 frame count, which made a join read 82% cheaper where the honest bound is up to 52% dearer.
 
+**Measured: asking less — the read set, and what it is worth.** t62 left the direction "ask fewer
+ranges, not merged ones" as the one that pays (the paragraph above). So it was built and priced on
+the title: `VICTORY2_S1_ASK=read-set` asks only the parts of the layer's span that the frame reads,
+`=chunk` rounds those parts out to the 1 MiB chunks the first layer already counts dirt in
+(`watch.rs::CHUNK_PAGES`), and unset asks the layer's span, as t62 did. **The read set is the
+copies' refresh ranges**, and it does not need to be guessed: the asking line tells it to
+`s1watch` before each ask (`crate::s1watch::note_reads`, called from `watch.rs`'s `ask_ahead` with
+its page ranges and from `writes` with the range it is about to ask about). That is where a frame's
+read set *is* in this layer: the ranges the first layer is about to read from title memory are the
+ranges its copies' refreshes cover, and the layer holds no per-range descriptor binding to narrow
+them further (§8). One binary (`sha256 f20b188b…6221f3`, `E:\vt\t63\victory.exe`), the settings of
+t62's runs, one 220 s window with the same key script, four runs: the span twice (A, A2 — the
+run-to-run spread), the read set (B), the chunks (C). The layer's own asking line is the scene
+control, since no shape of S1's peek changes it: 327-331 askings over 1,839-1,856 MB, 2.80-3.20 ms
+in all four.
+
+| per frame, all threads | A spans | A2 spans | B read-set | C chunk |
+|---|---|---|---|---|
+| S1's kernel asks | 567 | 573 | 712 | 611 |
+| MB S1 asked | 2,312 | 2,344 | 2,175 | 2,215 |
+| S1's peek cost, median (p95) | 3.30 ms (4.50) | 2.90 ms (3.70) | 2.80 ms (3.70) | 2.80 ms (3.60) |
+| µs an ask | 5.80 | 5.10 | 3.90 | 4.60 |
+| S1's cost / the layer's cost, same window | 1.06 | 1.04 | 0.94 | 1.00 |
+| ONLY_S1 (pages) | **0** | **0** | **0** | **0** |
+| ONLY_LAYER (pages, median) | 128 | 72 | 77 | 67 |
+| windows that disagreed | 14 of 87 | 1 of 52 | 7 of 123 | 14 of 109 |
+| the layer's pages outside the read set (not compared) | — | — | 348 | 199 |
+| the layer's spans S1 was asked about | — | — | 610 of 2,347 MB | 576 of 2,323 MB |
+| of it asked / not asked | — | — | 2,181 MB (−7%) / 166 MB | 2,213 MB (−5%) / 110 MB |
+
+and the two buckets the task set, which is where the money was said to be:
+
+| per frame, mean of the heavy windows | A | A2 | B | C |
+|---|---|---|---|---|
+| under 1 MiB: asks / MB / ms | 402 / 74 / 0.63 | 411 / 77 / 0.48 | 521 / 100 / 0.62 | 444 / 102 / 0.56 |
+| 1 MiB and over: asks / MB / ms | 170 / 2,249 / 2.82 | 170 / 2,271 / 2.56 | 196 / 2,081 / 2.27 | 171 / 2,112 / 2.37 |
+| the big ones' share of the peek time | 82% | 84% | 79% | 81% |
+
+Three readings, and they decide the direction.
+
+**The read set is the spans: the merge wastes 5-7%, not 20 or 50.** Asking only the read parts
+walked 2,181 MB where the spans walked 2,347 (read-set), and 2,213 of 2,323 (chunk) — so the whole
+of what "ask only what the frame reads" can save at this seam is those 5-7%. The reason is that
+`ask_ahead`'s pieces are the copies' refresh ranges, which are already megabytes each: 5,282 of
+them merge into 610 spans, and the 8 MiB `AHEAD_GAP` between them adds only the little that is
+left. The saving is where the task expected it — entirely in the 1 MiB-and-over bucket (2,249-2,271
+MB down to 2,081-2,112, so −7% of its bytes, while the under-1 MiB bucket's bytes do not move) —
+but it is 7%, not 82%: the big asks are big because the read set is big, not because they are
+wasteful.
+
+**Splitting a span costs asks, and an ask has a fixed price.** The read-set shape asks 712 times
+where the span asks 567 (+25%: 610 spans cut into 716 parts), the chunk shape 611 (+8%). An ask's
+fixed cost is what decides whether that is worth it, and it is measurable without the game: one
+`Watch::allocate` of 32 MiB, ten 64 KiB pages written 3 MiB apart, the same binary
+(`s1watch::tests::a_read_set_peek_is_priced_by_the_bytes_it_asks`, printed not asserted) — 20.2 µs
+for one ask over the span (0.62 ns a KiB) against 14.4 µs for ten asks over 640 KiB (22.5 ns a
+KiB). So an ask costs ≈1.3 µs whatever its size, and cutting a span into parts pays only where the
+gap it removes is worth more than 1.3 µs of walk — about 2 MB. The layer's 8 MiB `AHEAD_GAP` is
+where it is because of that trade, and the shapes move along it: fewer bytes, more calls, and the
+two nearly cancel.
+
+**So it is not worth it either — the ceiling is 7% of the peek line.** The absolute peek cost fell
+from 3.30 / 2.90 ms (the two span runs) to 2.80 ms (read-set) and 2.80 ms (chunk), and the ratio to
+the layer's own ask from 1.06 / 1.04 to 0.94 / 1.00. The two identical baseline runs are 0.4 ms
+apart, so the absolute difference sits inside one run's spread; the ratio removes the scene and its
+two baseline runs agree to 2%, which is why 0.94 is the number to quote — and one run a shape
+cannot separate a 10% ratio from a 2%-a-run wobble, so a second run of each shape is what would
+settle it (§8). Even if the whole 10% is real, it is 0.3-0.4 ms of the 57.6 ms frame — 0.6% — and
+the accounting says why: 7% fewer bytes is ≈0.1 ms of walk and ≈0.05 ms of pages, and 145 more asks
+at 1.3 µs is ≈0.19 ms, which is a wash before any noise. **Neither shape is the money**, and no
+shape of this seam can be: the walk is the read set, the read set is the copies' ranges, and the
+1 MiB-and-over asks are those ranges. To walk less, the read set would have to be *narrower than
+the copies' ranges* — what the card actually reads of each of them (a vertex buffer's view, a
+texture's mip) — which this layer does not carry per range (§8, "still to verify" 2). The other way
+to walk less memory for the same answer is a dirty set finer than the range that can be carried
+from ask to ask (the first layer's `chunk_dirt` measures that shape and nothing builds it), which
+is the chunk hint the task names: it can only be sound if the bit it carries is *known clean*, and
+the only such bit the kernel gives is the one its own resetting ask clears.
+
+The correctness line held in every window of all four runs: **no page only S1 named (ONLY_S1 = 0 in
+371 heavy windows)**, and the layer's pages outside the read set (348 and 199 a frame) are counted
+apart in the line, never as pages S1 missed — a page the frame does not read is not a page an
+upload may miss. The per-ask comparison inside the read set stayed clean too: ONLY_LAYER 67-128
+pages a frame, the same band as the span runs, and its disagreements are the writes that land
+between the two calls (7-14 windows of the run, as before). The switches stay off
+(`VICTORY2_S1_ASK` unset = the layer's span), and the shape is measured, not recommended.
+
 ### 2.2 Granularity: 4 KiB copies, 64 KiB accounting, 1 MiB as a hint only
 
 The kernel answers in 4 KiB. The question is the unit we **copy** and the unit we **count**.
@@ -794,6 +881,9 @@ of ~1.08 ms). Both are right; they are different copies.
 | the join, one binary, three runs: 597 asks / 2.90 ms a frame with it off, 474 / 2.70 at the 64 MiB cap, 159 / 1.40 at 4,096 MiB; 97% of the ranges fall in reservations above 64 MiB; ONLY_S1 0 pages / 6 pages / 12,190 a frame | `E:\vt\t62\a-off.err`, `b-on.err`, `c-wide.err`, §2.1 |
 | a join a frame walks between the 2,275 MB the ranges cover and the 3,458 MB of the 118 reservations they fall in — +0% to +52%, never less | `E:\vt\t62\a-off.err`, §2.1 |
 | 142 asks of 1 MiB and over carry 2,225 µs of the 2,728 µs a frame the price line accounts for (82%); the 376 under 1 MiB carry 503 µs (18%) | `E:\vt\t62\a-off.err`, §2.1 |
+| asking only the read parts of the layer's spans: 2,312 / 2,344 MB a frame in 567 / 573 asks (the span, twice), 2,175 in 712 (read-set), 2,215 in 611 (chunk); the peek 3.30 / 2.90 ms, 2.80 ms, 2.80 ms, and its ratio to the layer's own ask 1.06 / 1.04, 0.94, 1.00; ONLY_S1 0 pages in all four runs, in every heavy window | `E:\vt\t63\a-off.err`, `a2-off.err`, `b-readset.err`, `c-chunk.err`, §2.1 |
+| the read set is 93-95% of those spans: asking only it walks 2,181 MB of the 2,347 the spans walk (7% less), 2,213 of 2,323 for the chunk shape (5% less), and the less is entirely in the 1 MiB-and-over bucket | `E:\vt\t63\b-readset.err`, `c-chunk.err`, §2.1 |
+| an ask costs ≈1.3 µs whatever its size: a 32 MiB watched span written in ten pages is 20.2 µs as one ask (0.62 ns a KiB) and 14.4 µs as ten asks over 640 KiB (22.5 ns a KiB) | `s1watch::tests::a_read_set_peek_is_priced_by_the_bytes_it_asks` (device-free, printed not asserted), §2.1 |
 | the tail over 1 ms: 14 peeks in 222 s, none a reservation's first ask, in every range-size bucket, and in all 14 the thread's own CPU read exactly 0.0 µs against 1.1-13.0 ms of wall | `E:\vt\t62\a-off.err` (`VICTORY2_S1_CPU=1`, `SLOW_US=1000`), §8 item 2 |
 | a heavy frame's kernel pages are 29.2 MB against 13.3 MB changed: 2.2× median, 1.87× summed; the layer's own counter 4.14–4.40×, 90.2% of it the 64 KiB fallback | `E:\vt\t59-watch.err`, §2.4 |
 | the working set is 24 GB because of duplication | `state.md:55-64` |
@@ -831,7 +921,17 @@ of ~1.08 ms). Both are right; they are different copies.
    not — so the estimate above is itself too generous. A per-frame join walks at least the bytes its
    ranges cover (2,275 MB against the 3,458 MB of the reservations they fall in, §2.1), so its
    saving is at most zero; at the cap where it keeps the page set it measured ≈12 µs a frame. The
-   join is not the shape to build; asking fewer ranges is (§2.1).
+   join is not the shape to build; asking fewer ranges is (§2.1). **And asking fewer was then
+   measured against itself** (`E:\vt\t63\`, §2.1, four 220 s runs of one binary): the read set is
+   93-95% of the spans the layer asks about, so asking only its parts removes 5-7% of the walk and
+   costs 8-25% more asks, and its peek line moved from 3.30 / 2.90 ms to 2.80 ms — 0.3-0.4 ms of a
+   57.6 ms frame at best, one run's spread of the baseline being 0.4 ms. **Both "less" directions
+   are therefore spent at this seam.** What is left is the shape of the read set itself: the layer
+   asks over the copies' refresh ranges (megabytes each, 2,300 MB a frame), and the walk is priced
+   by those bytes, so the next step needs the read set to be what the card reads of each range —
+   per-range bindings (a vertex or index buffer's view, a texture's mip) — which no structure in
+   the layer carries today, or a dirty bit finer than the range that can be carried from ask to ask
+   (`watch.rs::chunk_dirt` measures that shape and nothing builds it).
 
    **The tail, explained.** The 13.7 ms outlier is not the kernel walking a range. Run A logged 14
    peeks over `VICTORY2_S1_SLOW_US=1000` in 222 s — about 1 in 65,000, since the heavy windows hold
@@ -877,3 +977,14 @@ of ~1.08 ms). Both are right; they are different copies.
    from `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`): not designed here; buffers first.
 8. **The staging ring's size** against the working set: `capacity + 1` × the frame's dirty bytes,
    counted in the 24 GB budget (`state.md:55-57`), not yet added to it.
+9. **The read-set shape's 10%, and the interface that would go below it** (§2.1): the ratio of S1's
+   peek to the layer's own ask fell from 1.06 / 1.04 (two runs of the span) to 0.94 (read-set) and
+   1.00 (chunk), and one run a shape cannot separate that from the 2%-a-run wobble the two baseline
+   runs showed. A second run of each shape, and one at `VICTORY2_S1_ASK_GAP=1024` (read ranges
+   within 1 MiB asked together, between the two shapes), is what would settle it — but the ceiling
+   is already measured at 5-7% of the walk, so the interface matters more than the shape: a read
+   set *narrower than the copies' ranges*. What the layer would have to hand over is, per refreshed
+   copy, the byte ranges this frame's command lists read of it (its descriptor bindings, its views
+   and its copy sources), instead of the range its refresh covers. Nothing in `host.rs` records
+   that per range today — `Step::Refresh(shadow, at, len)` carries only the range — so it is a
+   change to the recording of the read side, not to `s1watch`.
