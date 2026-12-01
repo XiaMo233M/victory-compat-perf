@@ -94,6 +94,10 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+/// S1's watch asked over the first layer's ranges, for the frame line
+/// (`VICTORY2_S1_WATCH=1`, `docs/victory2/s1-design.md` §2.1).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod s1watch;
 
 #[cfg(windows)]
 pub use host::on_failure;

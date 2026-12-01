@@ -268,6 +268,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
+        // S1's own watch over this same range, first: its peek does not
+        // clear the bits, so the ask below still sees the same pages
+        // (`VICTORY2_S1_WATCH=1`, `s1watch`).
+        #[cfg(feature = "diagnostics")]
+        let s1 = crate::s1watch::peek(first, last);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
@@ -288,6 +293,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(peeked) = s1 {
+            crate::s1watch::compare(peeked, &found[..count]);
         }
         #[cfg(feature = "diagnostics")]
         {

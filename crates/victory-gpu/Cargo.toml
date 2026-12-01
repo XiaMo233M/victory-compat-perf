@@ -25,12 +25,16 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+# `victory2-s1` is here for the S1 watch line (`VICTORY2_S1_WATCH=1`,
+# `docs/victory2/s1-design.md` §2.1); with the feature off it is not built
+# and nothing of S1 is in the binary.
+diagnostics = ["dep:victory2-s1"]
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+victory2-s1 = { path = "../victory2-s1", optional = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

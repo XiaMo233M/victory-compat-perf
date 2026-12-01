@@ -133,7 +133,7 @@ The title's stores are plain stores; no call of ours runs when they happen, so a
 dirty bit" cannot be *set* by the title. The only cheap, exact source is the page-bit array the
 kernel keeps for memory allocated with `MEM_WRITE_WATCH`: `GetWriteWatch` returns the pages
 written since the last ask and — with `WRITE_WATCH_FLAG_RESET` — clears their bits. The first
-layer's wrapper is `kernel_written` (`watch.rs:261-301`); it is one call and it answers in 4 KiB
+layer's wrapper is `kernel_written` (`watch.rs:261-319`); it is one call and it answers in 4 KiB
 pages, whatever unit we fold them into.
 
 The new layer's shape, in `victory2-dev` beside the device (it must allocate the memory, so it
@@ -208,6 +208,36 @@ watched range is the frame's read set — the residents S1 covers — never the 
 saving from joining 315 asks into one is ≈0.8–1.4 ms, not the order of magnitude the call count
 suggests: what the ask costs is the pages the kernel walks, and both shapes walk the same ones.
 
+**Measured in the game, beside the layer's own ask.** Until t58 the source was proven by the
+device-free probe only: `victory.exe` did not link `victory2-s1` at all, so `VICTORY2_S1_WATCH`
+had no consumer and t59 had to use the layer's `kernel_written` as a proxy. It is now linked
+(`victory-gpu`'s `diagnostics` feature, `crates/victory-gpu/src/s1watch.rs`): before every ask the
+first layer is about to make, S1's `Watch` peeks the same range — flags 0, so the bits are left
+for the layer's own resetting ask — and one line a frame prints the two answers side by side
+(the switch is v0's own, `VICTORY2_S1_WATCH=1`; off unless given, and then no peek is made and no
+line is printed) (`E:\vt\t58-s1-heavy.err`, a 250 s run whose heavy window is the last 194 s,
+1,400–5,100 draws a frame, 4–17 fps):
+
+| per frame, all threads | median | note |
+|---|---|---|
+| peeks / of them refused | 584 / 262 | the same 262 the layer's own ask is refused for (`ERROR_INVALID_PARAMETER`: section views, §8 item 6) |
+| successful asks (S1 / layer) | 322 / 322 | the same call sites, so the same count |
+| 4 KiB pages named (S1) | 7,153 = 27.9 MiB | |
+| the same pages in 64 KiB copies (the layer's unit) | 772 pages = 48.2 MiB | what the layer's 64 KiB rounding costs against S1's 4 KiB |
+| 4 KiB pages the layer named | 7,408 | 3.4% more: writes that land between the peek and the ask |
+| peeks that disagreed | 0 (75 of 101,683 over the run = 0.07%) | always missing pages on S1's side (30,494 = 2.5%), **never** a page S1 named and the layer did not |
+| peek cost | 2.97 ms (5.3 µs a peek) | against 2.70 ms for the layer's 322 askings over 1,795 MB |
+
+So the design's source is the layer's source on the title's real memory: same pages, same refusals,
+and a refused peek or ask costs nothing either way. The saving is the joins the layer cannot make
+(one ask a reservation), not a cheaper call: S1's peek prices like the layer's ask, 5.3 µs against
+5.0–11 µs at these ranges, and 2.97 ms against 2.70 ms a frame. But that also puts a ceiling on
+the join: the layer's 1,795 MB is asked in 322 calls a frame for 2.70 ms, where the design's one
+ask over the same memory is the 2 GiB row above, ≈2.3–2.9 ms (1.7 ms of walk and 0.6–1.2 ms of
+pages). So on this run the join is worth **at most ≈0.4 ms a frame, not the 0.8–1.4 ms §2.1
+estimated**: the per-range asks are already close to the one-ask price at these ranges, which are
+5.6 MB each, not the 8 MiB `AHEAD_GAP` cap. §8 item 2 carries the correction.
+
 ### 2.2 Granularity: 4 KiB copies, 64 KiB accounting, 1 MiB as a hint only
 
 The kernel answers in 4 KiB. The question is the unit we **copy** and the unit we **count**.
@@ -269,7 +299,7 @@ and the kernel's own answer is already deduplicated and ordered.
 | source | cost | failure mode | used by |
 |---|---|---|---|
 | `GetWriteWatch` over `MEM_WRITE_WATCH` memory | one kernel call per reservation + a walk of the pages written; no per-byte work | memory not watchable → the call fails, and the fallback must be `Whole`; a write between the ask and the memcpy is caught next frame (never lost) | **S1, primary** |
-| read-only guards + a vectored handler (one fault per first write per page) | a protection change and a fault per page per frame; the first layer measured "94 ms a frame of all threads' time … most of it waiting" for ~1,500 asks (`watch.rs:889-893`) | a fault outside the handler, or a page shown at several addresses (aliases) — the first layer's whole `cover`/`open` machinery (`watch.rs:1893-2075`) | not in S1; it is the path for physical-page views |
+| read-only guards + a vectored handler (one fault per first write per page) | a protection change and a fault per page per frame; the first layer measured "94 ms a frame of all threads' time … most of it waiting" for ~1,500 asks (`watch.rs:896-900`) | a fault outside the handler, or a page shown at several addresses (aliases) — the first layer's whole `cover`/`open` machinery (`watch.rs:1900-2082`) | not in S1; it is the path for physical-page views |
 | none: upload the whole resident | one memcpy of `len` + one copy | correct, but pays the whole resource for one changed byte | the `Writer::Both`/unwatchable fallback, and `VICTORY2_UPLOAD=whole` |
 
 The one that must be measured before it is built is the *inflation* of the page source: with
@@ -332,7 +362,7 @@ and stays the next step if v0's counter comes back above 3×.
 | the `CardRange` loop, 1 `card_span` per declared range (`host.rs:5808-5836`) | the plan is the dirty runs, already in order from the kernel |
 | `Shadow::writing` per range: 1–2 locks + a linear `contains` (`host.rs:13804-13808`, `shadow.rs:3477-3497`) | one asker, one consumer, ordered pages |
 | the dword diff over refreshed pages (`shadow.rs:4834-4881`) | the kernel says which pages, not which dwords — and page rounding is the price (2.4) |
-| `nothing_new` / `chunk_dirt` pre-checks per range (`watch.rs:753-827`) | the gather only visits pages that are dirty; there is nothing to pre-check |
+| `nothing_new` / `chunk_dirt` pre-checks per range (`watch.rs:760-834`) | the gather only visits pages that are dirty; there is nothing to pre-check |
 
 ## 3. The shape of one upload
 
@@ -676,10 +706,12 @@ of ~1.08 ms). Both are right; they are different copies.
 | 3,500 copies in the card's memory a frame | `host.rs:13772` |
 | a frame has 34,500 list steps, 637 declaring a range | `host.rs:14115-14117` |
 | 64 KiB pages copied most of 114 MB for 29 MB written | `watch.rs:54-59` |
-| the guards path cost 94 ms a frame of all threads' time | `watch.rs:889-893` |
+| the guards path cost 94 ms a frame of all threads' time | `watch.rs:896-900` |
 | the frame's refresh asks (19,623) and the write-watch asks (4.5 ms) | frame line, team brief (`E:\vt\` logs); `host.rs:3934-3936` for the 20,383-refresh figure |
 | one ask over a watched 2 GiB reservation is 1,728 µs empty and 1,945 µs with 1,000 pages written (median, 24 samples), 2,881 µs with 9,000 pages (40 samples, p95 3,070), 1,048 µs when nothing was ever written; 0.6–0.8 ns a KiB watched | `watch.rs::probe::one_ask_a_reservation_costs_this_much` (40 samples, median/p95), `the_ask_scales_with_the_range_and_the_pages` (24 samples) (§2.1) |
 | a heavy run's ask line: 315 askings over 1,704 MB, 3.70 ms a frame, 7,123 pages named, 248 refused (0.50 µs each) | `E:\vt\t59-watch.err`, §2.1, §8 item 2 |
+| S1's own watch asked over the layer's same ranges in the game: 7,153 pages of 4 KiB a frame (27.9 MiB) against the layer's 7,408, 262 of 584 peeks refused with `ERROR_INVALID_PARAMETER` (the layer's own 262 too), 0.07% of peeks disagreeing | `E:\vt\t58-s1-heavy.err`, `crates/victory-gpu/src/s1watch.rs` (§2.1) |
+| the peek costs 2.97 ms a frame (584 peeks, 5.3 µs each) against the layer's 2.70 ms for its 322 askings over 1,795 MB | `E:\vt\t58-s1-heavy.err`, §2.1, §8 item 2 |
 | a heavy frame's kernel pages are 29.2 MB against 13.3 MB changed: 2.2× median, 1.87× summed; the layer's own counter 4.14–4.40×, 90.2% of it the 64 KiB fallback | `E:\vt\t59-watch.err`, §2.4 |
 | the working set is 24 GB because of duplication | `state.md:55-64` |
 
@@ -704,10 +736,13 @@ of ~1.08 ms). Both are right; they are different copies.
    166 µs (256 MiB), 827 µs (1 GiB), 1,670 µs (2 GiB), 3,175 µs (4 GiB) — 0.6–0.8 ns per KiB of
    watched range plus ~115–200 ns for each page named (§2.1). So "a handful of calls" is only
    cheap for a bounded range: at the layer's 1,772 MB asking line S1's one ask is ≈2.3–2.9 ms a
-   frame (the layer paid 3.70 ms for 315 asks over it — joining them saves ≈1.1–1.4 ms, not an
-   order), and the 24 GB working set in one watch would be ≈19 ms. **Not yet measured**: S1's own
-   ask over a watched ~1.8 GB of the title's real memory — the real run measured the layer's 315
-   asks over that memory, not S1's one, and not over S1's own rows of the same reservation.
+   frame, and the 24 GB working set in one watch would be ≈19 ms. **Measured in the game**
+   (`E:\vt\t58-s1-heavy.err`, §2.1): S1's peek over the layer's own ranges cost 2.97 ms a frame
+   for 584 peeks (5.3 µs each) against 2.70 ms for the layer's 322 askings over the same 1,795 MB,
+   and the two asked about the same pages. That also corrects the join's worth: **at most ≈0.4 ms
+   a frame here, not the 0.8–1.4 ms §2.1 first estimated**, because the measured per-range sum
+   (2.70 ms) is already at the low end of the one-ask estimate (2.3–2.9 ms) — the ranges are
+   5.6 MB each, not the 8 MiB `AHEAD_GAP` cap, so each ask's walk is small already.
 3. **The recording cost per `CopyBufferRegion`** and per barrier array: not separately
    measured; the four timers of §6.4 are built for it.
 4. **The copy into video memory under load**: `bandwidth.md:79-84` is an idle queue;
@@ -724,7 +759,12 @@ of ~1.08 ms). Both are right; they are different copies.
    `ERROR_INVALID_PARAMETER` / `ERROR_INVALID_ADDRESS`), and neither a section view nor a
    placeholder showing one can be watched (`ERROR_INVALID_PARAMETER`). S1 v0 allocates its own
    range; v3 needs the real allocator, and a resource that turns out unwatchable takes
-   `VICTORY2_UPLOAD=whole`.
+   `VICTORY2_UPLOAD=whole`. **And in the game** (`s1watch`, §2.1): of the layer's 584 askings a
+   frame, the 262 it is refused with `ERROR_INVALID_PARAMETER` are refused to S1's peek too, and
+   the other 322 answer both ways with the same pages (0.07% of peeks disagree, always a page
+   written between the two calls). So the watchable part of the title's memory is exactly the part
+   the layer's own `kernel_written` answers for; the section views are the rest, and they take
+   the guards path as before.
 7. **Whether a texture can use the same shape** (row pitch, 512-byte alignment, footprint math
    from `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`): not designed here; buffers first.
 8. **The staging ring's size** against the working set: `capacity + 1` × the frame's dirty bytes,
