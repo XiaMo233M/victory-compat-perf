@@ -1,0 +1,12 @@
+[package]
+name = "victory2-mem"
+description = "Which heap a resource belongs in, decided once, so that a frame copies nothing (see docs/victory2/design.md, A)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]

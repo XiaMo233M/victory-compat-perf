@@ -747,6 +747,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory2-mem"
+version = "0.1.0"
+
+[[package]]
 name = "victory2-oracle"
 version = "0.1.0"
 

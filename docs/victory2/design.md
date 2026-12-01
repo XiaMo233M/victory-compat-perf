@@ -129,3 +129,24 @@ Each stage is verifiable on its own; none waits for the whole.
 | S3 | our own GFX10 to DXIL translation, with less work on the card measured |
 | S4 | draws and state; the picture matches the first layer's |
 | S5 | at 2,800 draws a frame: preparing ≤ 10 ms, the card's own time ≤ 16.7 ms |
+
+### A caveat on A, found while writing it down
+
+An upload heap is system memory the card reads over the bus: on this machine that is
+tens of GB/s, while a resource in video memory is read at hundreds. So "the title writes
+it, therefore it is upload" is only safe while the card does not read it much. For a
+resource the card reads a lot and the title writes once, upload would trade a 22 ms copy
+per frame for a much slower read every frame — worse, not better.
+
+So the rule needs a second axis, which is a measurement before it is a design:
+
+1. measure the card's read bandwidth from an upload heap against video memory, on this
+   machine, at the sizes the title actually uses;
+2. decide the split by *how much the card reads* against *how often the title writes*:
+   written every frame and read a little → upload; read a lot → video memory with a
+   one-time upload when the title writes (a dirty copy, but one that happens when the
+   title writes, not every frame);
+3. keep the first layer's write watch as the fallback for anything that falls between.
+
+The point that survives either way: the decision belongs to the resource, not to the
+frame, and the per-frame walk of every page is what has to go.
