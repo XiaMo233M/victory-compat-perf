@@ -249,6 +249,23 @@ mod probe {
         bytes[page as usize * KERNEL_PAGE] = salt;
     }
 
+    /// The median of samples: one sample a frame is a shape, not a number.
+    fn median(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted[(sorted.len() - 1) / 2]
+    }
+
+    /// The 95th percentile: the ask one frame in twenty pays more than. With a reservation this
+    /// size the samples are tight, so p95 guards against a mean that hides a tail, it is not a
+    /// second median.
+    fn p95(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let at = ((sorted.len() as f64 * 0.95).ceil() as usize).clamp(1, sorted.len()) - 1;
+        sorted[at]
+    }
+
     /// Write one 4 KiB page of the title's memory with a pattern that changes per call, so that a
     /// page the watch missed would hold a byte the title no longer has.
     fn write_page(bytes: &mut [u8], page: u64, salt: u8) {
@@ -400,20 +417,45 @@ mod probe {
         let (failed, code) = ask(&mut found);
         println!("the ask again, after both attempts -> {failed}, error {code} ({})", named(code));
         assert_ne!(failed, 0, "no later VirtualAlloc turns the watch on for a reservation made without it");
+
+        // What one **refused** asking costs: the first layer makes a few hundred of them a frame
+        // (a heavy run's line: 248 refused askings a frame, over the physical-page views), so
+        // whether those are noise or the whole ask cost is a number, not a guess.
+        const REFUSED: usize = 1_000;
+        let mut refused_us: Vec<f64> = Vec::with_capacity(REFUSED);
+        for _ in 0..REFUSED {
+            let started = std::time::Instant::now();
+            let (failed, _) = ask(&mut found);
+            refused_us.push(started.elapsed().as_secs_f64() * 1e6);
+            assert_ne!(failed, 0);
+        }
+        println!(
+            "a refused asking (a range without the watch) costs median {:.2} us, p95 {:.2} us over \
+             {REFUSED} of them",
+            median(&refused_us),
+            p95(&refused_us),
+        );
         // SAFETY: the base reserved above, released once.
         assert_ne!(unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) }, 0);
     }
 
-    /// §8 item 2: what **one ask for a whole reservation** costs, in microseconds.
+    /// §8 item 2: what **one ask for a whole reservation** costs, in microseconds — median and
+    /// p95 over 40 samples, which is what §8 item 2 asked for and what `s1-design.md` §2.1 now
+    /// quotes.
     ///
     /// The reservation is 2 GiB — the layer's own asking line covers "over 1,800 MB" a frame — and
     /// the pages written before each ask are the shapes a heavy frame has: none, one, a thousand
-    /// scattered, eight thousand scattered (t55 measured 7,300-9,800 pages written a frame), and a
-    /// dense run. Only the ask is timed; the writes between asks are timed too, but only so that
-    /// the log shows what the samples cost to set up.
+    /// scattered, nine thousand scattered (t55 measured 7,300-9,800 pages written a frame), nine
+    /// thousand adjacent, and a longer dense run. Only the ask is timed; the writes between asks
+    /// are timed too, but only so that the log shows what the samples cost to set up.
+    ///
+    /// The two parts of the price show up as two slopes, and both matter to S1: the range's own
+    /// walk (`nothing` — 524,288 pages at about 2 ns each) and the pages it names (about 70-120 ns
+    /// each). So the ask is priced by **how much is watched**, not by how much was written, and
+    /// "one ask a reservation" is only cheap for a bounded reservation.
     #[test]
     fn one_ask_a_reservation_costs_this_much() {
-        const SAMPLES: usize = 24;
+        const SAMPLES: usize = 40;
         let len = 2usize << 30;
         let mut watch = Watch::allocate(len).expect("a watched 2 GiB reservation");
         let pages = (len / KERNEL_PAGE) as u64;
@@ -422,11 +464,14 @@ mod probe {
             ("nothing", 0, true),
             ("one page", 1, true),
             ("1,000 scattered", 1_000, false),
-            ("8,000 scattered", 8_000, false),
-            ("8,000 adjacent", 8_000, true),
+            ("9,000 scattered", 9_000, false),
+            ("9,000 adjacent", 9_000, true),
             ("32,000 adjacent", 32_000, true),
         ];
-        println!("one ask over {len} B ({pages} pages of 4 KiB), {SAMPLES} samples each:");
+        println!(
+            "one ask over {len} B ({pages} pages of 4 KiB), {SAMPLES} samples each, through \
+             Watch::take_result (the kernel call and the page-number conversion):"
+        );
         for (name, count, adjacent) in patterns {
             let mut ask_us: Vec<f64> = Vec::with_capacity(SAMPLES);
             let mut write_us: Vec<f64> = Vec::with_capacity(SAMPLES);
@@ -448,35 +493,40 @@ mod probe {
                 ask_us.push(started.elapsed().as_secs_f64() * 1e6);
                 assert_eq!(found.len() as u64, count, "exactly the pages written ({name}, sample {sample})");
             }
-            ask_us.sort_by(|a, b| a.total_cmp(b));
-            write_us.sort_by(|a, b| a.total_cmp(b));
-            let median = ask_us[(SAMPLES - 1) / 2];
+            let middle = median(&ask_us);
             println!(
-                "  {name:>16}: ask median {median:8.2} us (min {:8.2}, max {:8.2}),                  {} bytes named; writes median {:8.2} us",
-                ask_us[0],
-                ask_us[SAMPLES - 1],
+                "  {name:>16}: ask median {middle:8.2} us, p95 {:8.2} us (min {:8.2}, max {:8.2}), \
+                 {} B named; writes median {:8.2} us",
+                p95(&ask_us),
+                ask_us.iter().copied().fold(f64::INFINITY, f64::min),
+                ask_us.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                 count * KERNEL_PAGE as u64,
-                write_us[(SAMPLES - 1) / 2],
+                median(&write_us),
             );
             // A guard, not a claim about the machine: one ask is microseconds, not milliseconds.
-            assert!(median < 5_000.0, "one ask over 2 GiB costs microseconds, not milliseconds");
+            assert!(middle < 5_000.0, "one ask over 2 GiB costs microseconds, not milliseconds");
+            assert!(p95(&ask_us) < 8_000.0, "and its tail stays in the same order");
         }
         println!(
-            "the design's budget: one ask a reservation, so the frame pays this once per watched              reservation — the first layer's 4.5 ms a frame is 19,623 asks of its own shape"
+            "the design's budget: one ask a watched reservation, so the frame pays the range's walk \
+             (~2 ns a 4 KiB page, 1.0 ms at 2 GiB empty) plus ~70-120 ns for each page it names — \
+             the first layer's 4.5 ms a frame is 322 asks over 1,772 MB of its own shape"
         );
     }
 
     /// What an ask costs as the **range** grows, with the pages written held still: the walk of the
-    /// reservation's bitmap is one part of the price and the pages it reports another, and the two
-    /// decide whether S1 asks a whole reservation or a piece of one (§2.1, §8 item 2).
+    /// reservation and the pages it reports are two parts of the price, and the two decide whether
+    /// S1 asks a whole reservation or a piece of one (§2.1, §8 item 2). The smallest ranges are
+    /// there for the other half of that question: a handful of small asks (what v0 does: one
+    /// resident) is priced by the fixed cost, not by a walk.
     #[test]
     fn the_ask_scales_with_the_range_and_the_pages() {
-        const SAMPLES: usize = 12;
+        const SAMPLES: usize = 24;
         println!("one ask, 1,000 pages written scattered in the range, {SAMPLES} samples each:");
-        for len in [64usize << 20, 256 << 20, 1 << 30, 4 << 30] {
+        for len in [64usize << 10, 4 << 20, 64 << 20, 256 << 20, 1 << 30, 2 << 30, 4 << 30] {
             let mut watch = Watch::allocate(len).expect("a watched reservation");
             let pages = (len / KERNEL_PAGE) as u64;
-            let count = 1_000u64;
+            let count = 1_000u64.min(pages);
             let stride = pages / count;
             let mut empty_us: Vec<f64> = Vec::with_capacity(SAMPLES);
             let mut dirty_us: Vec<f64> = Vec::with_capacity(SAMPLES);
@@ -496,14 +546,15 @@ mod probe {
                 dirty_us.push(started.elapsed().as_secs_f64() * 1e6);
                 assert_eq!(found.len() as u64, count, "exactly the pages written");
             }
-            empty_us.sort_by(|a, b| a.total_cmp(b));
-            dirty_us.sort_by(|a, b| a.total_cmp(b));
-            let (empty, dirty) = (empty_us[(SAMPLES - 1) / 2], dirty_us[(SAMPLES - 1) / 2]);
+            let (empty, dirty) = (median(&empty_us), median(&dirty_us));
             println!(
-                "  {:>6} MiB: nothing written {:7.2} us, 1,000 pages written {:7.2} us                  ({:.3} us a page, {:.2} ns a KiB walked)",
-                len >> 20,
+                "  {:>6}: nothing written {:8.2} us (p95 {:7.2}), {count} pages written {:8.2} us \
+                 (p95 {:7.2}) ({:.3} us a page, {:.2} ns a KiB walked)",
+                if len >= 1 << 20 { format!("{} MiB", len >> 20) } else { format!("{} KiB", len >> 10) },
                 empty,
+                p95(&empty_us),
                 dirty,
+                p95(&dirty_us),
                 (dirty - empty) / count as f64,
                 empty * 1e3 / (len as f64 / 1024.0),
             );

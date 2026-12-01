@@ -172,6 +172,42 @@ Pages are clipped to each resident (`[start, len)`) and the run is rounded **out
 offsets, because `CopyBufferRegion` needs both offsets dword-aligned — the shape to verify on
 the device, not to assume (see §8).
 
+**Measured: what one ask costs, and what prices it.** The probe is device-free, so it is a
+`cargo test -p victory2-s1 --lib watch::probe -- --nocapture` away: 40 samples each, one ask
+through `Watch::take_result` over a 2 GiB reservation (524,288 pages of 4 KiB, committed with
+`MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH`), `watch.rs::probe::one_ask_a_reservation_costs_this_much`:
+
+| what was written before the ask | median | p95 |
+|---|---|---|
+| nothing (the range's own walk) | **1,048 µs** | 1,175 µs |
+| one page | 1,084 µs | 1,199 µs |
+| 1,000 pages scattered | 1,899 µs | 2,016 µs |
+| 9,000 pages scattered (a heavy frame: 7,123 measured below) | **2,881 µs** | 3,070 µs |
+| 9,000 pages adjacent | 2,207 µs | 2,342 µs |
+| 32,000 pages adjacent | 3,566 µs | 4,143 µs |
+
+(`E:\vt\t59-cost.log`, 18 tests green; a second run read within 6%: 989 / 1,811 / 2,787 µs.) And
+with the pages held at 1,000 and the range grown, the ask is a straight line in the **range**:
+0.30 µs at 64 KiB, 3.4 µs at 4 MiB, 42 µs at 64 MiB, 168 µs at 256 MiB, 867 µs at 1 GiB,
+1,728 µs at 2 GiB, 3,213 µs at 4 GiB — **0.6–0.8 ns a KiB watched**, about 2–3 ns a 4 KiB page
+(`watch.rs::probe::the_ask_scales_with_the_range_and_the_pages`). So the ask is priced by **how
+much is watched, not by how much was written**: a 2 GiB reservation is 1.73 ms with 1,000 pages
+written (and 1.05 ms in the table's "nothing" case, where the reservation was never written at
+all — not the state the title keeps its memory in), and each page it names adds about 115–220 ns.
+A refused asking (a physical-page view) costs 0.50 µs median, so the layer's ~248 refused askings
+a frame are 0.12 ms, not its 3.7 ms.
+
+At the layer's own asking line — 1,772 MB a frame over 315 askings, 7,123 pages named, measured
+in the 200 s run below — S1's **one** ask over that memory is therefore ≈1.4 ms (the walk) plus
+≈0.8–1.5 ms (the 7,123 pages, at 115–220 ns each) ≈ **2.3–2.9 ms a frame** (the table's 2 GiB
+9,000-page case, the closest shape measured, is 2,881 µs), against the 3.70 ms the first layer
+paid for its 315 asks over the same memory. That is 20–25% of the 11.4 ms stage S1 removes
+(§7.2), and it does not grow with the bytes written. The corollary is a bound this design must
+keep: watching the whole 24 GB working set in one reservation would be ≈19 ms a frame, so the
+watched range is the frame's read set — the residents S1 covers — never the working set. And the
+saving from joining 315 asks into one is ≈0.8–1.4 ms, not the order of magnitude the call count
+suggests: what the ask costs is the pages the kernel walks, and both shapes walk the same ones.
+
 ### 2.2 Granularity: 4 KiB copies, 64 KiB accounting, 1 MiB as a hint only
 
 The kernel answers in 4 KiB. The question is the unit we **copy** and the unit we **count**.
@@ -188,6 +224,28 @@ units "made the checks of the world's big buffers cost more than the copies they
 the reason **not** to fold is measured: 64 KiB cost 3.9× the bytes. Copy 4 KiB runs; report
 64 KiB if a coarse number is wanted; use 1 MiB only as the chunk hint the first layer already
 has (`chunk_last`, `watch.rs:41-44`).
+
+**The accounting unit is free, the ask unit is not.** Folding the kernel's 4 KiB answer into
+64 KiB for a report is a merge over the page list the frame already holds — no second ask, no
+second walk (the first layer's fold costs it nothing either; its expense was the checks, not the
+fold). What must *not* be folded is the ask: one ask per 64 KiB page is the old layer's shape
+(315 asks over 1,772 MB still cost it 3.70 ms a frame, and one ask over the same memory is
+≈2.3–2.9 ms; §2.1), while 4 KiB copies are what the ask already gives. So: 4 KiB copies,
+64 KiB accounting, one ask a reservation.
+
+The fresh run (§2.4, `E:\vt\t59-watch.err`) measures the inflation the copy unit pays, on the
+same counters t55 used: the kernel named 7,123 pages a frame = **29.2 MB** against **13.3 MB** of
+changed dwords — **2.2× at the ratio of medians, 1.87× summed over 181 per-frame ask lines**
+(2.05× the median of the per-line ratios) — while the first layer's own 64 KiB-page rounding sent
+4.14× (summed `SEND[0]/SEND[2]`) of the changed bytes. That is the 4 KiB unit's price, and it is
+the number §2.4 tells v0 to print for itself.
+
+**Verdict on §2.2's granularity.** The monitor supports it: the kernel answers in 4 KiB, so a
+4 KiB copy unit costs nothing extra, and the 64 KiB accounting unit is a fold over the list that
+is already in hand. Two conditions come out of the measurements: the ask stays one per reservation
+and the watched range stays bounded (≈2 GiB is 2.3–2.9 ms a frame, 24 GB would be ≈19 ms), and the
+4 KiB unit's price is the ~2× page rounding above, not the first layer's 4.4× (which is its 64 KiB
+fallback, not its granularity).
 
 ### 2.3 The per-resource structure is a consumer, not a source
 
@@ -240,6 +298,16 @@ So at the watch's own page the inflation is not 5×: the changed bytes fill 4 Ki
 (`SEND[2]` rounded to the pages that hold it), and the kernel's own count of pages written was
 7,300–9,800 a frame (28–38 MB) against 9–19 MB changed, i.e. **1.5–4×** — an upper side, because
 that count is over the whole 1.8 GB asked and not only over the copies on the card.
+
+**Re-measured** on a second heavy run (§8 item 1's log, `E:\vt\t59-watch.err`: 204 s of heavy
+scene, draws/frame median 2,109, 10.2 fps, `VICTORY_SEND_MEASURE=1` on, 181 per-frame ask
+lines): the kernel named 7,123 pages a frame (**29.2 MB** at 4 KiB) against **13.3 MB** of changed
+dwords — **2.2× at the median, 1.87× summed** — and the first layer's own counter was 4.14×
+(`SEND[0]/SEND[2]`, 11,779 MB against 2,842 MB) while its measure lines were 4.40×
+(140,439 MB sent against 31,934 MB changed), of which **90.2%** (126,701 MB) was the whole-64 KiB
+fallback and the 4 KiB parts the journal names were 0.39× of the changed bytes. Same shape as
+t55's 5.03×, a second time, with the same warning: 91% of the counter is the fallback, and at the
+watch's own page the inflation is ~2×, not 5×.
 
 That answers the question the design set itself:
 
@@ -493,11 +561,14 @@ own `VirtualAlloc`.
 
 The discipline is measure first, and S1's own four blocks are where a frame's cost lands:
 `watch_us` (the ask + bucket + merge), `memcpy_us`, `record_us` (the prelude), `execute_us`.
-They line up with the first layer's existing decomposition, so the win is a comparison and not
-a claim: the stage's own blocks (`crates/victory-gpu/src/host/copies_work.rs`: `PRE`,
-`WHAT_CHANGED`, `WHOLE_BUFFERS`, `TAKEN`, `THE_LIST`, `PICKED`, `DECLARED`, `PLACED`, `COMPARE`,
-`TOTAL`, at the call sites `host.rs:5618-5906` and `host.rs:7209-7224`) and `send_us`
-(`host/send.rs:218-220`, reported at `send.rs:304-309`).
+With `VICTORY2_S1_WATCH=1` the first block is printed as two: `ask_us` is the `GetWriteWatch`
+itself (`Frame::ask_us`) and `watch_us` is the rest of the first block (the merge and
+`plan()`), so §8 item 2's number comes out of the frame line rather than beside it. They line up
+with the first layer's existing decomposition, so the win is a comparison and not a claim: the
+stage's own blocks (`crates/victory-gpu/src/host/copies_work.rs`: `PRE`, `WHAT_CHANGED`,
+`WHOLE_BUFFERS`, `TAKEN`, `THE_LIST`, `PICKED`, `DECLARED`, `PLACED`, `COMPARE`, `TOTAL`, at the
+call sites `host.rs:5618-5906` and `host.rs:7209-7224`) and `send_us` (`host/send.rs:218-220`,
+reported at `send.rs:304-309`).
 
 ## 7. Against the measured numbers
 
@@ -548,8 +619,14 @@ What is left, split by whose time it is:
 | | a frame, 42 MB written |
 |---|---|
 | prepare thread: memcpy, title → staging | 3.825 ms (`host.rs:14125`) |
-| prepare thread: the ask, the merge, the recording | not yet measured; bounded by the run count (3.3) |
+| prepare thread: the ask | **2.3–2.9 ms** at the layer's 1,772 MB asking line (§2.1, 7,123 pages named; one ask, not 315) |
+| prepare thread: the merge and the recording | not yet measured; bounded by the run count (3.3) |
 | the card: copy, staging → video memory (copy engine) | ~1.08 ms (`bandwidth.md:79-84`) — the old layer pays this copy too; it is not new work |
+
+So the 7.6 ms this design removes is not all removed: the ask costs 2.3–2.9 ms of it, and what is
+left — the traversal, the locks, the linear `contains`, the dword diff — is what S1 deletes. The
+win is therefore ≈5 ms of the 11.4 ms stage, before the memcpy and the copy, and it is the reason
+the ask must stay one a reservation and bounded (§2.1).
 
 The stage does not go to zero and the design should not claim it does: **it goes to
 byte-movement plus recording**. Only bytes the title did not write cost nothing, which is the
@@ -601,6 +678,9 @@ of ~1.08 ms). Both are right; they are different copies.
 | 64 KiB pages copied most of 114 MB for 29 MB written | `watch.rs:54-59` |
 | the guards path cost 94 ms a frame of all threads' time | `watch.rs:889-893` |
 | the frame's refresh asks (19,623) and the write-watch asks (4.5 ms) | frame line, team brief (`E:\vt\` logs); `host.rs:3934-3936` for the 20,383-refresh figure |
+| one ask over a watched 2 GiB reservation is 1,728 µs empty and 1,945 µs with 1,000 pages written (median, 24 samples), 2,881 µs with 9,000 pages (40 samples, p95 3,070), 1,048 µs when nothing was ever written; 0.6–0.8 ns a KiB watched | `watch.rs::probe::one_ask_a_reservation_costs_this_much` (40 samples, median/p95), `the_ask_scales_with_the_range_and_the_pages` (24 samples) (§2.1) |
+| a heavy run's ask line: 315 askings over 1,704 MB, 3.70 ms a frame, 7,123 pages named, 248 refused (0.50 µs each) | `E:\vt\t59-watch.err`, §2.1, §8 item 2 |
+| a heavy frame's kernel pages are 29.2 MB against 13.3 MB changed: 2.2× median, 1.87× summed; the layer's own counter 4.14–4.40×, 90.2% of it the 64 KiB fallback | `E:\vt\t59-watch.err`, §2.4 |
 | the working set is 24 GB because of duplication | `state.md:55-64` |
 
 **Still to verify — in this order, before more than v0 is built**
@@ -608,15 +688,26 @@ of ~1.08 ms). Both are right; they are different copies.
 1. **The page-rounding inflation on a heavy frame**: `SEND[0] / SEND[2]`
    (`shadow.rs:4870-4875`) — bytes sent against bytes changed. **Measured: 5.03×** on the heavy
    window, 3.26–6.75× frame by frame (`E:\vt\t55-split.err`; §2.4 has the measurement and the
-   split). But 91% of `SEND[0]` is the first layer's whole-64 KiB-page fallback, which S1 does not
+   split), and **re-measured 4.14–4.40×** on a second run (`E:\vt\t59-watch.err`). But 91%
+   (re-run: 90.2%) of `SEND[0]` is the first layer's whole-64 KiB-page fallback, which S1 does not
    have: on the watch's own answer the ratio is 1.4× (the changed bytes rounded to 4 KiB pages) to
-   4× (the kernel's pages written, over all of title memory), 2× typical. So: **build the design as
-   written first**, and have v0 print its own counter — the 4 KiB pages its asks name against the
-   bytes that changed — before the hybrid of §5.4 is built. The hybrid is worth about a factor of
-   two on the bytes uploaded, and it is a change inside `plan()`.
-2. **The take's cost**: one `GetWriteWatch` per reservation plus a merge walk of the pages —
-   estimate a fraction of the first layer's 4.5 ms write-watch asks because there are a handful
-   of calls, not 20,000. No measurement exists.
+   4× (the kernel's pages written, over all of title memory), **2.2× at the median / 1.87× summed**
+   in the re-run, 2× typical. So: **build the design as written first**, and have v0 print its own
+   counter — the 4 KiB pages its asks name against the bytes that changed — before the hybrid of
+   §5.4 is built. The hybrid is worth about a factor of two on the bytes uploaded, and it is a
+   change inside `plan()`.
+2. **The take's cost — measured, not estimated**: one `GetWriteWatch` through
+   `Watch::take_result`. The 2 GiB, 40-sample case is **989 µs median / 1,118 µs p95** with
+   nothing ever written, 1,026 / 1,130 µs with one page, 1,811 / 1,900 µs with 1,000 pages,
+   **2,787 / 2,958 µs with 9,000 pages scattered** (a heavy frame writes 7,123); the series with
+   1,000 pages written and the range grown is 0.30 µs (64 KiB), 3.4 µs (4 MiB), 42 µs (64 MiB),
+   166 µs (256 MiB), 827 µs (1 GiB), 1,670 µs (2 GiB), 3,175 µs (4 GiB) — 0.6–0.8 ns per KiB of
+   watched range plus ~115–200 ns for each page named (§2.1). So "a handful of calls" is only
+   cheap for a bounded range: at the layer's 1,772 MB asking line S1's one ask is ≈2.3–2.9 ms a
+   frame (the layer paid 3.70 ms for 315 asks over it — joining them saves ≈1.1–1.4 ms, not an
+   order), and the 24 GB working set in one watch would be ≈19 ms. **Not yet measured**: S1's own
+   ask over a watched ~1.8 GB of the title's real memory — the real run measured the layer's 315
+   asks over that memory, not S1's one, and not over S1's own rows of the same reservation.
 3. **The recording cost per `CopyBufferRegion`** and per barrier array: not separately
    measured; the four timers of §6.4 are built for it.
 4. **The copy into video memory under load**: `bandwidth.md:79-84` is an idle queue;
@@ -625,8 +716,14 @@ of ~1.08 ms). Both are right; they are different copies.
    run clipping in §2.1 assumes it; verify it in v0 rather than assume it in the plan.
 6. **The title memory's watchability in the real layer**: `MEM_WRITE_WATCH` must be set when the
    title's GPU memory is reserved, and physical-page views cannot be watched at all (the first
-   layer's guards path exists for that, `watch.rs:9-27`). S1 v0 allocates its own range; v3
-   needs the real allocator, and a resource that turns out unwatchable takes
+   layer's guards path exists for that, `watch.rs:9-27`). **Measured** (`watch.rs::probe`, the
+   kernel's own codes): a private `VirtualAlloc2` reservation with the watch, at the title's
+   address requirements, is watchable and answers exactly; a reservation made with the watch and
+   **committed in parts later** is still watched (the shape most title memory has); a range
+   reserved without the watch cannot be given one afterwards (both attempts refused,
+   `ERROR_INVALID_PARAMETER` / `ERROR_INVALID_ADDRESS`), and neither a section view nor a
+   placeholder showing one can be watched (`ERROR_INVALID_PARAMETER`). S1 v0 allocates its own
+   range; v3 needs the real allocator, and a resource that turns out unwatchable takes
    `VICTORY2_UPLOAD=whole`.
 7. **Whether a texture can use the same shape** (row pitch, 512-byte alignment, footprint math
    from `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`): not designed here; buffers first.

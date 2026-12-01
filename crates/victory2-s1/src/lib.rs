@@ -345,9 +345,14 @@ pub struct Frame {
     /// How many `CopyBufferRegion` calls the prelude recorded. `plan.bytes()` is what the plan
     /// *would* send; this is what was sent.
     pub copies: u32,
-    /// The pages-to-runs walk, and `plan()`. The ask itself is not in v0 (the caller declares
-    /// the pages), so this is the merge and the threshold, not a `GetWriteWatch`.
+    /// The pages-to-runs walk and `plan()`, plus the kernel ask when the pages came from a
+    /// [`Watch`] (§2.1: "the ask + bucket + merge", so [`Frame::ask_us`] is the part of this that
+    /// the kernel took).
     pub watch_us: f64,
+    /// The `GetWriteWatch` itself, when [`Resident::frame_from_watch`] took the pages from the
+    /// kernel: one ask a frame, priced by the reservation's pages (§2.1, measured in
+    /// `watch.rs::probe`). Zero when the caller declared the pages.
+    pub ask_us: f64,
     /// Title memory → the staging buffer, one `copy_nonoverlapping` per run.
     pub memcpy_us: f64,
     /// The prelude's list: reset, the two barriers, the copies, close.
@@ -360,12 +365,13 @@ impl Frame {
     /// The four timers and the count, as the test prints them.
     pub fn line(&self) -> String {
         format!(
-            "frame {}: {} ({} copies, {} B recorded): watch {:.2} us, memcpy {:.2} us, \
+            "frame {}: {} ({} copies, {} B recorded): ask {:.2} us, watch {:.2} us, memcpy {:.2} us, \
              record {:.2} us, execute {:.2} us",
             self.frame,
             self.plan.named(),
             self.copies,
             self.recorded.iter().map(|(_, bytes)| *bytes).sum::<u64>(),
+            self.ask_us,
             self.watch_us,
             self.memcpy_us,
             self.record_us,
@@ -624,6 +630,7 @@ impl Resident {
             recorded,
             copies,
             watch_us,
+            ask_us: 0.0,
             memcpy_us,
             record_us,
             execute_us,
@@ -655,7 +662,13 @@ impl Resident {
             plan_whole.whole = true;
             return self.frame(machine, watch.bytes(), &Pages::empty(), &plan_whole);
         }
-        let dirty = match watch.take_result() {
+        // The ask is timed on its own and then folded into the frame's `watch_us`: §6.4's first
+        // timer is "the ask + bucket + merge", and the ask is the part S1 adds to the stage. Its
+        // cost is priced by the watched reservation's pages, not by the pages it names (§2.1).
+        let started = std::time::Instant::now();
+        let answer = watch.take_result();
+        let ask_us = started.elapsed().as_secs_f64() * 1e6;
+        let dirty = match answer {
             // The pages the ask named, planned against a resident that is not waiting for its
             // creation upload: one ask serves the reservation, and v0's reservation is the
             // resident's own.
@@ -672,7 +685,10 @@ impl Resident {
                 Pages::empty()
             }
         };
-        self.frame(machine, watch.bytes(), &dirty, &plan_whole)
+        let mut frame = self.frame(machine, watch.bytes(), &dirty, &plan_whole)?;
+        frame.ask_us = ask_us;
+        frame.watch_us += ask_us;
+        Ok(frame)
     }
 
     /// The resource's bytes as the card has them: a copy into a readback buffer, the list
