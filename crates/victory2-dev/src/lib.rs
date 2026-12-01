@@ -594,6 +594,482 @@ pub fn computed_sums(source: &[u32]) -> windows::core::Result<Vec<u32>> {
     }
 }
 
+// ---------------------------------------------------------------------------------
+// S1's last number: how much slower the card reads bytes that live in system memory
+// (an upload heap, over the bus) than bytes that live in video memory. `victory2-mem`'s
+// `home()` puts everything up to 1 MB in mapped memory on the strength of a guess; this
+// is the measurement that decides whether the guess holds (`docs/victory2/bandwidth.md`).
+//
+// The shape is `computed_sums` with the source buffer's heap swapped: one kernel, one
+// table of two descriptors, a dispatch loop, and the same bytes on both sides.
+// ---------------------------------------------------------------------------------
+
+/// How many bytes one timed pass reads. A fence round trip and a dispatch cost a few
+/// microseconds, so every size is measured over the same volume and the fence is not the
+/// measurement.
+pub const READ_PASS_BYTES: u64 = 256 << 20;
+
+/// The reading kernel's shape: 256 groups of 256 threads is 2,048 warps in flight, enough
+/// to keep a modern card's memory system busy without a loop so long that a latency spike
+/// hides inside it.
+pub const READ_GROUPS: u32 = 256;
+/// Threads in one group of the reading kernel.
+pub const READ_THREADS: u32 = 256;
+
+/// The reading kernel: every thread adds the words at its own stride until it has passed
+/// the end of the buffer, then stores its own sum.
+///
+/// `words` and `threads` are baked into the source because this root signature has no root
+/// constants. At one size the same compiled kernel, the same pipeline and the same
+/// dispatch read both heaps.
+fn read_kernel_source(words: u64, threads: u64) -> String {
+    format!(
+        r#"ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer sums : register(u0);
+[numthreads({threads_per_group}, 1, 1)]
+void cs(uint id : SV_DispatchThreadID) {{
+    uint sum = 0;
+    [loop]
+    for (uint i = id; i < {words}; i += {threads}) {{
+        sum += src.Load(i * 4);
+    }}
+    sums.Store(id * 4, sum);
+}}
+"#,
+        threads_per_group = READ_THREADS,
+        words = words,
+        threads = threads,
+    )
+}
+
+/// What the kernel's `lane`-th sum must be when word `i` of the buffer holds `i`: a closed
+/// form, so the check costs nothing per size and still proves every word was read.
+fn ramp_sum(lane: u64, words: u64, threads: u64) -> u32 {
+    let rounds = if lane >= words { 0 } else { (words - 1 - lane) / threads + 1 };
+    let total = (rounds as u128) * (lane as u128)
+        + (threads as u128) * (rounds as u128) * ((rounds.saturating_sub(1)) as u128) / 2;
+    (total % (1u128 << 32)) as u32
+}
+
+/// The middle value of `samples`: the lower of the two middle values for an even count,
+/// and 0 for none.
+fn median(samples: &[f64]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted[(sorted.len() - 1) / 2]
+}
+
+/// A barrier that moves `resource` from one state to another, every subresource.
+fn transition(
+    resource: &ID3D12Resource,
+    from: D3D12_RESOURCE_STATES,
+    to: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // (The field is `ManuallyDrop` in this version; the call consumes the
+                // description, and the resources outlive it either way.)
+                pResource: std::mem::ManuallyDrop::new(Some(<ID3D12Resource as Clone>::clone(resource))),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: from,
+                StateAfter: to,
+            }),
+        },
+    }
+}
+
+/// One size's two readings: the same kernel over the same bytes, from video memory and
+/// from a mapped upload buffer.
+#[derive(Clone, Debug)]
+pub struct ReadRow {
+    /// Bytes of source the kernel reads.
+    pub bytes: u64,
+    /// Dispatches per timed pass, so that a pass reads `READ_PASS_BYTES`.
+    pub passes: u32,
+    /// The card's read bandwidth from a default (video memory) heap, in GB/s: the median
+    /// of the timed passes.
+    pub vram_gb_s: f64,
+    /// The same, from an upload heap (mapped system memory the card reads over the bus).
+    pub upload_gb_s: f64,
+    /// The timed passes themselves, so a reader can see the spread rather than trust the
+    /// median alone.
+    pub samples_vram: Vec<f64>,
+    /// The same for the upload heap.
+    pub samples_upload: Vec<f64>,
+}
+
+impl ReadRow {
+    /// How many times faster the card reads video memory than mapped system memory. The
+    /// number `home()`'s 1 MB line rests on.
+    pub fn ratio(&self) -> f64 {
+        if self.upload_gb_s <= 0.0 {
+            0.0
+        } else {
+            self.vram_gb_s / self.upload_gb_s
+        }
+    }
+}
+
+/// Measure one heap at one size: a warm-up pass, `reps` timed passes, then one more pass
+/// whose sums are read back and checked against the ramp's closed form.
+///
+/// Timing is the card's own: `Instant::now` just before `ExecuteCommandLists`, and the
+/// elapsed time read after `WaitForSingleObject` returns on a fence signalled behind the
+/// last dispatch.
+#[allow(clippy::too_many_arguments)]
+fn read_side(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    allocator: &ID3D12CommandAllocator,
+    list: &ID3D12GraphicsCommandList,
+    submit: &[Option<ID3D12CommandList>],
+    fence: &ID3D12Fence,
+    event: windows::Win32::Foundation::HANDLE,
+    root: &ID3D12RootSignature,
+    pipeline: &ID3D12PipelineState,
+    source: &ID3D12Resource,
+    words: u64,
+    passes: u32,
+    reps: usize,
+    value: &mut u64,
+) -> windows::core::Result<Vec<f64>> {
+    let threads = u64::from(READ_GROUPS) * u64::from(READ_THREADS);
+    let sums_bytes = threads * 4;
+    // SAFETY: every buffer is made here and lives through the calls; the heap has the two
+    // slots the table names, and the list and allocator are reset only after the fence.
+    unsafe {
+        let sums = buffer_with(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            sums_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, sums_bytes)?;
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        let step = u64::from(device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let srv_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu };
+        let uav_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + step as usize };
+        let table = heap.GetGPUDescriptorHandleForHeapStart();
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: words as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: threads as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        device.CreateShaderResourceView(source, Some(&srv as *const _), srv_at);
+        device.CreateUnorderedAccessView(&sums, None::<&ID3D12Resource>, Some(&uav as *const _), uav_at);
+        // (One pass' timed section: record the dispatches, then measure the card from the
+        // moment they are sent to the moment the fence behind them has been waited out.)
+        let mut one_pass = |dispatches: u32| -> windows::core::Result<f64> {
+            list.Reset(allocator, None)?;
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(root);
+            list.SetComputeRootDescriptorTable(0, table);
+            list.SetPipelineState(pipeline);
+            for _ in 0..dispatches {
+                list.Dispatch(READ_GROUPS, 1, 1);
+            }
+            list.Close()?;
+            let started = std::time::Instant::now();
+            queue.ExecuteCommandLists(submit);
+            *value += 1;
+            queue.Signal(fence, *value)?;
+            fence.SetEventOnCompletion(*value, event)?;
+            if WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_EVENT(0) {
+                return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "read_side: the fence behind a timed pass never signalled"));
+            }
+            let spent = started.elapsed().as_secs_f64();
+            allocator.Reset()?;
+            Ok(spent)
+        };
+        // (The first submission of a fresh queue and pipeline pays for its own set-up.)
+        let _ = one_pass(passes)?;
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let spent = one_pass(passes)?.max(1e-9);
+            samples.push((f64::from(passes) * (words as f64) * 4.0) / spent / 1e9);
+        }
+        // (One more pass, and its sums come back: a kernel that skipped a word cannot
+        // produce the sums a ramp produces, at every one of 65,536 lanes.)
+        let _ = one_pass(1)?;
+        list.Reset(allocator, None)?;
+        list.ResourceBarrier(&[transition(
+            &sums,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyBufferRegion(&back, 0, &sums, 0, sums_bytes);
+        list.Close()?;
+        queue.ExecuteCommandLists(submit);
+        *value += 1;
+        queue.Signal(fence, *value)?;
+        fence.SetEventOnCompletion(*value, event)?;
+        if WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_EVENT(0) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "read_side: the fence behind the sums copy never signalled"));
+        }
+        allocator.Reset()?;
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut at))?;
+        let seen = std::slice::from_raw_parts(at as *const u32, threads as usize);
+        let wrong = (0..threads).find_map(|lane| {
+            let want = ramp_sum(lane, words, threads);
+            let got = seen[lane as usize];
+            (got != want).then_some((lane, got, want))
+        });
+        back.Unmap(0, None);
+        if let Some((lane, got, want)) = wrong {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                format!("lane {lane} summed {got}; a full read of the ramp gives {want}"),
+            ));
+        }
+        Ok(samples)
+    }
+}
+
+/// The card's read bandwidth at each of `sizes`, from video memory and from mapped system
+/// memory, `reps` timed passes a side, medians in the row.
+///
+/// Both sides read the same bytes with the same kernel and the same dispatch loop; the
+/// only difference is the heap the bytes were made in. Video memory is filled by one
+/// untimed copy from the upload buffer, which is what "uploaded once when the title
+/// writes" costs.
+pub fn read_bandwidth(sizes: &[u64], reps: usize) -> windows::core::Result<Vec<ReadRow>> {
+    let device = device()?;
+    let mut rows = Vec::with_capacity(sizes.len());
+    // SAFETY: plain object creation; one queue, one allocator, one list and one fence for
+    // the whole run, all reused only after the fence says the card is finished with them.
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        })?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+        // (`CreateCommandList` hands back a list that is already recording, and a list
+        // that is recording cannot be `Reset` — closed at once, so that every recording
+        // in this function starts from the one state `Reset` accepts.)
+        list.Close()?;
+        let submit: [Option<ID3D12CommandList>; 1] = [Some(list.cast()?)];
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        let mut value = 0u64;
+        for &bytes in sizes {
+            let words = (bytes / 4).max(1);
+            let threads = u64::from(READ_GROUPS) * u64::from(READ_THREADS);
+            let passes = ((READ_PASS_BYTES + bytes - 1) / bytes).max(1) as u32;
+            let shader = compile(&read_kernel_source(words, threads), "cs", "cs_5_1")?;
+            let root = srv_uav_root_signature(&device)?;
+            let pipeline = compute_pipeline(&device, &root, &shader)?;
+            let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes)?;
+            let vram = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, bytes)?;
+            // (The title's bytes as a ramp: `word[i] = i`, so a lane's sum says exactly
+            // which words it read.)
+            let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at))?;
+            let ramp = std::slice::from_raw_parts_mut(at as *mut u32, words as usize);
+            for (i, word) in ramp.iter_mut().enumerate() {
+                *word = i as u32;
+            }
+            upload.Unmap(0, None);
+            // (The one-time upload into video memory; not timed, and the same bytes.)
+            list.Reset(&allocator, None)?;
+            list.CopyBufferRegion(&vram, 0, &upload, 0, bytes);
+            list.ResourceBarrier(&[transition(
+                &vram,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.Close()?;
+            queue.ExecuteCommandLists(&submit);
+            value += 1;
+            queue.Signal(&fence, value)?;
+            fence.SetEventOnCompletion(value, event)?;
+            if WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_EVENT(0) {
+                return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "read_bandwidth: the fence behind the one-time upload never signalled"));
+            }
+            allocator.Reset()?;
+            let samples_vram = read_side(
+                &device, &queue, &allocator, &list, &submit, &fence, event, &root, &pipeline, &vram,
+                words, passes, reps, &mut value,
+            )?;
+            let samples_upload = read_side(
+                &device, &queue, &allocator, &list, &submit, &fence, event, &root, &pipeline, &upload,
+                words, passes, reps, &mut value,
+            )?;
+            rows.push(ReadRow {
+                bytes,
+                passes,
+                vram_gb_s: median(&samples_vram),
+                upload_gb_s: median(&samples_upload),
+                samples_vram,
+                samples_upload,
+            });
+        }
+        let _ = CloseHandle(event);
+        Ok(rows)
+    }
+}
+
+/// The table the measurement is reported as: one row a size, video memory against mapped
+/// system memory, and the ratio between them.
+pub fn bandwidth_table(rows: &[ReadRow]) -> String {
+    let mut text = String::from("size | reads | vram GB/s | upload GB/s | vram/upload\n");
+    for row in rows {
+        text.push_str(&format!(
+            "{} MiB | {} | {:.1} | {:.1} | {:.1}x\n",
+            row.bytes >> 20,
+            row.passes,
+            row.vram_gb_s,
+            row.upload_gb_s,
+            row.ratio(),
+        ));
+    }
+    text
+}
+
+/// One size's copy price: bytes moved from the mapped upload buffer into video memory on
+/// the copy engine, timed like the reads are.
+#[derive(Clone, Debug)]
+pub struct CopyRow {
+    /// Bytes one copy moves.
+    pub bytes: u64,
+    /// Copies per timed pass, so that a pass moves `READ_PASS_BYTES`.
+    pub passes: u32,
+    /// The card's copy bandwidth, in GB/s: the median of the timed passes.
+    pub gb_s: f64,
+    /// The timed passes themselves.
+    pub samples: Vec<f64>,
+}
+
+/// What the other side of `Home::Mapped` costs: one copy from mapped system memory into
+/// video memory, on the copy engine, `passes` copies a timed pass, medians of `reps`.
+///
+/// This is the "one dirty upload" a frame would pay if the bytes lived in video memory.
+/// Both sides of the trade are then measured: a read of S over the bus against a copy of S
+/// over the bus.
+pub fn copy_to_video(sizes: &[u64], reps: usize) -> windows::core::Result<Vec<CopyRow>> {
+    let device = device()?;
+    let mut rows = Vec::with_capacity(sizes.len());
+    // SAFETY: plain object creation; one copy queue, one allocator, one list and one
+    // fence, all reused only after the fence says the card is finished with them.
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            ..Default::default()
+        })?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+        // (Closed at once, for the same reason as in `read_bandwidth`.)
+        list.Close()?;
+        let submit: [Option<ID3D12CommandList>; 1] = [Some(list.cast()?)];
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = CreateEventW(None, false, false, None)?;
+        let mut value = 0u64;
+        for &bytes in sizes {
+            let passes = ((READ_PASS_BYTES + bytes - 1) / bytes).max(1) as u32;
+            let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, bytes)?;
+            let vram = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, bytes)?;
+            // (The destination stays a copy destination between passes, so no barrier is
+            // needed; what is measured is the bus, not a state change.)
+            let mut one_pass = |copies: u32| -> windows::core::Result<f64> {
+                list.Reset(&allocator, None)?;
+                for _ in 0..copies {
+                    list.CopyBufferRegion(&vram, 0, &upload, 0, bytes);
+                }
+                list.Close()?;
+                let started = std::time::Instant::now();
+                queue.ExecuteCommandLists(&submit);
+                value += 1;
+                queue.Signal(&fence, value)?;
+                fence.SetEventOnCompletion(value, event)?;
+                if WaitForSingleObject(event, INFINITE) != windows::Win32::Foundation::WAIT_EVENT(0) {
+                    return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+                }
+                let spent = started.elapsed().as_secs_f64();
+                allocator.Reset()?;
+                Ok(spent)
+            };
+            let _ = one_pass(passes)?;
+            let mut samples = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                let spent = one_pass(passes)?.max(1e-9);
+                samples.push((f64::from(passes) * (bytes as f64)) / spent / 1e9);
+            }
+            rows.push(CopyRow { bytes, passes, gb_s: median(&samples), samples });
+        }
+        let _ = CloseHandle(event);
+        Ok(rows)
+    }
+}
+
+/// The copy table: the other side of the trade, in GB/s and in microseconds for one
+/// buffer-sized copy.
+pub fn copy_table(rows: &[CopyRow]) -> String {
+    let mut text = String::from("size | copy GB/s | us a copy\n");
+    for row in rows {
+        let us = (row.bytes as f64) / (row.gb_s * 1e9) * 1e6;
+        text.push_str(&format!("{} MiB | {:.1} | {:.1}\n", row.bytes >> 20, row.gb_s, us));
+    }
+    text
+}
+
+/// The adapter the device was made on and its memory sizes: a bandwidth number without the
+/// card it came from is not a measurement anyone can use.
+pub fn adapter_name() -> windows::core::Result<String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4, DXGI_CREATE_FACTORY_FLAGS};
+    let device = device()?;
+    // SAFETY: a live device; the factory and the adapter are fresh objects released on drop.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(luid)?;
+        let desc = adapter.GetDesc()?;
+        let name = String::from_utf16_lossy(&desc.Description);
+        Ok(format!(
+            "{} ({} MiB dedicated video memory, {} MiB shared system memory)",
+            name.trim_end_matches('\0'),
+            desc.DedicatedVideoMemory >> 20,
+            desc.SharedSystemMemory >> 20,
+        ))
+    }
+}
+
 /// One device test at a time: each makes its own device and heaps, and in parallel they
 /// take each other down (see docs/victory2/state.md). At the crate root because more than
 /// one test module touches the device.
@@ -682,6 +1158,48 @@ void cs(uint id : SV_DispatchThreadID) {
                 + source[lane + 2 * super::SUM_LANES]
                 + source[lane + 3 * super::SUM_LANES];
             assert_eq!(sums[lane], want, "lane {lane} read its own four words");
+        }
+    }
+
+    #[test]
+    fn the_card_reads_video_memory_and_mapped_memory_at_measured_speeds() {
+        // (The number `victory2-mem::home()`'s 1 MB line rests on: the same kernel and the
+        // same bytes, once from video memory and once from a mapped upload buffer. Run with
+        // `--nocapture` to see the table; `docs/victory2/bandwidth.md` carries the numbers.)
+        let sizes = [1 << 20, 4 << 20, 64 << 20, 256 << 20];
+        let _serial = serial();
+        if let Ok(name) = super::adapter_name() {
+            println!("adapter: {name}");
+        }
+        let rows = super::read_bandwidth(&sizes, 5).expect("the card's read bandwidth");
+        print!("{}", super::bandwidth_table(&rows));
+        // (The other side of the trade: the copy a frame would pay if the bytes lived in
+        // video memory. Both sides are then measured on this machine, in card time.)
+        let copies = super::copy_to_video(&sizes, 5).expect("the copy's bandwidth");
+        print!("{}", super::copy_table(&copies));
+        for row in &copies {
+            println!("{} MiB copies: {:?} GB/s", row.bytes >> 20, row.samples);
+        }
+        for row in &rows {
+            println!(
+                "{} MiB ({} reads a pass): video memory {:?} GB/s, mapped {:?} GB/s",
+                row.bytes >> 20, row.passes, row.samples_vram, row.samples_upload
+            );
+        }
+        assert_eq!(rows.len(), sizes.len(), "a row a size");
+        assert_eq!(copies.len(), sizes.len(), "a copy row a size");
+        for row in &copies {
+            assert_eq!(row.samples.len(), 5, "five timed copies a size");
+            assert!(row.gb_s > 0.0, "{} MiB: the card copied something", row.bytes >> 20);
+        }
+        for row in &rows {
+            assert_eq!(row.samples_vram.len(), 5, "five timed passes from video memory");
+            assert_eq!(row.samples_upload.len(), 5, "five timed passes from mapped memory");
+            assert!(
+                row.vram_gb_s > 0.0 && row.upload_gb_s > 0.0,
+                "{} MiB: the card read something from both heaps",
+                row.bytes >> 20
+            );
         }
     }
 
