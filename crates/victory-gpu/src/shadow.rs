@@ -2388,6 +2388,64 @@ pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
 }
 
+/// Whether a refresh that sends its pages up whole also counts what changed
+/// in them, and throws the count away (`VICTORY_SEND_MEASURE=1`; off by
+/// default; diagnostics only).
+///
+/// This is [`send_changed`]'s reading taken without its switch: the pages go
+/// up whole, as the default shape sends them, and [`SEND`] fills as
+/// `VICTORY_SEND_CHANGED=1` would fill it, so the frame line reports the page
+/// rounding the S1 design asks about (2.4) on a title the diff cannot be
+/// turned on for. What it costs is the reads of [`SEND`]'s own comparison,
+/// done twice: what it finds is the bytes, not the time.
+#[cfg(feature = "diagnostics")]
+fn send_measure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_MEASURE").is_some_and(|v| v != "0"))
+}
+
+/// Since [`MEASURE`]'s last line, of the ranges [`Shadow::measure_pages`]
+/// looked at: bytes sent up whole, the bytes that changed in them, what their
+/// changed bytes round to in 4 KiB pages, and the ranges.
+#[cfg(feature = "diagnostics")]
+static MEASURE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since [`MEASURE`]'s last line, of the pages the write watch reports written
+/// ([`MEASURE`]'s set): the bytes of the 4 KiB parts it names in a page a copy
+/// held before, the bytes of such a page it has no part for (the whole page
+/// goes, [`Shadow::copy_stale`]'s fallback), and the bytes of pages the copy
+/// held not at all.
+///
+/// The first and the third are what a design that uploads every page the write
+/// watch names would send, at the watch's own page of 4 KiB — [`Shadow::take_all`]
+/// counts the third; the second is the first layer's own fallback, which a
+/// design that asks the watch itself would not have.
+#[cfg(feature = "diagnostics")]
+static WATCH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The bytes of the 4 KiB parts `parts` holds (one bit each) that lie inside
+/// `[from, to)`, counted into [`WATCH`]: the parts the journal names, and the
+/// pages it has none for. A page the range holds in part is counted in part:
+/// what is outside it is not this refresh's to send.
+#[cfg(feature = "diagnostics")]
+fn count_watch_parts(parts: &[u16], pages: &[(usize, u64)], from: usize, to: usize) {
+    let (mut named, mut whole) = (0u64, 0u64);
+    for (&mask, &(page, _)) in parts.iter().zip(pages) {
+        for part in 0..PAGE / KERNEL_PAGE {
+            let at = page * PAGE + part * KERNEL_PAGE;
+            if from <= at && at + KERNEL_PAGE <= to && (mask == u16::MAX || mask >> part & 1 != 0) {
+                if mask == u16::MAX {
+                    whole += KERNEL_PAGE as u64;
+                } else {
+                    named += KERNEL_PAGE as u64;
+                }
+            }
+        }
+    }
+    WATCH[0].fetch_add(named, Ordering::Relaxed);
+    WATCH[1].fetch_add(whole, Ordering::Relaxed);
+}
+
 /// Whether what shaders wrote goes into title memory run by run
 /// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
 /// stretch from the first changed byte to the last, as before).
@@ -4422,7 +4480,12 @@ impl Shadow {
             if fast.is_empty() {
                 return 0;
             }
-            let runs = by_parts(fast, &again_at, &crate::watch::parts_written(&again_at));
+            let parts = crate::watch::parts_written(&again_at);
+            #[cfg(feature = "diagnostics")]
+            if send_measure() {
+                count_watch_parts(&parts, &again_at, from, to);
+            }
+            let runs = by_parts(fast, &again_at, &parts);
             let bytes = self.take_all(runs);
             for &(page, _) in &again_at {
                 // (A page only partly in the range stays stale for the rest of it.)
@@ -4500,7 +4563,12 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let parts = crate::watch::parts_written(&again_at);
+        #[cfg(feature = "diagnostics")]
+        if send_measure() {
+            count_watch_parts(&parts, &again_at, from, to);
+        }
+        let runs = by_parts(runs, &again_at, &parts);
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4561,6 +4629,13 @@ impl Shadow {
                 }
             }
         }
+        // What these pages hold changed, counted and thrown away: the page
+        // rounding a design that uploads pages needs to know (`send_measure`;
+        // off by default, and nothing here is written).
+        #[cfg(feature = "diagnostics")]
+        if send_measure() {
+            self.measure_pages(&runs);
+        }
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
@@ -4586,6 +4661,95 @@ impl Shadow {
             this.take(from, to, known);
         });
         bytes
+    }
+
+    /// Counts, for the ranges [`Shadow::take_all`] is about to send up whole,
+    /// what a dword diff inside them would have sent: [`SEND`]'s four as
+    /// [`send_changed`] counts them, and in [`MEASURE`] the bytes those
+    /// ranges are, the bytes that changed, and what the changed bytes round
+    /// to in 4 KiB pages — the kernel's own unit, so the one a design that
+    /// asks the write watch and uploads what it names would pay.
+    ///
+    /// Reads the pages again; writes nothing, here or in title memory. A page
+    /// that is not there reads as zeros, as in [`Shadow::take`].
+    #[cfg(feature = "diagnostics")]
+    fn measure_pages(&self, runs: &[(usize, usize, bool)]) {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            for &(from, to, known) in runs {
+                if !known {
+                    // (Nothing of it was on the card: the watch names it all.)
+                    WATCH[1].fetch_add((to - from) as u64, Ordering::Relaxed);
+                }
+                let (mut at, mut changed, mut pages) = (from, 0usize, 0usize);
+                // (The last 4 KiB page counted, from any page of the range: the
+                // runs come in order, so a page is counted once.)
+                let mut last: Option<usize> = None;
+                while at < to {
+                    let n = (PAGE - at % PAGE).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start), n) };
+                    let runs = word_runs(at, title, held);
+                    SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                    if runs.is_empty() {
+                        SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    let bytes: usize = runs.iter().map(|&(_, len)| len).sum();
+                    SEND[2].fetch_add(bytes as u64, Ordering::Relaxed);
+                    SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    changed += bytes;
+                    for &(a, len) in &runs {
+                        for page in (at + a) / KERNEL_PAGE..=(at + a + len - 1) / KERNEL_PAGE {
+                            if last != Some(page) {
+                                last = Some(page);
+                                pages += 1;
+                            }
+                        }
+                    }
+                    at += n;
+                }
+                MEASURE[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+                MEASURE[1].fetch_add(changed as u64, Ordering::Relaxed);
+                MEASURE[2].fetch_add(pages as u64 * KERNEL_PAGE as u64, Ordering::Relaxed);
+                MEASURE[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+            }
+        });
+        // A line every so many ranges, each with what the run since the last
+        // one holds, as the runs' line above.
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        if LINES.fetch_add(1, Ordering::Relaxed) % 2048 == 2047 {
+            let [sent, changed, rounded, ranges] = [0, 1, 2, 3].map(|i| MEASURE[i].swap(0, Ordering::Relaxed));
+            let [named, whole, never] = [0, 1, 2].map(|i| WATCH[i].swap(0, Ordering::Relaxed));
+            if sent > 0 {
+                // (What S1 would send: the parts the journal names and the pages
+                // the copy never held; `whole` is the first layer's fallback.)
+                let watch = named + never;
+                tracing::info!(
+                    sent_mb = sent as f64 / 1e6,
+                    changed_mb = changed as f64 / 1e6,
+                    rounded_4k_mb = rounded as f64 / 1e6,
+                    named_mb = named as f64 / 1e6,
+                    whole_fallback_mb = whole as f64 / 1e6,
+                    never_taken_mb = never as f64 / 1e6,
+                    page_rounding_64k = sent as f64 / changed.max(1) as f64,
+                    page_rounding_4k = rounded as f64 / changed.max(1) as f64,
+                    page_rounding_watch_4k = watch as f64 / changed.max(1) as f64,
+                    ranges,
+                    "pages sent up whole against what changed in them (VICTORY_SEND_MEASURE)"
+                );
+            }
+        }
     }
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.

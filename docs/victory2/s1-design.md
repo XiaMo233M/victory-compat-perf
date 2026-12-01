@@ -217,13 +217,43 @@ and the kernel's own answer is already deduplicated and ordered.
 The one that must be measured before it is built is the *inflation* of the page source: with
 42.1 MB of changed bytes arriving as 97,853 runs of 451 bytes (`shadow.rs:662-668`,
 `host/send.rs:44-53`, `VICTORY_SEND_GAP=0`), page rounding sends every page a run touches. The
-first layer already counts both halves — `SEND[0]` bytes read (page-rounded) against `SEND[2]`
-bytes changed (`shadow.rs:4706-4711`) — so the number exists today for the cost of reading a
-counter, and it decides whether 4 KiB is affordable on this title:
+first layer already counts both halves — `SEND[0]` bytes sent against `SEND[2]` bytes changed
+(`shadow.rs:4706-4711`) — so the number exists today for the cost of reading a counter. What those
+two are, exactly: `SEND[0]` is the ranges a refresh takes, which `by_parts` has already cut to the
+4 KiB parts the write watch named (`shadow.rs:2977`) and which keep whole 64 KiB pages where the
+journal has no part for the page at all (`watch.rs:85-90` answers `u16::MAX`); `SEND[2]` is the
+dwords that differ, the same comparison `VICTORY_SEND_CHANGED=1` sends up.
+
+**Measured**, with the diff on and thrown away (`VICTORY_SEND_MEASURE=1`, `shadow.rs:2402-2449`;
+one 200 s run, Series X console, the launcher's variables, heavy scene 2,600–3,700 draws a frame at
+3–17 fps; `E:\vt\t55-split.err`): `SEND[0] / SEND[2]` on the heavy window is **5.03×**
+(3,742 MB sent against 744 MB changed, summed over 59 frame lines; 3.26× the lowest frame, 6.75×
+the highest). Where the 5× comes from matters more than the number:
+
+| part of `SEND[0]` | of 56.0 GB sent | what it is |
+|---|---|---|
+| whole 64 KiB pages the journal has no part for | 51.2 GB (91%) | the first layer's fallback; S1 asks the watch per reservation and has no such history |
+| 4 KiB parts the journal names | 4.4 GB (8%) | what a watch-granular upload would send, and it is 0.4× of the changed bytes |
+| pages the copy never held | 0 | — |
+
+So at the watch's own page the inflation is not 5×: the changed bytes fill 4 KiB pages at **1.38×**
+(`SEND[2]` rounded to the pages that hold it), and the kernel's own count of pages written was
+7,300–9,800 a frame (28–38 MB) against 9–19 MB changed, i.e. **1.5–4×** — an upper side, because
+that count is over the whole 1.8 GB asked and not only over the copies on the card.
+
+That answers the question the design set itself:
 
 - if `SEND[0] / SEND[2]` is near 1, the writes are dense and 4 KiB is right;
 - if it is 3–4×, the writes are scattered and S1 needs the hybrid in 5.4 (watch for *which*
   pages, a 4 KiB diff inside each dirty page) before it can claim a win.
+
+By the counter it is 5.03×, above the band. But 91% of that counter is the fallback, and on the
+watch's own answer the ratio is 1.4–4× with 2× typical. So the hybrid is worth about a factor of
+two on the bytes uploaded, not four, and 4 KiB as designed is the version to build first: v0 must
+print *its own* counter — the pages its asks name against the bytes that changed — because
+`SEND[0] / SEND[2]` measures how the first layer takes its pages, not how scattered the writes
+are. The hybrid is a change inside `plan()` (the page list it already has, then a diff per page)
+and stays the next step if v0's counter comes back above 3×.
 
 ### 2.5 What this deletes from the stage
 
@@ -576,9 +606,14 @@ of ~1.08 ms). Both are right; they are different copies.
 **Still to verify — in this order, before more than v0 is built**
 
 1. **The page-rounding inflation on a heavy frame**: `SEND[0] / SEND[2]`
-   (`shadow.rs:4706-4711`) — bytes read (page-rounded) against bytes changed. Near 1 → build
-   the design as written; 3–4× → build the hybrid of §5.4 first. This is the single number that
-   can change the design, and it costs one counter read.
+   (`shadow.rs:4706-4711`) — bytes sent against bytes changed. **Measured: 5.03×** on the heavy
+   window, 3.26–6.75× frame by frame (`E:\vt\t55-split.err`; §2.4 has the measurement and the
+   split). But 91% of `SEND[0]` is the first layer's whole-64 KiB-page fallback, which S1 does not
+   have: on the watch's own answer the ratio is 1.4× (the changed bytes rounded to 4 KiB pages) to
+   4× (the kernel's pages written, over all of title memory), 2× typical. So: **build the design as
+   written first**, and have v0 print its own counter — the 4 KiB pages its asks name against the
+   bytes that changed — before the hybrid of §5.4 is built. The hybrid is worth about a factor of
+   two on the bytes uploaded, and it is a change inside `plan()`.
 2. **The take's cost**: one `GetWriteWatch` per reservation plus a merge walk of the pages —
    estimate a fraction of the first layer's 4.5 ms write-watch asks because there are a handful
    of calls, not 20,000. No measurement exists.
