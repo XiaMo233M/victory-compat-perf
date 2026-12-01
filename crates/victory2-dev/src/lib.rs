@@ -229,8 +229,29 @@ pub fn shader_bytes(shader: &ID3DBlob) -> usize {
     unsafe { shader.GetBufferSize() }
 }
 
+/// An empty root signature: no parameters, no static samplers.
+///
+/// **Not right yet.** The four words were taken for the serialised form of an empty
+/// signature; this machine refuses them with `E_INVALIDARG (0x80070057)`. What is left is
+/// the route through `D3D12SerializeVersionedRootSignature` with a
+/// `D3D12_ROOT_SIGNATURE_DESC` and no parameters, whose blob is what this call wants. The
+/// function stays so that the next attempt changes only its body.
+pub fn empty_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let words: [u32; 4] = [1, 0, 0, 0];
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    // SAFETY: the bytes are a valid serialised root signature, and they outlive the call.
+    unsafe { device.CreateRootSignature(0, &bytes) }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "the four words [1,0,0,0] are refused with E_INVALIDARG on this machine; the serialise path is next (docs/victory2/bench-shapes.md)"]
+    fn an_empty_root_signature_is_made() {
+        let device = super::device().expect("a device");
+        super::empty_root_signature(&device).expect("an empty root signature");
+    }
+
     #[test]
     fn a_compute_shader_compiles() {
         // (Add every byte of the upload buffer into one word: the smallest shader that

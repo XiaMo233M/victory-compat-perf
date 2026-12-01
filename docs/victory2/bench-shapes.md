@@ -62,3 +62,18 @@ Two HLSL mistakes that cost an attempt each:
 2. A write every thread performs unconditionally on the same address is
    `error X3694: race condition writing to shared resource detected`. Guard the write, or
    give each thread its own address.
+
+## An empty root signature is not four words
+
+`[1, 0, 0, 0]` — version 1, no flags, no parameters, no samplers — was taken to be the
+serialised form of an empty root signature, so that `CreateRootSignature(0, &bytes)` would
+need no serialising call. On this machine it is refused:
+
+```
+CreateRootSignature(0, [1,0,0,0]) → E_INVALIDARG (0x80070057)
+```
+
+The route that remains: build a `D3D12_ROOT_SIGNATURE_DESC` with no parameters and call
+`D3D12SerializeVersionedRootSignature` (or `D3D12SerializeRootSignature`), then pass that
+blob's bytes to `CreateRootSignature`. Recorded here because the four-word claim was
+repeated twice before it was tried on a device.
