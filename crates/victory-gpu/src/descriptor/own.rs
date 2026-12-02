@@ -139,6 +139,52 @@ pub(crate) fn wanted(kind: u32, flags: u32, count: u32, placed: bool) -> bool {
     placed && kind == super::VIEWS_KIND && flags & super::SHADER_VISIBLE != 0 && count >= MIN_SLOTS
 }
 
+/// `VICTORY2_XMEM_PROBE`: whether to say where the title placed a heap and what the host says of
+/// that memory. Off by default, and lines only: the allocator (`victory-hle`'s `xmem`) says what
+/// becomes of the 64 KiB page pool such a heap lies in, and one line from here joins the two.
+pub(crate) fn probe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY2_XMEM_PROBE").is_some_and(|v| v == "1"))
+}
+
+/// One line: where the title's heap is, and the host's regions over it, as size, `State`,
+/// `Protect` and `Type` — the "3 regions, every byte `MEM_MAPPED` / `MEM_COMMIT` /
+/// `PAGE_READONLY`" of `docs/victory2/state.md` ("Decision B's gate") is this line's first run.
+pub(crate) fn probe_placed(kind: u32, flags: u32, count: u32, address: u64, bytes: u64) {
+    use std::fmt::Write;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let (mut at, end) = (address as usize, (address as usize).saturating_add(bytes as usize));
+    let mut regions: Vec<(u32, u32, u32, usize)> = Vec::new();
+    while at < end {
+        // SAFETY: plain data; zero is a valid value.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: our own process, and the buffer is the size that was passed.
+        if unsafe { VirtualQuery(at as *const _, &raw mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let size = info.RegionSize.max(1);
+        let here = size.min(end - at);
+        let same = |r: &(u32, u32, u32, usize)| r.0 == info.State && r.1 == info.Protect && r.2 == info.Type;
+        match regions.iter_mut().find(|r| same(r)) {
+            Some((_, _, _, bytes)) => *bytes += here,
+            None => regions.push((info.State, info.Protect, info.Type, here)),
+        }
+        at += size;
+    }
+    let mut said = String::new();
+    for (state, protect, type_, bytes) in &regions {
+        if !said.is_empty() {
+            said.push_str(", ");
+        }
+        let _ = write!(said, "{bytes:#x} bytes state {state:#x} protect {protect:#x} type {type_:#x}");
+    }
+    tracing::info!(
+        "xmem probe: the title's heap (kind {kind:#x}, flags {flags:#x}, {count} slots) is at \
+         {address:#x}, {bytes:#x} bytes: {} host regions — {said}",
+        regions.len()
+    );
+}
+
 /// One private, committed, write-watched reservation of a heap's descriptors.
 ///
 /// `VirtualAlloc2` rather than `VirtualAlloc` because a later step places at an address the title

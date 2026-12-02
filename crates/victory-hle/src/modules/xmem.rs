@@ -84,6 +84,109 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// The pool [`watch_heap`] took, if it took one: address and bytes, so that
+/// what the title's own calls then do to it can be said.
+static WATCHED: LazyLock<Mutex<Vec<(usize, usize)>>> = LazyLock::new(Default::default);
+
+/// Whether `[base, base + len)` lies in the pool [`watch_heap`] took.
+fn watched_pool(base: usize, len: usize) -> Option<(usize, usize)> {
+    WATCHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, size)| base < at + size && at < base + len)
+}
+
+/// `VICTORY2_XMEM_WATCH_HEAP=1`: hand the title's descriptor-heap pool out as a
+/// **private, committed, write-watched reservation** — the one shape the
+/// kernel's page watch answers for (`docs/victory2/b-v1-design.md` §1.2) —
+/// instead of a placeholder.
+///
+/// Off by default, and **a measurement the real machine says no to, not a
+/// product path**: the title does not only use the pool's address space, it
+/// maps its own physical pages into it (`XMemMapPhysicalPages`: 10 + 1 + 27
+/// MiB over the descriptor heap's 38.0 MiB, in the run of 2026-12-03,
+/// `E:\vt\t80\probe3-45.err`), and only a placeholder can take a mapping. With
+/// this on, the title's splits (`VirtualFree` with `MEM_PRESERVE_PLACEHOLDER`)
+/// and its map calls fail; what follows is the evidence, not a fix.
+fn watch_heap() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY2_XMEM_WATCH_HEAP").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// The pool [`watch_heap`] takes: a placeholder the title asked for **itself**
+/// (`MEM_RESERVE_PLACEHOLDER`; the console's 64 KiB page bits are not in this
+/// request at all: `kind 0x42000` in the run), in 32-bit address space
+/// (`flags 0x7`), and between 32 and 512 MiB. In the run that is the only pool
+/// of the shape — the title's other placeholders are 24 GiB, 1.2 GiB and
+/// 3.3 GiB — which is as narrow as the allocator can be, since nothing tells it
+/// which pool a descriptor heap will be created in.
+///
+/// A plain function of the request so that the gate can be held still without a
+/// device.
+fn takes_as_watched(kind: u32, flags: u64, size: usize) -> bool {
+    kind & MEM_RESERVE_PLACEHOLDER != 0
+        && flags & ADDRESS_32BIT != 0
+        && (32 * MIB..512 * MIB).contains(&size)
+}
+
+/// [`watch_heap`]'s allocation: reserved, committed and watched, with the same
+/// address requirements the placeholder path would have used. Read-write,
+/// unlike the placeholder's `PAGE_NOACCESS`: the title writes its descriptors
+/// into it. Null when the host refuses (the caller keeps the placeholder path).
+fn watch_heap_allocation(base: *mut c_void, size: usize, flags: u64, asked: u32) -> *mut c_void {
+    let (lowest, highest) = address_range(flags);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: lowest as *mut c_void,
+        HighestEndingAddress: highest as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    let constrained = base.is_null();
+    let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+    // SAFETY: the title's own arguments; the parameter points at `requirements`,
+    // which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base,
+            size,
+            kind,
+            PAGE_READWRITE,
+            if constrained {
+                &mut parameter
+            } else {
+                std::ptr::null_mut()
+            },
+            constrained.into(),
+        )
+    };
+    if at.is_null() {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "the write-watched heap pool was refused; the placeholder path stays"
+        );
+        return at;
+    }
+    WATCHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at as usize, size));
+    let (state, protect, kind_of) = host_state(at as usize);
+    tracing::info!(
+        "B step (VICTORY2_XMEM_WATCH_HEAP=1, a measurement): the pool the title's descriptor heaps are placed in is this layer's own private, committed, write-watched reservation at {:#x}, {size:#x} bytes (asked at {base:p}, kind {kind:#x}, flags {flags:#x}, protect {asked:#x}); the host says state {state:#x}, protect {protect:#x}, type {kind_of:#x}",
+        at as usize
+    );
+    note_protection(asked, kind, flags, at as usize, size);
+    probe_alloc(base as usize, size, kind, flags, PAGE_READWRITE, at as usize);
+    at
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +194,14 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // (`VICTORY2_XMEM_WATCH_HEAP=1`: off by default, and a measurement rather than a product
+    // path — see `watch_heap`. A refusal falls through to the placeholder path below.)
+    if watch_heap() && takes_as_watched(kind, flags, size) {
+        let at = watch_heap_allocation(base, size, flags, protect);
+        if !at.is_null() {
+            return at;
+        }
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -177,6 +288,15 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    // (`VICTORY2_XMEM_PROBE`: where a pool went, and what a later call does to one. Lines only.)
+    if placeholder {
+        if !at.is_null() {
+            probe_pool(at as usize, size, kind, flags, protect);
+        }
+    } else if !base.is_null() {
+        probe_touch("a reservation or a commit", base as usize, size);
+    }
+    probe_alloc(base as usize, size, kind, flags, protect, at as usize);
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
@@ -204,6 +324,121 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
             bytes >> 20
         );
     }
+}
+
+// What becomes of the title's 64 KiB page pools, said as it happens
+// (`VICTORY2_XMEM_PROBE=1`). Lines only: this switch changes no call and no
+// return. A title's descriptor heap is 38.0 MiB placed inside one of these
+// pools, and the layer can neither watch that memory nor say why without
+// knowing what the title does to the pool afterwards: a pool this layer
+// mapped a section over is a placeholder for good, and a pool that is only
+// ever reserved is the one a private, watchable reservation could be put in
+// instead (`docs/victory2/b-v1-design.md` §1.1).
+
+/// Whether to say where each 64 KiB page pool was placed and what later calls
+/// do to it.
+fn probe() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY2_XMEM_PROBE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// The pools [`probe`] was told of: address and bytes.
+static PROBE_POOLS: LazyLock<Mutex<Vec<(usize, usize)>>> = LazyLock::new(Default::default);
+
+/// Pools are named one by one this many times before the lines are thinned out
+/// to one in [`PROBE_EVERY`]: a pool the title maps page by page would
+/// otherwise print a line a page (the streaming path maps 100,000 views a run).
+const PROBE_FIRST: usize = 64;
+const PROBE_EVERY: usize = 1024;
+static PROBE_SAID: AtomicUsize = AtomicUsize::new(0);
+
+/// The host's `State`, `Protect` and `Type` for the byte at `at` (`(0, 0, 0)` if
+/// it has no answer): `Type` says whether the memory is private or a view of a
+/// section, which is the one thing `State` and `Protect` cannot say.
+fn host_state(at: usize) -> (u32, u32, u32) {
+    // SAFETY: plain data; zero is a valid value.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: our own process, and the buffer is the size that was passed.
+    let asked = unsafe {
+        VirtualQueryEx(
+            GetCurrentProcess(),
+            at as *const c_void,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if asked == 0 { (0, 0, 0) } else { (info.State, info.Protect, info.Type) }
+}
+
+/// Says a pool was placed: its address and bytes, and what was asked of it
+/// (`kind` is as it went to the host: console page bits cleared, the
+/// placeholder bits added).
+fn probe_pool(at: usize, size: usize, kind: u32, flags: u64, protect: u32) {
+    if !probe() || at == 0 {
+        return;
+    }
+    PROBE_POOLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at, size));
+    let (state, protection, kind_of) = host_state(at);
+    tracing::info!(
+        "xmem probe: 64 KiB page pool at {at:#x}, {size:#x} bytes, asked as kind {kind:#x}, flags {flags:#x}, protect {protect:#x}; the host says state {state:#x}, protect {protection:#x}, type {kind_of:#x}"
+    );
+}
+
+/// Says one allocation the title asked of [`XMemVirtualAlloc`], and what the
+/// host says of the memory it got: an address the title placed something at
+/// (a descriptor heap, say) is a sub-range of one of these, and only the
+/// `Type`/`State` of it says whether the kernel's page watch could ever be
+/// asked about it.
+fn probe_alloc(base: usize, size: usize, kind: u32, flags: u64, protect: u32, at: usize) {
+    // The pools this is about are tens of MiB; a small allocation of a bitmap or a string is not
+    // what a run's log should carry (a call at an address the title named is worth its line).
+    const BIG: usize = 1 << 20;
+    if !probe() || (size < BIG && base == 0) {
+        return;
+    }
+    // A placeholder, whether the console's page bits made it one or the title asked for the
+    // host's flag itself: both are memory the title maps physical pages into.
+    if at != 0 && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        PROBE_POOLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((at, size));
+    }
+    let (state, protection, kind_of) = host_state(at);
+    tracing::info!(
+        "xmem probe: alloc base {base:#x}, {size:#x} bytes, as kind {kind:#x}, flags {flags:#x}, protect {protect:#x} -> {at:#x}; the host says state {state:#x}, protect {protection:#x}, type {kind_of:#x}"
+    );
+}
+
+/// Says `what` was done to `[base, base + len)` when that lies in a pool, with
+/// the host's answer for the first byte of it: that answer is what tells the
+/// three ways a pool can be held (a placeholder, a view of a section, private
+/// committed memory) apart.
+fn probe_touch(what: &str, base: usize, len: usize) {
+    if len == 0 || !probe() {
+        return;
+    }
+    let pool = PROBE_POOLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, size)| base < at + size && at < base + len);
+    let Some((at, size)) = pool else {
+        return;
+    };
+    let said = PROBE_SAID.fetch_add(1, Ordering::Relaxed);
+    if said >= PROBE_FIRST && !said.is_multiple_of(PROBE_EVERY) {
+        return;
+    }
+    let (state, protect, kind_of) = host_state(base);
+    tracing::info!(
+        "xmem probe: {what} of {len:#x} bytes at {base:#x}, in the pool at {at:#x}, {size:#x} bytes; there the host says state {state:#x}, protect {protect:#x}, type {kind_of:#x}"
+    );
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -1091,6 +1326,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
+    probe_touch("a map", base, n * PAGE);
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1181,6 +1417,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
+    probe_touch("an alias", to, len);
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
@@ -1616,6 +1853,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// Cuts `[base, base + len)` out of the placeholder it is in (which fails
 /// harmlessly when the range is the whole placeholder).
 fn split(base: usize, len: usize) {
+    probe_touch("a split", base, len);
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -1629,6 +1867,7 @@ fn split(base: usize, len: usize) {
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
+    probe_touch("a view", base, len);
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -1651,12 +1890,18 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
         view = map_view();
     }
     if view.Value as usize != base {
+        let error = std::io::Error::last_os_error();
         tracing::warn!(
             address = format_args!("{base:#x}"),
             len,
-            error = %std::io::Error::last_os_error(),
+            %error,
             "mapping physical pages failed (not a placeholder?)"
         );
+        if let Some((at, bytes)) = watched_pool(base, len) {
+            tracing::info!(
+                "B step (VICTORY2_XMEM_WATCH_HEAP=1): the title maps {len:#x} bytes at {base:#x} into the watched pool at {at:#x}, {bytes:#x} bytes, and a private reservation takes no view"
+            );
+        }
         return false;
     }
     if !slice.section.commit_shown(slice.index, base, len) {
@@ -1872,12 +2117,24 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    probe_touch("a free", address as usize, size);
+    // A split of the write-watched pool (`VICTORY2_XMEM_WATCH_HEAP=1`): a private reservation is
+    // not a placeholder, so the host refuses it — the line says which way it answered, and that
+    // is the measurement's point. (Said only with that switch on: this call is the title's own.)
+    let watched = watch_heap().then(|| watched_pool(address as usize, size)).flatten();
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if let Some((at, bytes)) = watched {
+        tracing::info!(
+            "B step (VICTORY2_XMEM_WATCH_HEAP=1): the title frees {size:#x} bytes at {:#x} (kind {kind:#x}, of the watched pool at {at:#x}, {bytes:#x} bytes) and the host says {freed} (not a placeholder)",
+            address as usize
+        );
+    }
+    freed
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2547,5 +2804,42 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// The host's answer is the evidence the descriptor-heap report stands on, so the three
+    /// numbers it is read by are pinned: a private reservation and a placeholder do not share one
+    /// of them.
+    #[test]
+    fn the_host_says_which_way_memory_is_held() {
+        const MEM_PRIVATE: u32 = 0x2_0000;
+        let private =
+            XMemVirtualAlloc(std::ptr::null_mut(), MIB, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        assert!(!private.is_null());
+        assert_eq!(host_state(private as usize), (MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE));
+        let pool = XMemVirtualAlloc(std::ptr::null_mut(), 4 * MIB, PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        assert!(!pool.is_null());
+        // (A placeholder's pages are not committed, and the host answers no protection at all for
+        // them — 0, not the `PAGE_NOACCESS` the reservation was asked with.)
+        assert_eq!(host_state(pool as usize), (MEM_RESERVE, 0, MEM_PRIVATE));
+        // SAFETY: our own reservations.
+        unsafe {
+            assert_ne!(VirtualFree(private, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(pool, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// The switch takes one pool and nothing else the title asks for: the request that is the
+    /// descriptor heaps' address space (`kind 0x42000`, `flags 0x7`, 185 MiB in the run), and
+    /// neither the console's own 64 KiB page reservations, nor 64-bit pools, nor other sizes.
+    #[test]
+    fn the_watched_pool_gate_takes_one_shape() {
+        assert!(takes_as_watched(0x42000, 0x7, 0xb900000));
+        // (xmem's own placeholder shape: the console's page bits, no host flag.)
+        assert!(!takes_as_watched(PAGES_64K, 0x7, 16 * MIB));
+        // (the 24 GiB streaming pools are 64-bit addresses.)
+        assert!(!takes_as_watched(0x42000, 0x3, 0x600000000));
+        // (the size band.)
+        assert!(!takes_as_watched(0x42000, 0x7, 16 * MIB));
+        assert!(!takes_as_watched(0x42000, 0x7, 512 * MIB));
     }
 }

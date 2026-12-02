@@ -1627,6 +1627,13 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    // (`VICTORY2_XMEM_PROBE`: where the title put this heap, and what the host says of that
+    // memory, so the allocator's own lines about the pool it lies in can be lined up with it.
+    // Lines only, off by default.)
+    #[cfg(windows)]
+    if placed && own::probe() {
+        own::probe_placed(desc.kind, desc.flags, desc.count, placement.address, size);
+    }
     #[allow(unused_mut)]
     let (mut start, mut memory) = if placed {
         if placement.address.checked_add(size).is_none() {
