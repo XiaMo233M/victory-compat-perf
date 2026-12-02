@@ -57,6 +57,57 @@ already keeps for A, so it is not a second mechanism.
 What this gives up: an entry changed without a visible page change would be missed.
 That is what the equality test below exists to catch.
 
+#### B, planned: the heap as five answers and one call
+
+`crates/victory2-desc` holds that rule without a device. Its module `heap` takes a heap's
+shape (slots, whether the card reads it, which build it is), the entries the title changed
+this frame, and what our copy already holds; it answers the runs to copy, the call to make
+for them, and what our copy holds afterwards.
+
+| the frame | the copy |
+|---|---|
+| nothing changed, our copy mirrors the title | none |
+| nothing changed, our copy was never filled | one run, the whole table |
+| the title built its heap again | one run, the whole table |
+| a few entries changed | the runs they fall in, joined across gaps of at most 8 entries |
+| more than three quarters of the table changed | one run, the whole table |
+
+The call is at most one: `CopyDescriptorsSimple` when one run is enough, `CopyDescriptors`
+when the runs are apart. The identity mapping makes the source and the destination offsets
+the same number, so one list of runs serves both sides of `CopyDescriptors`.
+
+**The dirty set cannot come from the bytes.** A D3D12 descriptor heap is not memory the CPU
+may read: `GetCPUDescriptorHandleForHeapStart` returns a handle for `CopyDescriptors`, not an
+address, and reading through one is undefined. So "which entries changed" is answered by the
+same page-level write watch decision A keeps for the title's memory — the title fills its
+heap by writing addresses we placed, and the watch reports the pages those writes landed in.
+One mechanism for both, which is what this section claimed. For the same reason the planner
+carries a record of what our copy holds (`Written`): ours cannot be read back either.
+
+**A heap the card reads is one heap a frame in flight.** An entry the card may still be
+reading from an older frame cannot be rewritten under it. The identity mapping survives the
+copy by adding a flight's worth of slots — `base(shape, flight) = flight × slots` — so a
+binding still allocates nothing, and a CPU-side heap (which the card never reads) keeps one.
+
+#### What this is worth against the first layer's 12–13 ms
+
+The first layer's item is draws × entries: 2,800 draws a frame × about 200 entries × 25 ns
+is 14.0 ms, against 12–13 ms measured — the same shape, with 172–186 entries a draw or a
+little under 25 ns an entry. Here the multiplier is not the draw count: an entry is copied
+when the title wrote it, so a frame pays for the entries that changed and nothing for the
+draws that bind a table they did not change. The bound is the heap's own size rather than
+the frame's draw count: every entry of a 4,096-entry heap changed is 4,096 × 25 ns = 102 µs
+in one call, and one entry in twenty changed is 205 entries, 5.1 µs. Both are what the
+module's own test asserts.
+
+What that does not include, and is therefore not claimed: the write watch's ask per frame,
+the plan's own allocation, and the one call are unmeasured in this layer; so are `GAP` = 8
+and the three-quarter threshold, which are chosen numbers, not measured ones. And the two
+attempts that failed earlier both copied a whole table **per binding** (t28 cached the
+construction and never reached the per-entry work; t33 kept three vectors and a
+`CopyDescriptors` for each of 3.2 million tables). Nothing here is per binding: there is one
+heap per title heap, and its work is the entries the title wrote.
+
 ### C. Threads: the title enqueues and returns
 
 The first layer prepares and submits on the title's thread, so the title waits for

@@ -11,6 +11,12 @@
 //! and a binding rewrites only the entries whose bytes changed. When almost everything
 //! changed, one range copy is cheaper than that many single copies, and the rule says
 //! so with a threshold rather than a guess.
+//!
+//! A table is not one plan, though: a heap has a shape, a history and a card that may be
+//! reading it. [`heap`] takes this rule and answers what a real binding needs — which runs
+//! of entries this frame copies, and in how many calls.
+
+pub mod heap;
 
 /// How many entries of a table a binding must write.
 #[derive(Clone, Debug, PartialEq, Eq)]
