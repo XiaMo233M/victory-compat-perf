@@ -59,6 +59,30 @@ use windows_sys::Win32::System::Memory::{
 /// `VICTORY2_DESC_GUARD=1`: measure guards as B's dirty source (off unless given).
 const SWITCH: &str = "VICTORY2_DESC_GUARD";
 
+/// `VICTORY2_DESC_GUARD_CROSSCHECK=1`: run the old compare shape beside the new
+/// one on the same bytes and the same frames, count the pages they disagree on,
+/// and check one block a frame byte for byte. Off by default; the timing of both
+/// is printed either way, so a run with it off still says what the new shape
+/// costs (the old one then does not run at all).
+const CROSSCHECK_SWITCH: &str = "VICTORY2_DESC_GUARD_CROSSCHECK";
+
+/// `VICTORY2_DESC_GUARD_SHAPE=word`: measure the old word loop instead of the
+/// memcmp shape, in the same build — which is what makes the two runs an A/B of
+/// the shape rather than of two binaries.
+const SHAPE_SWITCH: &str = "VICTORY2_DESC_GUARD_SHAPE";
+
+/// Whether the old word loop is the shape measured (read once).
+fn shape_word() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(SHAPE_SWITCH).is_ok_and(|value| value.trim() == "word"))
+}
+
+/// Whether the two shapes run side by side (read once).
+fn crosscheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(CROSSCHECK_SWITCH).is_ok_and(|value| value.trim() == "1"))
+}
+
 /// The pages of a 64 KiB block.
 const BLOCK_PAGES: usize = BLOCK / PAGE;
 
@@ -113,7 +137,24 @@ const SINGLE: usize = 8;
 const MOST: usize = 9;
 /// Bytes read and compared (the pages taken).
 const BYTES: usize = 10;
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Pages whose entry list the two shapes disagreed on (cross-check only: it is
+/// zero or the new shape has a bug).
+const MISMATCH: usize = 11;
+/// The old shape's changed entries, summed (cross-check only).
+const CHANGED_OLD: usize = 12;
+/// Entry lists that came out of order (the runs count depends on ascending
+/// order; zero or the dedupe across pages is wrong).
+const OUT_OF_ORDER: usize = 13;
+/// Blocks whose shadow was checked byte for byte against the memory, and how
+/// many of those checks found a difference (zero or a word was missed).
+const SAMPLE_CHECKS: usize = 14;
+/// Of those, the ones that differed and are explained by a store the guard has
+/// taken since the compare (the title wrote after we looked: not a miss).
+const SAMPLE_LATE: usize = 15;
+/// Of those, the ones that differed with no store seen since: a compare that
+/// missed something (zero, or there is a bug).
+const SAMPLE_BAD: usize = 16;
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// The clocks of a window: nanoseconds.
 const HANDLER: usize = 0;
@@ -125,7 +166,11 @@ const COMPARE: usize = 3;
 const REARM: usize = 4;
 /// What two clock reads cost on their own, one sample a frame.
 const PAIR: usize = 5;
-static NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// The sort and dedupe of the frame's entries (the shape that needs neither).
+const SORT: usize = 6;
+/// The old shape's compare, on the same frames (cross-check only).
+const COMPARE_OLD: usize = 7;
+static NS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Frames the window has covered, and the last frame taken (0: none).
 static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -184,10 +229,61 @@ static STATE: Mutex<Option<Installed>> = Mutex::new(None);
 /// holding.
 static SHADOW: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
-/// Appends the entries of `bytes` that differ from the shadow and brings the
-/// shadow up to date: 4-byte words, and the word names the entry it lies in
-/// (an entry cannot straddle a page: 32 bytes into 4,096).
-fn compare_page(step: u64, base: usize, bytes: &[u8], shadow: &mut [u8], entries: &mut Vec<u32>) -> u64 {
+/// The old shape's shadow, when the cross-check is on: the two shapes must see
+/// the same "before", so each keeps its own.
+static SHADOW_OLD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Entries whose bytes changed, found the way `memcmp` finds a difference: 64
+/// bytes a compare, and only a chunk that differed has its words read one at a
+/// time and **only a word that differed written back**. `last` carries the
+/// entry of the word before, so a 32-byte entry's four words name it once and
+/// the list comes out ascending without a sort.
+///
+/// The old shape (below) compares every word and names its entry once a word;
+/// the two are run side by side on the same bytes when the cross-check is on
+/// (`VICTORY2_DESC_GUARD_CROSSCHECK=1`), which is what says the new one misses
+/// nothing.
+const CHUNK: usize = 64;
+
+fn compare_memcmp(step: u64, base: usize, bytes: &[u8], shadow: &mut [u8], entries: &mut Vec<u32>, last: &mut Option<u32>) -> u64 {
+    let len = bytes.len();
+    let mut at = 0usize;
+    while at < len {
+        let end = (at + CHUNK).min(len);
+        // One compare a 64-byte chunk (a `bcmp` as far as the compiler is
+        // concerned); a chunk that is the same costs nothing more.
+        if bytes[at..end] == shadow[at..end] {
+            at = end;
+            continue;
+        }
+        let mut word = at;
+        while word + 8 <= end {
+            // SAFETY: both slices hold these 8 bytes (the shadow has the block's
+            // bytes at the same offsets), read unaligned so the tail of a partial
+            // page needs no special case.
+            let now = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(word).cast::<u64>()) };
+            let was = unsafe { std::ptr::read_unaligned(shadow.as_ptr().add(word).cast::<u64>()) };
+            if now != was {
+                // SAFETY: as above, and this is the shadow's own byte range.
+                unsafe { std::ptr::write_unaligned(shadow.as_mut_ptr().add(word).cast::<u64>(), now) };
+                let entry = ((base + word) as u64 / step) as u32;
+                if *last != Some(entry) {
+                    entries.push(entry);
+                    *last = Some(entry);
+                }
+            }
+            word += 8;
+        }
+        // (A tail shorter than a word cannot differ without a word differing,
+        // since the heap's bytes are entries of 32.)
+        at = end;
+    }
+    len as u64
+}
+
+/// The shape `fe7eec4` measured: every word compared, its entry named once a
+/// word (so an entry appears up to four times, and the caller sorted the list).
+fn compare_words(step: u64, base: usize, bytes: &[u8], shadow: &mut [u8], entries: &mut Vec<u32>) -> u64 {
     // 8-byte words, both sides aligned (a page is 4 KiB and the shadow a `Vec<u8>`
     // of the heap's bytes), so the loop is a plain word compare the compiler can
     // vectorise. The load that matters is in it, which is why the span is
@@ -348,7 +444,9 @@ fn discover() -> Option<Installed> {
     // SAFETY: the heap's bytes are mapped and readable.
     let shadow = unsafe { std::slice::from_raw_parts(start as *const u8, end - start) }.to_vec();
     let shadow_ns = began.elapsed().as_nanos() as u64;
+    let old = crosscheck().then(|| shadow.clone());
     *SHADOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(shadow);
+    *SHADOW_OLD.lock().unwrap_or_else(|e| e.into_inner()) = old;
     // Armed a region at a time: the heap is one protection for long runs of its
     // bytes, so one call covers each.
     let began = Instant::now();
@@ -382,8 +480,14 @@ fn discover() -> Option<Installed> {
     })
 }
 
-/// The frame's work: read the pages whose stores faulted, compare them with the
-/// shadow, count what changed, and put the guards back in runs.
+/// The frame's work: read the blocks whose stores faulted, find the entries that
+/// changed, and count what that cost. (The guards themselves are the first
+/// layer's — see the module's note on why a probe cannot own them.)
+///
+/// One shape runs the frame (`VICTORY2_DESC_GUARD_SHAPE`): the memcmp shape, or
+/// the word loop it replaced. With the cross-check on, both run on a snapshot of
+/// each block — the same bytes for both, since the title keeps writing while we
+/// compare — and the pages whose lists differ are counted.
 fn frame_work(state: &Installed) {
     // The blocks a store touched: 16 pages each, read and compared whole — a
     // block the first layer opened is writable everywhere, so a page of it that
@@ -405,59 +509,151 @@ fn frame_work(state: &Installed) {
     if blocks.is_empty() {
         return;
     }
+    let bytes_of = state.end - state.start;
+    let word_shape = shape_word();
     let mut changed: Vec<u32> = Vec::new();
     let mut shadow = SHADOW.lock().unwrap_or_else(|e| e.into_inner());
     let Some(shadow) = shadow.as_mut() else {
         return;
     };
-    let (mut compare_ns, mut bytes) = (0u64, 0u64);
-    let mut single = 0u64;
+    let mut old_shadow = SHADOW_OLD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut old_shadow = old_shadow.as_mut();
+    let mut old_entries: Vec<u32> = Vec::new();
+    let mut snapshot: Vec<u8> = Vec::new();
+    let (mut compare_ns, mut compare_old_ns, mut bytes, mut single) = (0u64, 0u64, 0u64, 0u64);
+    let mut last: Option<u32> = None;
     for &block in &blocks {
         let base = block as usize * BLOCK_PAGES * PAGE;
+        let block_len = BLOCK.min(bytes_of.saturating_sub(base));
+        // The two shapes get the same bytes: a copy taken once a block, so that
+        // the title's next store cannot make the second shape see a newer block
+        // than the first (measured: 1 to 3 pages a window differed without it).
+        if old_shadow.is_some() {
+            snapshot.resize(block_len, 0);
+            // SAFETY: the block is mapped, and the snapshot is a live buffer of
+            // the same length.
+            unsafe {
+                std::ptr::copy_nonoverlapping((state.start + base) as *const u8, snapshot.as_mut_ptr(), block_len);
+            }
+        }
         let mut here = 0u32;
         for page in 0..BLOCK_PAGES {
             let offset = base + page * PAGE;
-            if offset >= state.end - state.start {
+            if offset >= bytes_of {
                 break;
             }
-            let len = PAGE.min(state.end - state.start - offset);
+            let page_len = PAGE.min(bytes_of - offset);
             let at = state.start + offset;
             // SAFETY: the heap's bytes are mapped; a block the first layer
             // opened is writable, one it re-armed is read-only, both readable.
-            let loaded = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
-            let began = Instant::now();
+            let loaded = unsafe { std::slice::from_raw_parts(at as *const u8, page_len) };
+            // With the cross-check on, both shapes read the snapshot: the title
+            // writes while we compare, so a live read here would hand the first
+            // shape older bytes than the second (measured: 2 to 8 pages a window
+            // disagreed, and the entries with them). A run with the cross-check
+            // on therefore does not measure the shape's own time.
+            let source = if old_shadow.is_some() {
+                let local = offset - base;
+                &snapshot[local..local + page_len]
+            } else {
+                loaded
+            };
             let before = changed.len();
-            bytes += compare_page(state.step, offset, loaded, &mut shadow[offset..offset + len], &mut changed);
+            let began = Instant::now();
+            bytes += if word_shape {
+                compare_words(state.step, offset, source, &mut shadow[offset..offset + page_len], &mut changed)
+            } else {
+                compare_memcmp(state.step, offset, source, &mut shadow[offset..offset + page_len], &mut changed, &mut last)
+            };
             compare_ns += began.elapsed().as_nanos() as u64;
             if changed.len() > before {
                 here += 1;
+            }
+            // The other shape, on the snapshot, for the entry lists only: its
+            // time is its own run's business, not this one's.
+            if let Some(was) = old_shadow.as_mut() {
+                let local = offset - base;
+                let source = &snapshot[local..local + page_len];
+                old_entries.clear();
+                let began = Instant::now();
+                if word_shape {
+                    let mut none: Option<u32> = None;
+                    compare_memcmp(state.step, offset, source, &mut was[offset..offset + page_len], &mut old_entries, &mut none);
+                } else {
+                    compare_words(state.step, offset, source, &mut was[offset..offset + page_len], &mut old_entries);
+                }
+                compare_old_ns += began.elapsed().as_nanos() as u64;
+                old_entries.sort_unstable();
+                old_entries.dedup();
+                COUNTS[CHANGED_OLD].fetch_add(old_entries.len() as u64, Relaxed);
+                if old_entries != changed[before..] {
+                    COUNTS[MISMATCH].fetch_add(1, Relaxed);
+                }
             }
         }
         single += u64::from(here == 1);
     }
     NS[COMPARE].fetch_add(compare_ns, Relaxed);
+    NS[COMPARE_OLD].fetch_add(compare_old_ns, Relaxed);
     COUNTS[BYTES].fetch_add(bytes, Relaxed);
-    changed.sort_unstable();
-    changed.dedup();
+    COUNTS[SINGLE].fetch_add(single, Relaxed);
+    COUNTS[MOST].fetch_add(BLOCK_PAGES as u64, Relaxed);
+    // The word shape names an entry once a word, so it sorts and dedupes; the
+    // memcmp shape's list comes out ascending and named once, which is part of
+    // what it is worth.
+    if word_shape {
+        let began = Instant::now();
+        changed.sort_unstable();
+        changed.dedup();
+        NS[SORT].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    } else if !changed.windows(2).all(|pair| pair[0] < pair[1]) {
+        COUNTS[OUT_OF_ORDER].fetch_add(1, Relaxed);
+        changed.sort_unstable();
+        changed.dedup();
+    }
     COUNTS[CHANGED].fetch_add(changed.len() as u64, Relaxed);
     COUNTS[CALLS].fetch_add(runs(&changed, GAP) as u64, Relaxed);
-    COUNTS[SINGLE].fetch_add(single, Relaxed);
-    let mut most = 0u64;
-    let per_block = (BLOCK / PAGE).max(1);
-    let _ = per_block;
-    for &block in &blocks {
-        let base = block as usize * BLOCK_PAGES * PAGE;
-        let mut here = 0u64;
-        for page in 0..BLOCK_PAGES {
-            let offset = base + page * PAGE;
-            if offset >= state.end - state.start {
-                break;
-            }
-            here += 1;
+    // One block a frame, checked byte for byte against the memory it claims to
+    // hold: a word a compare skipped would show here as a difference.
+    let pick = (xorshift() % blocks.len() as u64) as usize;
+    let block = blocks[pick] as usize;
+    let base = block * BLOCK_PAGES * PAGE;
+    let len = BLOCK.min(bytes_of - base);
+    // SAFETY: as above; the block is mapped.
+    let loaded = unsafe { std::slice::from_raw_parts((state.start + base) as *const u8, len) };
+    COUNTS[SAMPLE_CHECKS].fetch_add(1, Relaxed);
+    if loaded != &shadow[base..base + len] {
+        // The title may have written the block between the compare and this
+        // look. That is not a miss if the guard has taken the store since; it
+        // is one if nothing did.
+        let bit = 1u64 << (block % 64);
+        if DIRTY[block / 64].load(Relaxed) & bit == 0 {
+            COUNTS[SAMPLE_BAD].fetch_add(1, Relaxed);
+        } else {
+            COUNTS[SAMPLE_LATE].fetch_add(1, Relaxed);
         }
-        most = most.max(here);
     }
-    COUNTS[MOST].fetch_add(most, Relaxed);
+}
+
+/// A small xorshift, seeded from the frame counter: which block a frame checks
+/// byte for byte. Not a random number generator anyone should use for anything
+/// else.
+fn xorshift() -> u64 {
+    static SEED: AtomicU64 = AtomicU64::new(0x9e3779b97f4a7c15);
+    let once = |value: u64| {
+        let mut x = value;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    loop {
+        let seed = SEED.load(Relaxed);
+        let next = once(seed ^ crate::frame::current());
+        if SEED.compare_exchange_weak(seed, next, Relaxed, Relaxed).is_ok() {
+            return next;
+        }
+    }
 }
 
 /// What two clock reads cost on this machine, so the handler's figure can be
@@ -477,6 +673,10 @@ fn report(state: &Installed, frames: u64) {
     let (rearm_calls, rearm_pages) = (count(REARM_CALLS), count(REARM_PAGES));
     let (blocks, single, most, bytes) = (count(BLOCKS), count(SINGLE), count(MOST), count(BYTES));
     let (handler, open, compare, rearm) = (ns(HANDLER), ns(OPEN), ns(COMPARE), ns(REARM));
+    let (compare_old, sort_ns) = (ns(COMPARE_OLD), ns(SORT));
+    let (mismatch, changed_old, out_of_order) = (count(MISMATCH), count(CHANGED_OLD), count(OUT_OF_ORDER));
+    let (checks, bad) = (COUNTS[SAMPLE_CHECKS].swap(0, Relaxed) as f64, COUNTS[SAMPLE_BAD].swap(0, Relaxed) as f64);
+    let late = COUNTS[SAMPLE_LATE].swap(0, Relaxed) as f64;
     let pair_ns = ns(PAIR);
     let frames = if frames == 0 { 1.0 } else { frames as f64 };
     let pair = pair_ns / frames;
@@ -529,6 +729,33 @@ fn report(state: &Installed, frames: u64) {
         state.arm_ns as f64 / 1e3,
         state.arm_calls,
         state.shadow_ns as f64 / 1e3,
+    );
+    pair_line(state, frames as u64, compare, compare_old, sort_ns, mismatch, changed, changed_old, out_of_order, checks, late, bad);
+}
+
+/// The cross-check's line: the two shapes on the same bytes and the same frames,
+/// the lists they produced, and the blocks checked byte for byte. Printed every
+/// window whether or not the old shape ran (it is then reported as not run).
+fn pair_line(state: &Installed, frames: u64, compare: f64, compare_old: f64, sort_ns: f64, mismatch: f64, changed: f64,
+             changed_old: f64, out_of_order: f64, checks: f64, late: f64, bad: f64) {
+    let frames = if frames == 0 { 1.0 } else { frames as f64 };
+    let a_frame = |value: f64| value / frames;
+    let ratio = if compare_old > 0.0 { compare_old / compare.max(1.0) } else { 0.0 };
+    tracing::info!(
+        "B's guards, the two shapes of the same compare ({} = 1, cross-check {}, this run {}): the memcmp shape {:.2} µs a frame, the word shape          {:.2} µs on the same frames and bytes ({ratio:.2}× ), {:.2} µs saved a frame and {:.2} ms a second at 60 fps; entries {:.1}          against {:.1} ({mismatch:.0} pages differed), {out_of_order:.0} frames out of order so the sort cost {:.2} µs a frame;          {checks:.0} blocks checked byte for byte a frame's worth, {late:.0} of them differing with a store seen since the compare          and {bad:.0} differing with none (a miss); heap {:#x}..{:#x} {} slots",
+        CROSSCHECK_SWITCH,
+        if crosscheck() { "on" } else { "off" },
+        if shape_word() { "the word shape" } else { "the memcmp shape" },
+        a_frame(compare) / 1e3,
+        a_frame(compare_old) / 1e3,
+        a_frame(compare_old - compare) / 1e3,
+        a_frame(compare_old - compare) / 1e6,
+        a_frame(changed),
+        a_frame(changed_old),
+        a_frame(sort_ns) / 1e3,
+        state.start,
+        state.end,
+        state.slots,
     );
 }
 

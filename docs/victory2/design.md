@@ -272,14 +272,69 @@ copied from a heap that already holds them, and that 3.8 ms of difference is the
 argument.
 
 **What that leaves unverified, and what would settle it.** The read and compare has not been
-made fast: 2.5 GB/s is the word compare plus writing the shadow, and a pass that only compared
-(a `memcmp`-shaped loop, and the shadow written only where a word did change) should be one to
-two milliseconds cheaper — *an inference, not a measurement*. The kernel's delivery of the
-exception is not in any span above (ours starts at the handler's entry), so the per-fault price
-is a floor by that much. And the count is the first layer's cadence, not B's: a layer that owns
-the heap and its mirror can choose a 4 KiB unit, which on this heap splits the same 9.7 MiB into
-2,400 faults and 16 times the protection calls — at 2,815 ns a call the block unit is the one to
-keep, but that arithmetic is inference from measured unit prices, not a run.
+made fast: 2.5 GB/s is the word compare plus a store a word, and a pass that only compared (a
+`memcmp`-shaped loop, the shadow written only where a word did change) was predicted to be one to
+two milliseconds cheaper — *an inference, not a measurement*. **It is now measured and it is
+wrong: see the next part.** The kernel's delivery of the exception is not in any span above (ours
+starts at the handler's entry), so the per-fault price is a floor by that much. And the count is
+the first layer's cadence, not B's: a layer that owns the heap and its mirror can choose a 4 KiB
+unit, which on this heap splits the same 9.7 MiB into 2,400 faults and 16 times the protection
+calls — at 2,815 ns a call the block unit is the one to keep, but that arithmetic is inference
+from measured unit prices, not a run.
+
+#### The compare's shape, measured: the prediction was wrong, and the memory is the floor
+
+The paragraph above promised 1–2 ms from a `memcmp`-shaped compare. Both shapes are now in the
+probe (`VICTORY2_DESC_GUARD_SHAPE=word|memcmp`), so the comparison is of the shape and not of two
+binaries: the same build, the same scene, two adjacent 240 s runs with the keys, one shape a run,
+heavy windows only (2,900–5,300 draws a frame). `E:\vt\t75\word-240.err` and `…\m2-240.err`,
+the **same binary** `200FC4A6…`; times printed, never asserted.
+
+| per frame, heavy windows (median) | word loop (before) | memcmp 64-byte chunks (after) |
+|---|---|---|
+| read and compare | 2,328 µs | **2,200 µs** |
+| the sort and dedupe it needed | 288 µs | **none** (the list comes out ascending, named once) |
+| entries that changed | 90,909 | 86,789 (a different set of windows: the scene moves) |
+| runs at `GAP` = 8 | 384.4 | 371.2 |
+| MiB read | 9.78 | 9.65 |
+| faults (64 KiB blocks) | 156.4 | 155.2 |
+| **read and compare + list handling** | **2,616 µs** | **2,200 µs** |
+
+**0.42 ms a frame, not 1–2 ms, and asked for honestly it splits two ways:** the chunk compare is
+**128 µs** of it (5.5% of the compare) and the inline dedupe — naming an entry once rather than
+once a word, which the word loop could have done too — is **288 µs**. The chunk compare is not
+the win the earlier note guessed, and the reason is in the numbers: 2 × 9.7 MiB in 2.2 ms is
+**8.8 GB/s**, against this machine's **11.5 GB/s** `memcpy` floor. The compare is a memory
+stream, and the instruction shape only decides how much of the floor is lost (73% of it before,
+77% after). What is left in the whole item is about 0.5 ms, and the only way to have it is to
+**read fewer bytes** — a finer dirty unit — not to compare the same bytes differently.
+
+**Correctness, because a compare that is cheap and blind is worthless.** Three things, none of
+them an assertion on time:
+
+- the rule is a tested pure function in the new layer (`victory2_desc::guard::changes`, with the
+  memcmp shape and a test that compares it against a byte-by-byte reference over 512 entries of
+  sparse and dense changes — equal lists, equal shadow);
+- with `VICTORY2_DESC_GUARD_CROSSCHECK=1` both shapes run in the same frames on a **snapshot of
+  each block**, so both see the same bytes. `E:\vt\t75\x3-240.err` (240 s, 161 windows, binary
+  `D8C14914…`): **0 pages of 0 differed** — every page of every frame, the two shapes named the
+  same entries. (Without the snapshot, and then with only one of them reading it, 1 to 8 pages a
+  window differed: the title's next store handed the second shape newer bytes. That is what a
+  live read beside a snapshot does, and it is why a cross-check reads one copy twice.)
+- one block a frame is read again byte for byte and compared with the shadow: 3,220 checks over
+  the same run, **17** differed with a store the guard had taken since the compare (the title
+  writing after we looked — not a miss) and **115** differed with no store taken. Those 115 are
+  the probe's blind spot, not the compare's: the first layer's guards stop reporting a block once
+  their `open` has made it writable, so a store into an open block is invisible to a probe riding
+  beside them — the same structural constraint the previous part measured. A B that owns the
+  guards sees every store (its own arm and re-arm), which is what the sampled check is for.
+
+**What that leaves unverified.** Whether reading only the changed 4 KiB pages *inside* a dirty
+block (the first layer's own `parts` idea) would cut the 9.7 MiB enough to pay for the extra
+protection calls: arithmetic from measured unit prices says no at 2,815 ns a page, but it is not
+measured. And the 0.42 ms is one scene: a title that rewrote its whole heap every frame would
+spend it all in the chunk compare, where the two shapes differ least.
+
 
 ### C. Threads: the title enqueues and returns
 

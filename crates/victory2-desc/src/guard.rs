@@ -128,6 +128,58 @@ impl Pages {
     }
 }
 
+/// The entries of `bytes` whose bytes differ from `shadow`, and the shadow
+/// brought up to date — found the way a `memcmp` finds a difference.
+///
+/// A 64-byte chunk is compared whole; a chunk that is the same costs one
+/// compare. Only the chunk that differed has its words read one at a time, and
+/// **only a word that differed is written back** — so the shadow is not
+/// rewritten wholesale, which is what the first shape of this cost 3.8 ms a
+/// frame doing (`docs/victory2/design.md`, B's dirty source).
+///
+/// `step` is the entry's size in bytes and `base` the byte offset of `bytes`
+/// within the heap: entry `(base + i) / step` is the one a difference at byte
+/// `i` names. The answer is ascending and names an entry once, even where a
+/// chunk boundary falls inside an entry.
+pub fn changes(step: u64, base: usize, bytes: &[u8], shadow: &mut [u8]) -> Vec<u32> {
+    let mut entries: Vec<u32> = Vec::new();
+    let mut last: Option<u32> = None;
+    let len = bytes.len().min(shadow.len());
+    let mut at = 0usize;
+    while at < len {
+        let end = (at + CHUNK).min(len);
+        // One compare a chunk: a `memcmp` in effect, and it stops at the first
+        // byte that differs.
+        if bytes[at..end] == shadow[at..end] {
+            at = end;
+            continue;
+        }
+        let mut word = at;
+        while word + 8 <= end {
+            // SAFETY: both slices hold these 8 bytes (the shadow has the same
+            // bytes at the same offsets); read unaligned so a tail needs no
+            // special case.
+            let now = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(word).cast::<u64>()) };
+            let was = unsafe { std::ptr::read_unaligned(shadow.as_ptr().add(word).cast::<u64>()) };
+            if now != was {
+                // SAFETY: as above, and this is the shadow's own range.
+                unsafe { std::ptr::write_unaligned(shadow.as_mut_ptr().add(word).cast::<u64>(), now) };
+                let entry = ((base + word) as u64 / step) as u32;
+                if last != Some(entry) {
+                    entries.push(entry);
+                    last = Some(entry);
+                }
+            }
+            word += 8;
+        }
+        at = end;
+    }
+    entries
+}
+
+/// The bytes a chunk of [`changes`] covers.
+const CHUNK: usize = 64;
+
 /// Merged runs of `pages` (ascending, no repeats) as `(first, past the last)`:
 /// one `VirtualProtect` an arm or a disarm.
 ///
@@ -364,6 +416,80 @@ mod tests {
         let none = spread(&[]);
         assert_eq!((none.pages, none.blocks, none.most), (0, 0, 0));
         assert_eq!(none.top_share(), 0.0);
+    }
+
+    #[test]
+    fn a_compare_names_the_entries_that_differ_and_updates_only_those_words() {
+        // Four entries of 32 bytes; the third entry's second word and the
+        // fourth entry's whole self changed.
+        let step = 32u64;
+        let mut shadow = vec![7u8; 4 * 32];
+        let bytes = {
+            let mut bytes = shadow.clone();
+            bytes[2 * 32 + 8] ^= 0xFF;
+            bytes[3 * 32..4 * 32].fill(9);
+            bytes
+        };
+        let mut was = shadow.clone();
+        let entries = changes(step, 0, &bytes, &mut was);
+        assert_eq!(entries, vec![2, 3]);
+        assert_eq!(was, bytes, "the shadow now holds what the memory held");
+        // Nothing changed: no entry, and the shadow is not touched.
+        let mut was = bytes.clone();
+        assert_eq!(changes(step, 0, &bytes, &mut was), Vec::<u32>::new());
+        assert_eq!(was, bytes);
+    }
+
+    #[test]
+    fn a_chunk_boundary_inside_an_entry_names_it_once() {
+        // 32-byte entries, 64-byte chunks: an entry never straddles a chunk.
+        // (Kept as a test of the rule rather than of arithmetic: a step of 40
+        // would straddle, and the entry must still be named once.)
+        let step = 40u64;
+        let mut shadow = vec![0u8; 200];
+        let bytes = {
+            let mut bytes = shadow.clone();
+            bytes[40] = 1; // entry 1, first byte
+            bytes[79] = 1; // entry 1, last byte (chunk 1 ends at 64, chunk 2 covers 64..)
+            bytes
+        };
+        let mut was = shadow.clone();
+        assert_eq!(changes(step, 0, &bytes, &mut was), vec![1], "one entry, named once");
+        assert_eq!(was, bytes);
+    }
+
+    #[test]
+    fn the_rule_agrees_with_a_byte_by_byte_reference() {
+        // A seeded pattern, not a random one: the same bytes every run, and the
+        // reference is written out in the open rather than shared with the code
+        // under test.
+        let step = 32u64;
+        let slots = 512u32;
+        let mut shadow: Vec<u8> = (0..slots as usize * 32).map(|i| (i % 251) as u8).collect();
+        let mut bytes = shadow.clone();
+        // Every seventh entry, its second word; every 97th, all of it.
+        for entry in (0..slots as usize).step_by(7) {
+            bytes[entry * 32 + 8] ^= 0x5A;
+        }
+        for entry in (0..slots as usize).step_by(97) {
+            bytes[entry * 32..entry * 32 + 32].fill(0xEE);
+        }
+        let reference: Vec<u32> = {
+            let before = shadow.clone();
+            let mut entries: Vec<u32> = (0..slots)
+                .filter(|entry| {
+                    let at = *entry as usize * 32;
+                    before[at..at + 32] != bytes[at..at + 32]
+                })
+                .collect();
+            entries.sort_unstable();
+            entries.dedup();
+            entries
+        };
+        let mut was = shadow.clone();
+        let entries = changes(step, 0, &bytes, &mut was);
+        assert_eq!(entries, reference, "the compare names exactly the entries a byte-by-byte pass does");
+        assert_eq!(was, bytes);
     }
 
     #[test]
