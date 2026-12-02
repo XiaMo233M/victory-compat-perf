@@ -278,6 +278,340 @@ fn named(code: u32) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Decision B's gate: is the title's descriptor heap visible to the kernel's
+// write watch?
+//
+// B takes "which heap slots changed" from A's page-level write watch. The heap
+// is the title's own memory: `descriptor::create_heap` (`descriptor.rs:1566`)
+// uses the address the title places it at, and the title gets its memory from
+// `XMemVirtualAlloc`. That call reserves 64 KiB-page pools as **placeholders**
+// (`crates/victory-hle/src/modules/xmem.rs`: `MEM_RESERVE_PLACEHOLDER`, and
+// `MEM_WRITE_WATCH` is deliberately not set on a placeholder — "placeholders
+// cannot be watched"), whose physical pages are sections mapped in later.
+// `GetWriteWatch` answers for a private reservation made with the watch and
+// refuses a view of a section. So the question is not answered by reading the
+// code: it is answered by the kernel about the heap address the game actually
+// placed, which is what this probe asks.
+//
+// It takes the biggest view heap the layer registered (`descriptor::lent_heap`),
+// its bytes from `VirtualQuery`, and asks `GetWriteWatch` with flags 0 — the
+// layer's own asks keep their bits — once over the whole heap and once over the
+// first page of every region. Then it asks the whole heap again each frame and
+// prints what came back. `VICTORY2_DESC_WATCH=1`, off unless given.
+// ---------------------------------------------------------------------------
+
+/// `VICTORY2_DESC_WATCH=1`: probe the title's descriptor heap with the kernel's
+/// write watch and say what it answers (off unless given).
+const DESC_SWITCH: &str = "VICTORY2_DESC_WATCH";
+
+fn desc_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(DESC_SWITCH).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// One run of the heap's bytes, as `VirtualQuery` reports it, merged with the
+/// run before it when nothing about them differs.
+struct Region {
+    base: usize,
+    len: usize,
+    state: u32,
+    kind: u32,
+    protect: u32,
+    /// The allocation it is part of.
+    alloc: usize,
+}
+
+/// The heap decision B's page watch would have to see, and what the kernel has
+/// said about it.
+struct Desc {
+    /// The title heap, as `descriptor.rs` knows it (its `Heap` object).
+    heap: usize,
+    start: usize,
+    end: usize,
+    step: u64,
+    slots: u64,
+    regions: Vec<Region>,
+    /// The one ask over the whole heap: the pages it named, or the code it
+    /// refused with.
+    whole: Result<usize, u32>,
+    /// The first page of each region (at most 32 regions): pages, or a code.
+    firsts: Vec<(usize, Result<usize, u32>)>,
+    /// The heap's 64 KiB blocks the layer's guards hold (the path its own
+    /// `Tracked` rides for view memory), of all blocks.
+    guarded: usize,
+    blocks: usize,
+    /// Since the last frame line.
+    asked: u64,
+    refused: u64,
+    pages: u64,
+}
+
+/// Since the run began: the probe's asks, the kernel's refusals, and the pages it named.
+static DESC_TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The probe's state: `None` until a shader-visible heap exists.
+static DESC: Mutex<Option<Desc>> = Mutex::new(None);
+
+/// The kernel's ask over `[base, base + len)`, flags 0: the pages it names, or
+/// the code it refused with. Nothing is cleared, so the layer's own ask of the
+/// same range still gets its pages.
+fn desc_ask(base: usize, len: usize) -> Result<usize, u32> {
+    let buffer = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    // SAFETY: `base` is a live address of title memory and `len` bytes of it are
+    // asked about; a range no watched reservation covers is answered with a
+    // code by the kernel, not read.
+    let mut watch = unsafe { Watch::of_with(base as *mut u8, len.max(1), buffer) };
+    let answered = watch.peek_result();
+    SCRATCH.with(|s| *s.borrow_mut() = watch.into_buffer());
+    answered.map(|pages| pages.len())
+}
+
+/// The heap's bytes as `VirtualQuery` sees them.
+fn desc_regions(start: usize, end: usize) -> Vec<Region> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut regions: Vec<Region> = Vec::new();
+    let mut at = start;
+    while at < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) } == 0 {
+            break;
+        }
+        let base = info.BaseAddress as usize;
+        let size = info.RegionSize;
+        let (from, to) = (base.max(start), base.saturating_add(size).min(end));
+        if to > from {
+            let region = Region {
+                base: from,
+                len: to - from,
+                state: info.State,
+                kind: info.Type,
+                protect: info.Protect,
+                alloc: info.AllocationBase as usize,
+            };
+            match regions.last_mut() {
+                Some(last)
+                    if last.state == region.state
+                        && last.kind == region.kind
+                        && last.protect == region.protect
+                        && last.alloc == region.alloc
+                        && last.base + last.len == region.base =>
+                {
+                    last.len += region.len;
+                }
+                _ => regions.push(region),
+            }
+        }
+        let next = base.saturating_add(size);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    regions
+}
+
+/// The heap the layer registered, its bytes, and the kernel's one-time answer
+/// about each part of them; `None` before a shader-visible heap exists.
+fn desc_discover() -> Option<Desc> {
+    let heap = crate::descriptor::lent_heap()?;
+    let start = crate::descriptor::with_heap(heap, |heap| heap.start)?;
+    let step = crate::descriptor::with_heap(heap, |heap| heap.handle(1).map(|second| second - heap.start))??;
+    if step == 0 {
+        return None;
+    }
+    // The heap's last index: `Heap::index` answers for an address inside it.
+    let (mut lo, mut hi) = (0u64, u64::from(u32::MAX));
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let inside = crate::descriptor::with_heap(heap, |heap| heap.index(start + mid * step).is_some()).unwrap_or(false);
+        if inside {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let slots = lo + 1;
+    let (start, end) = (start as usize, (start + slots * step) as usize);
+    let regions = desc_regions(start, end);
+    let whole = desc_ask(start, end - start);
+    let mut firsts = Vec::new();
+    for region in regions.iter().take(32) {
+        firsts.push((region.base, desc_ask(region.base, region.len.min(KERNEL_PAGE))));
+    }
+    let blocks = (end - start).div_ceil(PAGE);
+    let guarded = (0..blocks)
+        .filter(|&b| {
+            let at = start + b * PAGE;
+            crate::watch::guarded(at, (at + PAGE).min(end))
+        })
+        .count();
+    Some(Desc {
+        heap,
+        start,
+        end,
+        step,
+        slots,
+        regions,
+        whole,
+        firsts,
+        guarded,
+        blocks,
+        asked: 0,
+        refused: 0,
+        pages: 0,
+    })
+}
+
+/// The state a `VirtualQuery` region is in, named.
+fn desc_state(state: u32) -> &'static str {
+    match state {
+        0x1000 => "MEM_COMMIT",
+        0x2000 => "MEM_RESERVE",
+        0x10000 => "MEM_FREE",
+        _ => "another state",
+    }
+}
+
+/// The kind of memory a `VirtualQuery` region is, named: what tells a private
+/// reservation (the watch's own memory) from a view of a section (refused).
+fn desc_kind(kind: u32) -> &'static str {
+    match kind {
+        0x20000 => "MEM_PRIVATE",
+        0x40000 => "MEM_MAPPED",
+        0x1000000 => "MEM_IMAGE",
+        _ => "no type",
+    }
+}
+
+/// The regions as one text: how many, their bytes by state and kind, and the
+/// first few in full.
+fn desc_regions_text(regions: &[Region]) -> String {
+    if regions.is_empty() {
+        return "no region".to_owned();
+    }
+    let mut by_kind: Vec<(u32, u32, usize, usize)> = Vec::new();
+    for r in regions {
+        match by_kind.iter_mut().find(|(state, kind, _, _)| *state == r.state && *kind == r.kind) {
+            Some((_, _, count, bytes)) => {
+                *count += 1;
+                *bytes += r.len;
+            }
+            None => by_kind.push((r.state, r.kind, 1, r.len)),
+        }
+    }
+    let kinds: Vec<String> = by_kind
+        .iter()
+        .map(|&(state, kind, count, bytes)| {
+            format!("{} {} {:.1} MiB in {count} regions", desc_kind(kind), desc_state(state), bytes as f64 / 1048576.0)
+        })
+        .collect();
+    let first: Vec<String> = regions
+        .iter()
+        .take(6)
+        .map(|r| format!("{:#x}+{:#x} {} {} protect {:#x}", r.base, r.len, desc_state(r.state), desc_kind(r.kind), r.protect))
+        .collect();
+    format!("{} regions: {}; first: {}", regions.len(), kinds.join(", "), first.join("; "))
+}
+
+/// [`line`]'s decision-B line: the heap, what `VirtualQuery` says it is, and
+/// what `GetWriteWatch` answers for it — the first frame in full, then the
+/// per-frame count. Printed only with `VICTORY2_DESC_WATCH=1`.
+fn desc_line() {
+    if !desc_on() {
+        return;
+    }
+    static NO_HEAP: AtomicU64 = AtomicU64::new(0);
+    let mut slot = DESC.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(desc) = slot.as_mut()
+        && !crate::descriptor::with_heap(desc.heap, |heap| heap.start as usize == desc.start).unwrap_or(false)
+    {
+        *slot = None;
+    }
+    if slot.is_none() {
+        *slot = desc_discover();
+    }
+    let Some(desc) = slot.as_mut() else {
+        let n = NO_HEAP.fetch_add(1, Ordering::Relaxed);
+        if n % 60 == 0 {
+            tracing::info!(
+                "decision B's gate ({} = 1): no shader-visible descriptor heap yet (no descriptor heap the layer would mirror has been \
+                 drawn through), {n} frame lines waited",
+                DESC_SWITCH
+            );
+        }
+        return;
+    };
+    let began = Instant::now();
+    let answered = desc_ask(desc.start, desc.end - desc.start);
+    let ns = ns_since(began);
+    desc.asked += 1;
+    DESC_TOTAL[0].fetch_add(1, Ordering::Relaxed);
+    let code = match &answered {
+        Ok(pages) => {
+            desc.pages += *pages as u64;
+            DESC_TOTAL[2].fetch_add(*pages as u64, Ordering::Relaxed);
+            0
+        }
+        Err(code) => {
+            desc.refused += 1;
+            DESC_TOTAL[1].fetch_add(1, Ordering::Relaxed);
+            *code
+        }
+    };
+    let mi = |bytes: usize| bytes as f64 / 1048576.0;
+    if desc.asked == 1 {
+        let answers: Vec<String> = desc
+            .firsts
+            .iter()
+            .map(|&(base, answer)| match answer {
+                Ok(pages) => format!("{base:#x}: {pages} pages"),
+                Err(code) => format!("{base:#x}: {code} {}", named(code)),
+            })
+            .collect();
+        tracing::info!(
+            "decision B's gate ({} = 1): the title's descriptor heap {:#x}..{:#x} — {} slots of {} B = {:.1} MiB, reserved from \
+             {:#x}; VirtualQuery: {}; one GetWriteWatch over the whole heap: {}; its first page in each of the {} regions asked: {}; \
+             the layer's own guards hold {} of its {} 64 KiB blocks",
+            DESC_SWITCH,
+            desc.start,
+            desc.end,
+            desc.slots,
+            desc.step,
+            mi(desc.end - desc.start),
+            desc.regions.first().map_or(0, |r| r.alloc),
+            desc_regions_text(&desc.regions),
+            match desc.whole {
+                Ok(pages) => format!("{pages} pages of 4 KiB named"),
+                Err(code) => format!("refused with {code} ({})", named(code)),
+            },
+            desc.firsts.len(),
+            if answers.is_empty() { "none".to_owned() } else { answers.join(", ") },
+            desc.guarded,
+            desc.blocks,
+        );
+    }
+    tracing::info!(
+        "the descriptor heap's page watch at this frame line ({} = 1): {} ask over {} MiB, {} refused ({} {}), {} pages of 4 KiB named \
+         by the kernel = {:.1} MiB; since the run began {} asks, {} refused, {} pages named; {:.2} µs an ask; the layer's own line on \
+         the descriptor pages is beside this",
+        DESC_SWITCH,
+        desc.asked,
+        mi(desc.end - desc.start),
+        desc.refused,
+        code,
+        named(code),
+        desc.pages,
+        desc.pages as f64 * KERNEL_PAGE as f64 / 1048576.0,
+        DESC_TOTAL[0].load(Ordering::Relaxed),
+        DESC_TOTAL[1].load(Ordering::Relaxed),
+        DESC_TOTAL[2].load(Ordering::Relaxed),
+        ns as f64 / 1e3,
+    );
+}
+
 fn ns_since(began: Instant) -> u64 {
     began.elapsed().as_nanos() as u64
 }
@@ -874,6 +1208,11 @@ pub(crate) fn compare(peeked: Peek, found: &[usize]) {
 /// was asked this frame, so that the line does not open with zeros). Takes
 /// the counters, as the other frame lines do.
 pub(crate) fn line(frames: f64) -> Option<String> {
+    // Decision B's gate, if it was asked for: its own line, and none of S1's
+    // counters are touched by it.
+    if desc_on() {
+        desc_line();
+    }
     if !on() {
         return None;
     }
@@ -1062,6 +1401,26 @@ pub(crate) fn line(frames: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decision-B probe reads a watched reservation the way it reads the
+    /// title's heap: `VirtualQuery` says private and committed, and the same
+    /// `GetWriteWatch` the gate uses answers. A range without the watch is
+    /// refused, which is the code the gate reports for view memory.
+    #[test]
+    fn the_gate_reads_private_memory_as_private_and_watchable() {
+        let mut watched = Watch::allocate(4 * PAGE).expect("a watched reservation");
+        let base = watched.base() as usize;
+        let regions = desc_regions(base, base + 4 * PAGE);
+        assert!(!regions.is_empty(), "VirtualQuery answers for the reservation");
+        assert!(
+            regions.iter().all(|r| r.state == 0x1000 && r.kind == 0x20000),
+            "a VirtualAlloc reservation is MEM_COMMIT and MEM_PRIVATE"
+        );
+        watched.bytes_mut()[KERNEL_PAGE] = 3;
+        assert_eq!(desc_ask(base, 4 * PAGE), Ok(1), "the page the test wrote");
+        let plain = vec![0u8; 4 * PAGE];
+        assert!(desc_ask(plain.as_ptr() as usize, 4 * PAGE).is_err(), "a range without MEM_WRITE_WATCH is refused");
+    }
 
     /// A range S1 allocated with the watch answers a peek with the page the
     /// test wrote, at the address the layer's ask would name it at, and the

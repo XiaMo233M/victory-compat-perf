@@ -84,6 +84,38 @@ heap by writing addresses we placed, and the watch reports the pages those write
 One mechanism for both, which is what this section claimed. For the same reason the planner
 carries a record of what our copy holds (`Written`): ours cannot be read back either.
 
+**Measured on the machine: the title's heap cannot be write-watched.** The gate was asked of
+the kernel, not argued from the code (`VICTORY2_DESC_WATCH=1`, `crates/victory-gpu/src/s1watch.rs`;
+`E:\vt\t71-d.err`, a 250 s run whose heavy world is the last 180 s, 1,413–5,916 draws a frame).
+The title places its view heap at an address of its own: 1,245,184 slots of 32 bytes =
+**38.0 MiB**, and `VirtualQuery` reports it as **3 regions, every byte `MEM_MAPPED` /
+`MEM_COMMIT` / `PAGE_READONLY`** — views of a section, not a private reservation.
+`GetWriteWatch` refused the whole heap and the first page of each region with **87
+`ERROR_INVALID_PARAMETER`**, 231 times in 231 frame lines, **0 pages named over the run** (a
+refused ask still costs 12 µs at this size). The reason is in the allocator: `XMemVirtualAlloc`
+reserves the title's 64 KiB page pools as placeholders and never sets `MEM_WRITE_WATCH` on one
+(`crates/victory-hle/src/modules/xmem.rs`, "placeholders cannot be watched") — the same shape
+S1's own probe refused. **So B's dirty set cannot come from the kernel's page bitmap.** What
+does feed the heap today is the first layer's guards path: its line reports 210 changed heap
+pages a frame (64 KiB each, 74% of them guarded at the moment they are read), the layer's
+guards hold all 608 of the heap's blocks, and 245k slots a frame are looked at on those pages
+while 9.3k records are new.
+
+What this changes for B, and what it does not:
+
+- The dirty source is a **guard over the title's heap** — a page made read-only, the first
+  write to it faulting into our handler — as the first layer keeps one today, or a whole-table
+  copy a frame. It is not the kernel bitmap, and "the same mechanism A uses" is true only for
+  A's memory path that is also guarded; for this heap A's kernel ask is refused too.
+- The entries stay the planner's unit: 245k slots looked at against 9.3k records actually new
+  is the case for copying changed entries rather than the pages they lie in.
+- Three writes a guard cannot see, and what each needs: a **DMA into the heap** (a file read or
+  a copy on the card) raises no CPU fault and needs the runtime to tell us it happened
+  (`title_memory_written`) or a whole-table copy; a write through **a view the guards do not
+  cover** needs the alias machinery the first layer keeps (`views_mapped`, `cover`); and a
+  heap the driver itself fills — none here, the title's heap is plain CPU memory — would be
+  invisible to both sources, which is why a heap of our own must never be B's source.
+
 **A heap the card reads is one heap a frame in flight.** An entry the card may still be
 reading from an older frame cannot be rewritten under it. The identity mapping survives the
 copy by adding a flight's worth of slots — `base(shape, flight) = flight × slots` — so a
