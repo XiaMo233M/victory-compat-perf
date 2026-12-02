@@ -40,6 +40,12 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod host;
+/// Where a draw's descriptor work goes (`VICTORY_DESC_WORK=1`, diagnostics
+/// builds: `docs/victory2/state.md`). A path module, because `host.rs` has 4 KB
+/// of its size policy left and no room for one line.
+#[cfg(all(windows, feature = "diagnostics"))]
+#[path = "host/descwork.rs"]
+mod descwork;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]

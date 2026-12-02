@@ -3871,14 +3871,27 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
+        #[cfg(feature = "diagnostics")]
+        let mirrored_at = crate::descwork::mark();
+        let shown = host.mirror(index, handle, true);
+        #[cfg(feature = "diagnostics")]
+        crate::descwork::took(mirrored_at, crate::descwork::DIRECT_MIRROR);
+        if let Some(view) = shown {
+            #[cfg(feature = "diagnostics")]
+            let read_at = crate::descwork::mark();
             readable(list, u.kind, &view);
+            #[cfg(feature = "diagnostics")]
+            crate::descwork::took(read_at, crate::descwork::DIRECT_READ);
+            #[cfg(feature = "diagnostics")]
+            let slot_at = crate::descwork::mark();
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
             }
+            #[cfg(feature = "diagnostics")]
+            crate::descwork::took(slot_at, crate::descwork::DIRECT_SLOT);
         }
     }
 
@@ -3899,6 +3912,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        #[cfg(feature = "diagnostics")]
+        let mut work = crate::descwork::Work::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -3915,14 +3930,24 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            work.lap(crate::descwork::PLAN);
+            work.groups += plan.groups.len() as u64;
+            work.direct += plan.direct.len() as u64;
+        }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        work.lap(crate::descwork::DIRECT);
         let mut made = Few::default();
         for group in &plan.groups {
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::LOOP);
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
                 continue;
@@ -3940,6 +3965,8 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::CHECK);
             let mut selected: Vec<u32> = group
                 .indexed
                 .iter()
@@ -3966,6 +3993,8 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::SELECT);
             // The table and what its entries hold (record words).
             let key = {
                 let mut h = RecordHash::default();
@@ -3978,9 +4007,15 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             table_hash_work::note(key.2, n as u64, list.epoch());
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::KEY);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    work.hits += 1;
+                }
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -3993,6 +4028,8 @@ impl State {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
+                    #[cfg(feature = "diagnostics")]
+                    work.lap(crate::descwork::HIT);
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
@@ -4033,6 +4070,8 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                #[cfg(feature = "diagnostics")]
+                work.lap(crate::descwork::HIT);
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
@@ -4042,10 +4081,15 @@ impl State {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
+                #[cfg(feature = "diagnostics")]
+                work.lap(crate::descwork::BOOK);
                 continue;
             };
             #[cfg(feature = "diagnostics")]
-            alloc_work::add(alloc_work::FRESH, std::mem::size_of_val(&key) + std::mem::size_of::<FreshTable>());
+            {
+                work.fresh += 1;
+                alloc_work::add(alloc_work::FRESH, std::mem::size_of_val(&key) + std::mem::size_of::<FreshTable>());
+            }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             // (A table this thread mirrored before, its records unchanged: its whole range is
             // copied from the mirror and none of the per-entry work below runs
@@ -4075,16 +4119,29 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            #[cfg(feature = "diagnostics")]
+            {
+                work.lap(crate::descwork::BOOK);
+                work.entries += u64::from(n);
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
+                #[cfg(feature = "diagnostics")]
+                let made_at = crate::descwork::mark();
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index, mirrored.is_none())
                 {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::descwork::took(made_at, crate::descwork::ENTRY_MK);
+                        work.listed += 1;
+                        work.copies += u64::from(mirrored.is_none());
+                    }
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4099,7 +4156,11 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
+                            #[cfg(feature = "diagnostics")]
+                            let read_at = crate::descwork::mark();
                             readable(list, kind, &view);
+                            #[cfg(feature = "diagnostics")]
+                            crate::descwork::took(read_at, crate::descwork::ENTRY_READ);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -4114,7 +4175,11 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
+                            #[cfg(feature = "diagnostics")]
+                            let mirrored_at = crate::descwork::mark();
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            #[cfg(feature = "diagnostics")]
+                            crate::descwork::took(mirrored_at, crate::descwork::ENTRY_MIRROR);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -4123,23 +4188,44 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
+                #[cfg(feature = "diagnostics")]
+                let view_at = crate::descwork::mark();
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                crate::descwork::took(view_at, crate::descwork::ENTRY_VIEW);
+                                work.made += 1;
+                            }
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::descwork::took(view_at, crate::descwork::ENTRY_VIEW);
+                            work.made += 1;
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::descwork::took(view_at, crate::descwork::ENTRY_VIEW);
+                            work.made += 1;
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
+                            #[cfg(feature = "diagnostics")]
+                            let read_at = crate::descwork::mark();
                             readable(list, kind, &view);
+                            #[cfg(feature = "diagnostics")]
+                            crate::descwork::took(read_at, crate::descwork::ENTRY_READ);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -4151,24 +4237,39 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
+                                #[cfg(feature = "diagnostics")]
+                                let mirrored_at = crate::descwork::mark();
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                #[cfg(feature = "diagnostics")]
+                                crate::descwork::took(mirrored_at, crate::descwork::ENTRY_MIRROR);
                             }
                         }
                     }
                     None => {
                         host.make_null(index);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::descwork::took(view_at, crate::descwork::ENTRY_VIEW);
+                            work.made += 1;
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::ENTRY);
             // (Kept whole for the next table with the same records.)
             if mirrored.is_none() {
                 crate::descriptor::host::table_mirror_keep(key.2, n, host, first);
             }
             made.push((slot, first * 32));
+            #[cfg(feature = "diagnostics")]
+            work.lap(crate::descwork::TAIL);
         }
+        #[cfg(feature = "diagnostics")]
+        work.done(DRAWN.load(Ordering::Relaxed));
         made
     }
 

@@ -2948,6 +2948,8 @@ impl HostHeap {
             }
             let made = &views.made[&words];
             if write {
+                #[cfg(feature = "diagnostics")]
+                let copied_at = crate::descwork::mark();
                 self.copy_from(index, views.slot(made.at));
                 if made.twin && twins {
                     self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -2955,6 +2957,8 @@ impl HostHeap {
                 } else {
                     self.clear_twin(index);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::descwork::took(copied_at, crate::descwork::ENTRY_COPY);
                 self.write_slot(index, made.stride_word, slot_address(&made.view));
                 self.keep(index, made.kept.clone());
             }

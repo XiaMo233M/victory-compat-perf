@@ -159,7 +159,7 @@ had the same name over the same arithmetic and was renamed too; the other `ms_fr
 |---|---|
 | the first layer's preparing | 40 to 60 ms a frame |
 | of that, the host-copy refresh | 22 ms: 7.4 GB *checked*, 86 to 100 MB *changed* |
-| of that, descriptor mirroring | 12 to 13 ms: about 200 entries a draw at 25 ns |
+| of that, descriptor mirroring | 12 to 13 ms: about 200 entries a draw at 25 ns (split on the machine 2026-12-02 — the copy is not in it: §"The first layer's descriptor work, split") |
 | the whole working set on the card | 24 GB (15.9 dedicated + 7.8 shared) |
 | of which the title's own textures | about 11 GB |
 | of which the layer's own allocations and heaps | about 4.4 GB |
@@ -177,6 +177,141 @@ had the same name over the same arithmetic and was renamed too; the other `ms_fr
 The working set exceeding 16 GB is **duplication**, not assets that do not fit: the title's
 11 GB alone would fit. That is why decision A is "video memory first", and why the thing to
 build is not a smaller copy but a cheaper answer to *which bytes changed*.
+
+## The first layer's descriptor work, split
+
+The row above, "descriptor mirroring, 12 to 13 ms", has never been measured: it is a
+remembered figure with a remembered explanation ("about 200 entries a draw, about 25 ns
+each"). `14cdd6d` then measured what a descriptor copy costs — 2.5 ns an entry and 5.8 ns a
+call into a shader-visible heap — and 2,800 draws of one `Simple(200)` came to 1.65 ms,
+which leaves most of 12 to 13 ms unexplained. `docs/victory2/design.md` names the one
+experiment that settles it: *time the first layer's table construction against its
+`CopyDescriptors`*. This is that experiment.
+
+`VICTORY_DESC_WORK=1` (**diagnostics builds only, off by default**) times `State::tables`,
+the old layer's per-binding descriptor work, block by block
+(`crates/victory-gpu/src/host/descwork.rs`). Off, no clock is read at all; on, one line every
+8,192 calls carries every block's microseconds a call, its share, its microseconds a call's
+entries, the counts, and the price of a copy measured in the same process.
+
+One run: `E:\vt-cfd\diag\victory.exe` (sha256 `41442b31…`), 240 s, heavy scene,
+`VICTORY_KEYS=22:Enter,34:Enter,46:Enter,62:Enter,82:Enter`, the settings of the t67 run
+(`VICTORY_RELAY=2`, `VICTORY_CARD_STEPS=2`, `VICTORY_LOG=info`, …), log
+`E:\vt\t72\c-240.err`. The heavy scene begins at 200 s: **3,122 draws a frame, 2.62 table
+calls a draw, 250 to 340 ms a frame (4 fps)**. 113 windows of 8,192 calls each, medians,
+from 200 s into the run to its end (log `01:41:48` to `01:42:29`, UTC). A window is one
+frame at that rate, so a frame figure from it is one frame's; µs a call and µs a draw are
+what to compare.
+
+### Measured
+
+| block | µs a call | share of the call | µs a draw |
+|---|---|---|---|
+| the snapshot decisions | 0.10 | 0.005 | 0.28 |
+| the direct entries (a table the draw needs no copy of) | 4.68 | 0.236 | 12.45 |
+| └ the title's slot mirrored (`HostHeap::mirror`) | 1.54 | 0.077 | 4.10 |
+| └ the reads declared (`readable`) | 1.63 | 0.087 | 4.33 |
+| └ the slot marked as read | 0.13 | 0.006 | 0.34 |
+| └ (the rest of an entry) | 1.10 | 0.055 | 2.93 |
+| a group's checks, the selected indices | 0.06 / 0.12 | 0.009 | 0.47 |
+| the record key (the title's 32 bytes a descriptor, hashed) | 1.09 | 0.053 | 2.90 |
+| a table this list built before | 0.90 | 0.044 | 2.39 |
+| a table built afresh (dynamic slots, the map, the lists) | 0.40 | 0.020 | 1.07 |
+| **the per-entry loop** | **11.40** | **0.566** | **30.32** |
+| └ the record read and `make_listed` | 5.58 | 0.289 | 14.84 |
+| &nbsp;&nbsp;&nbsp; └ **the driver's copy itself** | **0.36** | **0.018** | **0.96** |
+| └ the reads declared (`readable`) | 1.99 | 0.097 | 5.29 |
+| └ the descriptor made afresh (`Create*View`) | 0.69 | 0.038 | 1.84 |
+| └ the title's slot mirrored (`mirror_after`) | 0.25 | 0.011 | 0.67 |
+| └ (the rest of an entry) | 1.20 | 0.059 | 3.18 |
+| the tail, and the call's own frames | 0.03 / 0.96 | 0.048 | 2.64 |
+| **the whole call** | **20.41** | 1.000 | **54.26** |
+
+Counts: 6.30 fresh-table entries a call (49,594 a frame), 11.34 direct entries a call
+(92,900 a frame), 38,428 `CopyDescriptorsSimple(1)` a frame (78 % of the entries are listed,
+the rest make a view), 11,102 `Create*View` a frame.
+
+An entry of the per-entry loop, then, costs **1,811 ns** of which:
+
+- **58 ns the driver's copy** (measured in place: the block reads 77.5 ns a call, less the
+  40.6 ns of the clock pair that encloses it);
+- 825 ns the record read, the list's own map, the slot written and the resource kept;
+- 316 ns the reads the entry declares (`readable`);
+- 110 ns a view made afresh; 40 ns the title's slot mirrored; 190 ns the epoch checks, the
+  tabled marks and the list's note — and 272 ns the entries whose record is not the list's
+  (their `record_at` found nothing) with the loop's own frames.
+
+A direct entry costs **413 ns**: 136 ns mirroring the title's slot, 144 ns the reads it
+declares, 11 ns marking it, 97 ns the rest.
+
+**The copy, three ways.** In place, where the frame pays it, one `Simple(1)` is **37 ns**;
+the same call into a heap no submission has bound is **19.8 ns**; `14cdd6d`'s idle-card
+figure is 8.3 ns (2.5 an entry + 5.8 a call). So 38,428 copies a frame are **1.42 ms**
+(place), 0.76 ms (fresh heap) or 0.32 ms (idle card): **0.9 %, 0.5 % or 0.2 % of the 167 ms
+the item is** (summed over the recording threads, in a 250 to 340 ms frame). A CPU-only heap
+takes the same copy at **0.14 ns** a call, which is `design.md`'s 0.4 ns an entry seen again:
+the driver keeps it in CPU memory.
+
+**The three buckets the question asked for** (µs a call, share): the table, its entries and
+their views *made* — 3.96, 0.194; the driver's `CopyDescriptors` — 0.36, 0.018; the
+bookkeeping around it (the listed table's own record, the slot written, the resource kept,
+the tabled marks, the epoch checks) — 8.68, 0.425. Beside the three, 3.62 µs (0.177) is the
+`readable` calls, which refresh what the views name and are the refresh stage's work seen
+from the draw, and 3.79 µs (0.186) is the call's own frames and the entries no block names —
+of which 1.43 µs a call is the probes themselves (`desc_probe_ns_pair` 40.6 ns, 35.2 pairs a
+call): **the probes cost 11.7 ms of the 167 ms a frame, and every block above is inflated by
+its share of that.**
+
+### Inferred
+
+- **The 12 to 13 ms was never a copy, and neither is today's figure.** The copy is 0.2 to
+  0.9 % of what the draw spends on its descriptors, whichever price is used for it. Written
+  as one entry against another, a descriptor copy is 58 ns beside 1,753 ns of our own work —
+  **30 to 1**. Decision B's premise holds: what it removes is the per-draw rebuild, and the
+  heap's dirtiness is the right bound, because the copy it does keep is not what costs.
+- **The doc's "25 ns an entry" is not this code.** No block here is 25 ns an entry: the
+  cheapest is the copy at 58 ns, and the entry as a whole is 1,811 ns. Either the November
+  figure was a back-computation (12.5 ms ÷ 2,800 draws ÷ 200 entries) or it was measured on
+  a path that no longer exists. The per-entry split above is what the entry costs now.
+- **The in-place copy is 4 times the fresh-heap copy and 9 times the idle-card one.** The
+  layer copies into a heap that is bound to a live submission, and this driver charges for
+  touching it; `docs/victory2/bench-shapes.md` already recorded the same effect for a
+  repeated write to a shader-visible range (12.5 ns a call at 8 repeats, 67 ns at 4,096).
+  This is why `14cdd6d`'s 8.3 ns cannot be used as the in-game price of a copy, and it is
+  the one place where the old number and today's can be reconciled without contradiction.
+- **"Remove the rebuild" is not available inside the old layer, and the measurement says
+  why.** The walk over n entries is the mechanism that makes the next draw's bindings
+  trustworthy (`readable` declares what the views hold, and `make_listed`'s `once`/`ready`
+  state decides whether the next reader may skip it). The two attempts the layer already
+  made went the same way: `VICTORY_TABLE_MIRROR` skipped the entries and came out 13.3 %
+  worse with an identical picture, and caching the construction across lists corrupted it.
+  What is left after those is exactly the 825 + 316 ns an entry above, which is bookkeeping,
+  not construction. A cheaper walk would need to know the entries the draw reads, which is
+  the one thing the old layer cannot assume ("a shader may index past the entries its
+  used-resource list names"). Decision B does not walk anything per draw: one heap, the
+  title's own writes, and the write watch as the dirty source.
+- **The direct path is not a second copy of the same work, and its share is 23 %.** It
+  mirrors the title's slot for each used resource and declares the reads; that is the work
+  `design.md`'s "only the entries that changed" replaces.
+
+### Still to be verified
+
+- **Why 167 ms a frame here and 12 to 13 ms there.** This scene draws 3,122 times a frame,
+  the November one 2,800; the cost a draw differs 12 times. A single scene at about 2,800
+  draws, measured the same way, would say whether the difference is the scene (draws,
+  textures, bindless tables) or the build. Until then the per-frame figure above is **not**
+  comparable to the row it corrects; the per-entry and per-draw figures are.
+- **Where the 825 ns an entry goes.** The block is `record_at` + the list's map +
+  `copy_from` (58 ns) + `write_slot` + `keep`. `keep` takes a lock a slot and lets go of what
+  the slot held; the recording threads contend for it. Splitting that block needs one more
+  hook inside `make_listed`, and it is the obvious next measurement — it is 26 % of the
+  item on its own.
+- **Whether the scene is representative.** The machine carried the agent runtime and two
+  browser processes during the run (load 37 % of 28 logical processors), and the game ran at
+  4 fps where the November build ran at 12 to 16 in a scene of the same size. The probes
+  account for 7 %; the rest is unexplained and would need a second run on an idle machine.
+- **Not tested here:** the sampler heap, and `VICTORY_TABLE_MIRROR=1`'s bulk path (off, and
+  the block that would show it is `tail`).
 
 ## What S0 proved about the title
 
