@@ -2960,7 +2960,12 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 crate::descwork::took(copied_at, crate::descwork::ENTRY_COPY);
                 self.write_slot(index, made.stride_word, slot_address(&made.view));
+                // (The per-slot lock, timed on its own: t72's open question. Off, no clock.)
+                #[cfg(feature = "diagnostics")]
+                let kept_at = crate::descwork::mark();
                 self.keep(index, made.kept.clone());
+                #[cfg(feature = "diagnostics")]
+                crate::descwork::took(kept_at, crate::descwork::ENTRY_KEEP);
             }
             Some(made.listed)
         })

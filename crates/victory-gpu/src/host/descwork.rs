@@ -80,8 +80,11 @@ pub(crate) const DIRECT_MIRROR: usize = 15;
 pub(crate) const DIRECT_READ: usize = 16;
 /// Inside [`DIRECT`]: the slot marked as read by this draw.
 pub(crate) const DIRECT_SLOT: usize = 17;
+/// Inside [`ENTRY_MK`]: `HostHeap::keep`, the per-slot lock the recording threads contend for
+/// (and what it retires when the slot's resource changes). The one block t72 left open.
+pub(crate) const ENTRY_KEEP: usize = 18;
 /// The blocks there are: the call's own, then the nested ones.
-const BLOCKS: usize = 18;
+const BLOCKS: usize = 19;
 /// The call's own blocks: a share of the call is one of these, and the
 /// nested ones are inside [`ENTRY`] and [`DIRECT`].
 const OWN: [usize; 10] = [PLAN, DIRECT, LOOP, CHECK, SELECT, KEY, HIT, BOOK, ENTRY, TAIL];
@@ -92,6 +95,10 @@ static ALL_NS: AtomicU64 = AtomicU64::new(0);
 static PAIRS: AtomicU64 = AtomicU64::new(0);
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+/// The threads that called `State::tables` in this window, by name: a block's figure is a
+/// **sum over threads**, and the frame line's preparing is one thread's. Distinct, so a sum
+/// can be turned into a wall-clock figure and set beside the old record.
+static THREADS: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
 static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
 static WINDOW: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 /// The copy's price here, measured once.
@@ -214,6 +221,13 @@ impl Work {
         let Some(started) = self.started else { return };
         ALL_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         count(self.entries, self.copies, self.listed, self.made, self.groups, self.fresh, self.hits, self.direct);
+        // (Which threads do this work: every block below is a sum over all of them, and the
+        // frame line's preparing figure is the submitting thread's alone.)
+        {
+            let name = std::thread::current().name().map_or_else(|| "(unnamed)".to_string(), str::to_owned);
+            let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            threads.get_or_insert_with(Default::default).insert(name);
+        }
         let n = CALLS.fetch_add(1, Relaxed) + 1;
         if n == 1 {
             *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
@@ -236,6 +250,8 @@ fn report(drawn_now: u64) {
     let all = ALL_NS.swap(0, Relaxed);
     let ns: [u64; BLOCKS] = std::array::from_fn(|i| NS[i].swap(0, Relaxed));
     let counted: [u64; COUNTED] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
+    let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let thread_names = threads.iter().cloned().collect::<Vec<String>>().join("+");
     let ok = frames >= 1 && (0.05..=8.0).contains(&(calls as f64 / drawn as f64));
     let us = |x: u64| x as f64 / calls as f64 / 1e3;
     let ms = |x: u64| if ok { x as f64 / 1e6 / frames as f64 } else { 0.0 };
@@ -251,7 +267,7 @@ fn report(drawn_now: u64) {
     let ours = (all as f64 - copy_ns).max(0.0);
     let taken: u64 = OWN.iter().map(|&i| ns[i]).sum();
     let entry_sub = ns[ENTRY_READ] + ns[ENTRY_MIRROR] + ns[ENTRY_MK] + ns[ENTRY_VIEW];
-    let mk_other = ns[ENTRY_MK].saturating_sub(ns[ENTRY_COPY]);
+    let mk_other = ns[ENTRY_MK].saturating_sub(ns[ENTRY_COPY]).saturating_sub(ns[ENTRY_KEEP]);
     let direct_sub = ns[DIRECT_MIRROR] + ns[DIRECT_READ] + ns[DIRECT_SLOT];
     tracing::info!(
         desc_calls = calls,
@@ -291,6 +307,13 @@ fn report(drawn_now: u64) {
         desc_entry_mirror_share = share(ns[ENTRY_MIRROR]),
         desc_entry_mk_us = us(ns[ENTRY_MK]),
         desc_entry_mk_share = share(ns[ENTRY_MK]),
+        desc_entry_keep_us = us(ns[ENTRY_KEEP]),
+        desc_entry_keep_share = share(ns[ENTRY_KEEP]),
+        desc_keep_ns_entry = if entries > 0 { ns[ENTRY_KEEP] as f64 / entries as f64 } else { 0.0 },
+        desc_keep_ns_call = if calls > 0 { ns[ENTRY_KEEP] as f64 / calls as f64 } else { 0.0 },
+        desc_keep_ms_frame = ms(ns[ENTRY_KEEP]),
+        desc_threads = threads.len(),
+        desc_thread_names = thread_names.as_str(),
         desc_entry_copy_us = us(ns[ENTRY_COPY]),
         desc_entry_copy_share = share(ns[ENTRY_COPY]),
         desc_entry_mk_other_us = us(mk_other),
@@ -500,6 +523,7 @@ mod tests {
             DIRECT_MIRROR,
             DIRECT_READ,
             DIRECT_SLOT,
+            ENTRY_KEEP,
         ];
         for (i, at) in nested.iter().enumerate() {
             assert_eq!(*at, OWN.len() + i);

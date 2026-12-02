@@ -159,7 +159,8 @@ had the same name over the same arithmetic and was renamed too; the other `ms_fr
 |---|---|
 | the first layer's preparing | 40 to 60 ms a frame |
 | of that, the host-copy refresh | 22 ms: 7.4 GB *checked*, 86 to 100 MB *changed* |
-| of that, descriptor mirroring | 12 to 13 ms: about 200 entries a draw at 25 ns (split on the machine 2026-12-02 — the copy is not in it: §"The first layer's descriptor work, split") |
+| of that, descriptor mirroring | 12 to 13 ms: about 200 entries a draw at 25 ns — a remembered back-computation, never measured (§"The first layer's descriptor work, split") |
+| the same work, measured on a quiet machine | **6.66 µs a draw on each of 8 list threads = 17.16 ms a thread a frame**, 1.4× the remembered figure; the driver's copy is 0.5 % of it and `keep`, the per-slot lock, is 200 ns of the entry's 1,618 ns (§"t74") |
 | the whole working set on the card | 24 GB (15.9 dedicated + 7.8 shared) |
 | of which the title's own textures | about 11 GB |
 | of which the layer's own allocations and heaps | about 4.4 GB |
@@ -294,24 +295,79 @@ its share of that.**
   mirrors the title's slot for each used resource and declares the reads; that is the work
   `design.md`'s "only the entries that changed" replaces.
 
-### Still to be verified
+### t74: the same run on a quiet machine, the thread count, and the keep
 
-- **Why 167 ms a frame here and 12 to 13 ms there.** This scene draws 3,122 times a frame,
-  the November one 2,800; the cost a draw differs 12 times. A single scene at about 2,800
-  draws, measured the same way, would say whether the difference is the scene (draws,
-  textures, bindless tables) or the build. Until then the per-frame figure above is **not**
-  comparable to the row it corrects; the per-entry and per-draw figures are.
-- **Where the 825 ns an entry goes.** The block is `record_at` + the list's map +
-  `copy_from` (58 ns) + `write_slot` + `keep`. `keep` takes a lock a slot and lets go of what
-  the slot held; the recording threads contend for it. Splitting that block needs one more
-  hook inside `make_listed`, and it is the obvious next measurement — it is 26 % of the
-  item on its own.
-- **Whether the scene is representative.** The machine carried the agent runtime and two
-  browser processes during the run (load 37 % of 28 logical processors), and the game ran at
-  4 fps where the November build ran at 12 to 16 in a scene of the same size. The probes
-  account for 7 %; the rest is unexplained and would need a second run on an idle machine.
-- **Not tested here:** the sampler heap, and `VICTORY_TABLE_MIRROR=1`'s bulk path (off, and
-  the block that would show it is `tail`).
+Two of the three items above are now measured. The run: `E:\vt\t74\b-240.err`, diag binary
+sha256 `44E16DE4…` (t72's build plus the `keep` hook), 240 s, `VICTORY_KEYS=22:Enter,34:Enter,
+46:Enter,62:Enter,82:Enter`, the t72 settings (`VICTORY_DESC_WORK=1`, `VICTORY_RELAY=2`, …).
+845 windows of 8,192 calls, heavy scene from 52 s to the log's end at 165 s: 2,909 to 3,048
+draws a frame, **111.7 ms a frame (9 fps)** against t72's 250 to 340 ms (4 fps). **Load: 5.7
+to 22 % of 28 logical processors, median about 10 %** (PDH `\Processor(_Total)` every 5 s,
+with no `victory.exe` running, `E:\vt\t74\load-b.txt`) against the 37 % t72 recorded. The
+load that is there is the agent runtime and this GUI's webview, which cannot be shut down from
+inside the session; nothing else was running. One disclosure: another member's run on the same
+machine was killed by a device removal in a one-minute overlap with this one, and the numbers
+below are from the 240 s run that completed normally.
+
+**The same fields** (medians, µs a call; t72's column beside):
+
+| block | t74 | t72 |
+|---|---|---|
+| the snapshot decisions | 0.121 | 0.10 |
+| the direct entries | 4.532 | 4.68 |
+| a group's checks / the selected indices | 0.052 / 0.129 | 0.06 / 0.12 |
+| the record key | 1.186 | 1.09 |
+| a table this list built before | 0.745 | 0.90 |
+| a table built afresh | 0.428 | 0.40 |
+| **the per-entry loop** | **10.561** | **11.40** |
+| └ the record read and `make_listed` | 6.669 | 5.58 |
+| &nbsp;&nbsp;&nbsp; └ the driver's copy | 0.396 | 0.36 |
+| &nbsp;&nbsp;&nbsp; └ **`keep`** | **1.308** | not split |
+| └ the reads declared (`readable`) | 0.888 | 1.99 |
+| └ the descriptor made afresh | 0.744 | 0.69 |
+| the call's own frames and the tail | 0.990 / 0.030 | 0.96 / 0.03 |
+| **the whole call** | **19.504** | **20.41** |
+| µs a draw | **53.25** | 54.26 |
+| ms a frame, **summed over 8 threads** | **137.2** | 167 |
+| the copies a frame / the views made | 39,017 / 11,633 | 38,428 / 11,102 |
+| the copy's share of the call | 0.53 % | 1.8 % |
+| the probes a frame | 12.75 ms, 9.3 % | 11.7 ms, 7 % |
+| an entry of the loop | 1,618 ns | 1,811 ns |
+
+**Why 167 ms a frame there and 12 to 13 ms in the old record — the measurement's basis, then
+a real 1.4 to 1.5 times.**
+
+1. **It is a sum over eight threads, not a frame.** `desc_threads` is 8 in 836 of 845 windows
+   and every name is `victory-list-0` … `-7`: the descriptor work is done on the threads
+   `VICTORY_THIN` translates lists on, not on the submitting thread whose `preparing` the
+   frame line prints. Per thread it is **17.16 ms a frame** and **6.66 µs a draw**; the sum
+   runs at a concurrency of **1.17** over the frame's own 117.8 ms window, so the work is
+   about one thread busy for a frame's length, in bursts that rarely overlap.
+2. **The old figure was one thread's, and is already recorded as never measured** — the
+   paragraph above says so, and `docs/performance-budget.md` describes it as about 200 entries
+   a draw at about 25 ns, which is 12.5 ms ÷ 2,800 draws ÷ 200 entries read backwards. As a
+   per-draw figure, 12.5 ms ÷ 2,800 draws = **4.46 µs a draw**, the same unit as 6.66. Taken
+   at matched unit, the descriptor item is **1.5 times** the remembered figure — 1.37 times
+   with the probes' 0.53 µs a draw taken out — not twelve.
+3. **Neither the scene nor the load is that gap.** Per draw the two runs agree to 1.9 %
+   (54.26 against 53.25 µs) with only 2.4 % more draws in t72's, at 37 % against 10 % load.
+   The load shows in the **frame rate** (4 fps then, 9 now), and that is why the *frame*
+   figure moved (167 → 137 ms) while the per-draw one did not.
+
+What the old "25 ns an entry" describes — read the title's 32 bytes, look it up, copy it into
+the batch, write the slot, keep the reference — **is this loop**, so the two numbers were
+always the same work; they were just never in the same unit. At 1,618 ns an entry, 25 ns is
+the floor of the cheapest block (the copy, 60 ns) and not the entry.
+
+**The `keep`.** Timed in `make_listed` around `HostHeap::keep` (`desc_entry_keep_*`, only with
+`VICTORY_DESC_WORK=1`; off, no clock is read): **1.308 µs a call = 200 ns an entry** — 12 % of
+the entry's 1,618 ns, **21 % of the 961 ns** that is the record read, the list's map, the slot
+written and the resource kept, 6.7 % of the call, and **9.18 ms a frame summed = 1.15 ms a
+thread** (6.7 % of the descriptor work). So it is the biggest single item *measured so far*
+inside that block, but the block's remaining 761 ns is bigger, and the entry's own floor
+(`readable` 136 ns, the view 114 ns, the loop's frames 214 ns) is of the same order. A
+per-slot lock is 200 ns under this contention; removing it would take at most 1.15 ms a thread
+a frame, and only if the slot's resource never had to be retired.
 
 ## What S0 proved about the title
 
@@ -359,6 +415,48 @@ The rule is pinned by `a_window_is_on_the_disk_when_its_last_frame_has_gone_by` 
 leaves no file at all (`a_window_that_is_never_reached_writes_no_file`). What is still lost is
 the **last few kilobytes of an unwindowed run**, because nothing closes that file: a window is
 the way to get a complete recording.
+
+## Decision B's gate: the title's heap cannot be write-watched
+
+Decision B takes a heap's changed slots from A's page-level write watch (design.md, B). That
+had never been asked of the kernel, and the answer is no. `VICTORY2_DESC_WATCH=1`
+(**diagnostics builds only, off by default**, `crates/victory-gpu/src/s1watch.rs`) finds the
+biggest view heap the layer registered, reads its bytes with `VirtualQuery`, and asks
+`GetWriteWatch` with flags 0 — the layer's own asks keep their bits — once over the whole
+heap, once over the first page of every region, and again at every frame line.
+
+One run: `E:\vt\t71-d.err`, 250 s, the heavy world from 70 s (1,413 to 5,916 draws a frame),
+`VICTORY_KEYS=22:Enter,34:Enter,46:Enter,62:Enter,82:Enter`, the settings of the t67/t72 runs.
+
+| what was asked | what came back |
+|---|---|
+| the heap | 1,245,184 slots × 32 B = **38.0 MiB**, at an address the title placed (0x39b80000 here) |
+| `VirtualQuery` | **3 regions, every byte `MEM_MAPPED` / `MEM_COMMIT` / `PAGE_READONLY`** |
+| `GetWriteWatch` over the whole heap | **refused, 87 `ERROR_INVALID_PARAMETER`** |
+| the first page of each of the 3 regions | refused, 87 each |
+| the same ask at every frame line | **231 asks, 231 refused, 0 pages named over the run** (12 µs a refused ask) |
+| the layer's guards over the heap | **608 of its 608 64 KiB blocks held**; its own line reports 210 changed pages a frame |
+
+Why: `XMemVirtualAlloc` reserves the title's 64 KiB page pools as `MEM_RESERVE_PLACEHOLDER`
+and never sets `MEM_WRITE_WATCH` on one (`crates/victory-hle/src/modules/xmem.rs`,
+"placeholders cannot be watched"); the title places its descriptor heap in such a pool, so the
+kernel's page bitmap does not exist for it. S1's probe had refused the same shape (its §8
+item 6); this is the same answer about the real heap.
+
+What it means for B:
+
+- **The dirty source must be a guard**, not the kernel bitmap: a page made read-only whose
+  first write faults into our handler, which is what the first layer already keeps for this
+  heap, or a whole-table copy a frame. The entry-level plan is untouched: on those pages 245k
+  slots a frame were looked at and 9.3k records were actually new.
+- **What a guard cannot see**: a DMA into the heap (a file read or a copy on the card — no
+  CPU fault; the runtime is told of its own writes, `title_memory_written`, and B needs that
+  or a whole copy), a write through a view the guards do not cover (the first layer's alias
+  machinery, `views_mapped`/`cover`), and a heap the driver itself fills (none here — the
+  title's heap is plain CPU memory — but a heap of our own must never be B's source).
+- **The cost is the guard's, not the kernel's**: in the same run the first layer's sync line
+  priced its asking block at 2.75 ms a frame line's window (2.54 ms reading and comparing,
+  4.06 ms making), where the kernel ask it replaced costs 12 µs and answers nothing.
 
 ## The next step, in order
 
