@@ -111,6 +111,15 @@ impl Ticket {
 /// A lane with a thread of its own that moves bytes in the order handed over.
 pub struct Carrier {
     shared: Arc<(Mutex<Shared>, Condvar, Condvar)>,
+    /// Our thread, kept so that dropping the lane waits for the frame in hand.
+    ///
+    /// The addresses in a hand-over are the caller's, and the caller may free
+    /// them the moment this lane is gone: if the thread were left to run, the
+    /// copy it is in the middle of would read memory that has just been given
+    /// back — the same fault as handing a range over after freeing it, only
+    /// later and harder to read. Joining here is what makes "the lane is
+    /// dropped" mean "no copy is running".
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Carrier {
@@ -154,14 +163,14 @@ impl Carrier {
         let ours = Arc::clone(&shared);
         let name = name.to_owned();
         let mine = name.clone();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
                 setup(&mine);
                 serve(&ours);
             })
             .ok()?;
-        Some(Self { shared })
+        Some(Self { shared, thread: Some(thread) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -183,13 +192,16 @@ impl Carrier {
         let mut shared = state.lock().unwrap_or_else(|e| e.into_inner());
         if !shared.room() {
             // (The window is full: the caller asked for more frames out at once than this
-            // lane allows, and this is the one place it goes back on the caller's clock.)
+            // lane allows, and this is the one place it goes back on the caller's clock.
+            // Counted when the fullness is *found*, before the wait: what the count means is
+            // that this hand-over could not have its frame out at once, and a reader that
+            // waits for that fact to be visible must not also wait for the wait to end.)
+            shared.full_waits += 1;
             while !shared.room() {
                 shared = turned.wait(shared).unwrap_or_else(|e| e.into_inner());
             }
             shared.waited_us += began.elapsed().as_micros() as u64;
             shared.waited_times += 1;
-            shared.full_waits += 1;
         }
         shared.next += 1;
         let number = shared.next;
@@ -290,8 +302,13 @@ impl Drop for Carrier {
         shared.stop = true;
         drop(shared);
         more.notify_all();
-        // (The thread goes when it wakes; the frames in hand are the caller's problem, and a
-        // `Carrier` dropped with a frame still moving is a bug in the caller, not here.)
+        // (Then wait for the thread to go, which is the frame in hand, if there is one: the
+        // caller's memory is not read after this returns. Frames still `pending` are not
+        // carried — a `Carrier` dropped with a frame in hand is a bug in the caller, and
+        // this is what keeps that bug off the caller's freed memory.)
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -338,22 +355,60 @@ fn serve(shared: &Arc<(Mutex<Shared>, Condvar, Condvar)>) {
 mod tests {
     use super::*;
 
-    /// Two buffers of `len` bytes, and the range that copies one into the other.
-    fn pair(len: usize) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
-        let from = vec![0xa5u8; len];
-        let mut to = vec![0u8; len];
-        let range = (from.as_ptr() as usize, to.as_mut_ptr() as usize, len);
-        (from, to, range)
+    /// Two buffers the lane may move bytes between, and the range that says so.
+    ///
+    /// One value that **owns** both buffers, rather than a tuple of them, because the
+    /// safety rule of [`Carrier::hand_over`] is that both addresses stay valid until the
+    /// ticket is turned in — and a tuple's field bound to `_` is dropped at the end of the
+    /// `let`, not at the end of the scope. That is not a hypothetical: this module's tests
+    /// used to destructure the tuple as `let (_, to, range) = pair(4096);`, which freed the
+    /// source before the lane read it. The copy then read whatever the allocator had put
+    /// there (`0x11` of a later allocation in the same block, measured), and when the block
+    /// had gone back to the kernel the run died of it: `cargo test --workspace` stopped with
+    /// `0xC0000005` in 7 of 200 runs of this crate's library tests, and every run of the
+    /// same shape with a 4 MiB source. A single value cannot be half-dropped: whoever holds
+    /// the range holds the bytes.
+    struct Pair {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    }
+
+    impl Pair {
+        /// A source of `len` bytes of `0xa5` and a destination of `len` zeros.
+        fn new(len: usize) -> Self {
+            Self::filled(len, 0xa5)
+        }
+
+        /// [`Pair::new`], with the source's bytes given.
+        fn filled(len: usize, byte: u8) -> Self {
+            Self { from: vec![byte; len], to: vec![0u8; len] }
+        }
+
+        /// What [`Carrier::hand_over`] takes: where the source is, where the destination
+        /// is, how many bytes.
+        fn range(&self) -> (usize, usize, usize) {
+            (self.from.as_ptr() as usize, self.to.as_ptr() as usize, self.from.len())
+        }
+
+        /// The bytes as the source holds them.
+        fn source(&self) -> &[u8] {
+            &self.from
+        }
+
+        /// The bytes as the destination holds them now.
+        fn destination(&self) -> &[u8] {
+            &self.to
+        }
     }
 
     #[test]
     fn the_bytes_are_moved_and_not_on_the_callers_thread() {
         let lane = Carrier::new("test-carry").expect("a lane thread");
-        let (from, to, range) = pair(1 << 16);
-        // SAFETY: both buffers outlive the turn-in below.
-        let ticket = unsafe { lane.hand_over(vec![range]) };
+        let bytes = Pair::new(1 << 16);
+        // SAFETY: `bytes` owns the source and the destination, and outlives the turn-in.
+        let ticket = unsafe { lane.hand_over(vec![bytes.range()]) };
         let waited = lane.turn_in(ticket);
-        assert_eq!(to, from, "the bytes are the source's");
+        assert!(bytes.destination() == bytes.source(), "the bytes are the source's");
         let carried_on = lane.carried_on().expect("a frame was carried");
         assert_ne!(carried_on, std::thread::current().id(), "our thread moved them, not the caller's");
         let stats = lane.stats();
@@ -380,11 +435,11 @@ mod tests {
             mine.store(1, std::sync::atomic::Ordering::Relaxed);
         })
         .expect("a lane thread");
-        let (from, to, range) = pair(4096);
-        // SAFETY: both buffers outlive the turn-in.
-        let ticket = unsafe { lane.hand_over(vec![range]) };
+        let bytes = Pair::new(4096);
+        // SAFETY: `bytes` owns the source and the destination, and outlives the turn-in.
+        let ticket = unsafe { lane.hand_over(vec![bytes.range()]) };
         lane.turn_in(ticket);
-        assert_eq!(to, from);
+        assert!(bytes.destination() == bytes.source(), "the bytes are the source's");
         assert_eq!(set_up.load(std::sync::atomic::Ordering::Relaxed), 1, "the setup ran");
     }
 
@@ -406,19 +461,36 @@ mod tests {
     #[test]
     fn a_second_frame_out_at_once_waits_for_the_first_to_be_turned_in() {
         let lane = Carrier::new("test-carry-full").expect("a lane thread");
-        let (from, to, range) = pair(1 << 16);
-        // SAFETY: both buffers outlive both turn-ins.
+        let bytes = Pair::new(1 << 16);
+        let range = bytes.range();
+        // SAFETY: `bytes` owns both buffers and outlives both turn-ins.
         let first = unsafe { lane.hand_over(vec![range]) };
         // (The window is one frame and the first has not been turned in: the second waits
         // for exactly that, in another thread, so the test can turn the first in.)
         let (second, first_spent) = std::thread::scope(|scope| {
             let waiting = scope.spawn(|| unsafe { lane.hand_over(vec![range]) });
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            // (Wait for the second hand-over to have *found* the window full, not for a fixed
+            // time: how long a fresh thread takes to reach the lock is the machine's business.
+            // A 20 ms sleep here made this test red once in 500 runs of this crate on a loaded
+            // machine - the spawned thread had not run yet, the turn-in below came first, and
+            // the second hand-over then found room, so `full_waits` was 0. `full_waits` is
+            // counted at the finding, so this observes exactly the state the test is about.)
+            let began = std::time::Instant::now();
+            while lane.stats().full_waits == 0 {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(10),
+                    "the second hand-over never found the window full"
+                );
+                std::thread::yield_now();
+            }
             let spent = lane.turn_in(first);
             (waiting.join().expect("the second hand-over returns once the window has room"), spent)
         });
         let second_spent = lane.turn_in(second);
-        assert_eq!(to, from, "both frames' bytes are the source's, in the order they were handed over");
+        assert!(
+            bytes.destination() == bytes.source(),
+            "both frames' bytes are the source's, in the order they were handed over"
+        );
 
         let stats = lane.stats();
         assert_eq!(stats.handed_over, 2);
@@ -578,17 +650,16 @@ mod tests {
     #[test]
     fn a_frame_of_a_few_megabytes_is_moved_whole_and_the_two_clocks_agree() {
         const LEN: usize = 5 << 20;
-        let from = vec![0x5au8; LEN];
-        let mut to = vec![0u8; LEN];
+        let mut bytes = Pair::filled(LEN, 0x5a);
         let began = std::time::Instant::now();
         // SAFETY: both buffers, the whole of them.
-        unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr(), LEN) };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.from.as_ptr(), bytes.to.as_mut_ptr(), LEN) };
         let here = began.elapsed().as_micros();
         let lane = Carrier::new("test-carry-big").expect("a lane thread");
-        // SAFETY: both buffers outlive the turn-in below.
-        let ticket = unsafe { lane.hand_over(vec![(from.as_ptr() as usize, to.as_mut_ptr() as usize, LEN)]) };
+        // SAFETY: `bytes` owns both buffers and outlives the turn-in below.
+        let ticket = unsafe { lane.hand_over(vec![bytes.range()]) };
         let waited = lane.turn_in(ticket);
-        assert!(to == from, "the whole frame is the source's");
+        assert!(bytes.destination() == bytes.source(), "the whole frame is the source's");
         let stats = lane.stats();
         // (Printed, not asserted: what matters is that a frame this size is copied in
         // microseconds of the same order on both threads, and that the bytes are whole.)
@@ -600,40 +671,85 @@ mod tests {
         assert!(stats.carried_us > 0, "the lane's clock saw the copy");
     }
 
+    /// The counters, and that the bytes really moved: the test that found the defect this
+    /// module's `Pair` exists for. It used to destructure the two buffers as `_` and `_to`,
+    /// which freed the source at the `let`; the lane then read freed memory (the same
+    /// address, by then the next allocation's), and under concurrency that memory was
+    /// sometimes no longer mapped — 7 of 200 runs of this crate's library tests died with
+    /// `0xC0000005`, and every run of a 4 MiB frame died so. The bytes are asserted here now
+    /// so that a copy out of memory nobody owns is a red test and not a silent one.
     #[test]
     fn the_lane_says_what_it_moved_and_a_report_clears_it() {
         let lane = Carrier::new("test-carry-stats").expect("a lane thread");
-        let (_, _to, range) = pair(4096);
-        // SAFETY: the source and the destination outlive the turn-in (both are bound above).
-        let ticket = unsafe { lane.hand_over(vec![range]) };
+        let bytes = Pair::new(4096);
+        // SAFETY: `bytes` owns the source and the destination, and both outlive the turn-in.
+        let ticket = unsafe { lane.hand_over(vec![bytes.range()]) };
         lane.turn_in(ticket);
+        assert!(bytes.destination() == bytes.source(), "the bytes moved are the source's");
         let taken = lane.take_stats();
         assert_eq!((taken.handed_over, taken.bytes, taken.carried), (1, 4096, 1));
         let after = lane.take_stats();
         assert_eq!(after, Stats::default(), "a report reads the counters and starts them again");
     }
 
+    /// A lane dropped with a frame in hand finishes that frame before it goes: the caller's
+    /// memory stops being read when the lane is dropped, and not one copy later.
+    #[test]
+    fn dropping_the_lane_finishes_the_frame_it_has_in_hand() {
+        // (Large enough that the copy is still running when the lane is dropped: 32 MiB is
+        // milliseconds on any machine this runs on, and a `Drop` that does not wait returns
+        // in microseconds.)
+        let bytes = Pair::new(32 << 20);
+        let lane = Carrier::new("test-carry-drop").expect("a lane thread");
+        // SAFETY: `bytes` owns both buffers and outlives the lane.
+        let _ticket = unsafe { lane.hand_over(vec![bytes.range()]) };
+        let began = std::time::Instant::now();
+        let in_hand = loop {
+            {
+                let shared = lane.lock();
+                if !shared.done.is_empty() {
+                    break false;
+                }
+                if shared.carrying.is_some() {
+                    break true;
+                }
+            }
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "the lane never took the frame"
+            );
+            std::thread::yield_now();
+        };
+        drop(lane);
+        assert!(
+            bytes.destination() == bytes.source(),
+            "the frame in hand is finished before the lane is gone (it was {})",
+            if in_hand { "in hand" } else { "already carried" }
+        );
+    }
+
     #[test]
     fn frames_are_carried_in_the_order_they_were_handed_over() {
         let lane = Carrier::with_capacity("test-carry-window", 4).expect("a lane thread");
-        let mut sources: Vec<Vec<u8>> = Vec::new();
-        let mut dests: Vec<Vec<u8>> = Vec::new();
+        // (The frames' buffers are kept in a list of `Pair`s: a `Vec`'s buffer does not move
+        // when the `Vec` does, so what the lane was told stays true however the list grows.)
+        let mut frames: Vec<Pair> = Vec::new();
         let mut tickets = Vec::new();
         for i in 0..4u8 {
-            let mut from = vec![0u8; 1024];
-            from.fill(i);
-            let mut to = vec![0u8; 1024];
-            let range = (from.as_ptr() as usize, to.as_mut_ptr() as usize, from.len());
-            // SAFETY: both buffers are kept below until their turn-in.
-            let ticket = unsafe { lane.hand_over(vec![range]) };
-            sources.push(from);
-            dests.push(to);
+            let mut frame = Pair::new(1024);
+            frame.from.fill(i);
+            // SAFETY: the frame is kept in `frames` below, past its turn-in.
+            let ticket = unsafe { lane.hand_over(vec![frame.range()]) };
+            frames.push(frame);
             tickets.push(ticket);
         }
         assert_eq!(lane.in_window(), 4, "a window of four took four frames");
         for (i, ticket) in tickets.into_iter().enumerate() {
             lane.turn_in(ticket);
-            assert!(dests[i].iter().all(|&b| b == i as u8), "frame {i} carried into its own destination");
+            assert!(
+                frames[i].destination().iter().all(|&b| b == i as u8),
+                "frame {i} carried into its own destination"
+            );
         }
         assert_eq!(lane.in_window(), 0);
         let stats = lane.stats();
@@ -642,6 +758,5 @@ mod tests {
         // (The order of the frames is the order of the hand-overs, which the backend's own
         // record shows: nothing here may overtake, and what the caller reads after a turn-in
         // is that frame's bytes.)
-        let _ = (&sources, &dests);
     }
 }
