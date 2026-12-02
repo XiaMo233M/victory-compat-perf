@@ -116,6 +116,8 @@ C 已由 `f073192` 钉死：那 167 ms 是 **8 个 list 线程之和**，每线�
 
 **影响面**：`VICTORY2_LANE=1` **不会**因这个缺陷崩——车道在 `static OnceLock` 里永不 drop，且每条 `hand_over` 执行前都先 `turn_in`。这是测试违反了 unsafe 前提，产品契约没被违反。
 
+**真机确认（队长跑，230 秒 + 按键）**：`VICTORY2_LANE=1` 稳定运行到主动结束，**0 次设备移除、0 次 panic**；窗口显示 `18 fps 56.5 ms/frame 1806 draws/frame`；lane 计数正常（`waits` 16/帧、`wait_us` 中位 98.5、`full_waits` 0）。注意这是一个**轻场景**，别拿它跟 111 ms 的重场景比。
+
 ---
 
 ## 6. 待办任务（恢复后可直接派）
