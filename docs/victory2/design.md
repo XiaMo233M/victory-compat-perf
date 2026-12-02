@@ -96,17 +96,90 @@ is 14.0 ms, against 12–13 ms measured — the same shape, with 172–186 entri
 little under 25 ns an entry. Here the multiplier is not the draw count: an entry is copied
 when the title wrote it, so a frame pays for the entries that changed and nothing for the
 draws that bind a table they did not change. The bound is the heap's own size rather than
-the frame's draw count: every entry of a 4,096-entry heap changed is 4,096 × 25 ns = 102 µs
-in one call, and one entry in twenty changed is 205 entries, 5.1 µs. Both are what the
-module's own test asserts.
+the frame's draw count: every entry of a 4,096-entry heap changed is 4,096 × 2.6 ns =
+10.6 µs in one call, and one entry in twenty changed is 205 entries, 0.5 µs, both measured
+below. Both are what the module's own test asserts.
 
 What that does not include, and is therefore not claimed: the write watch's ask per frame,
-the plan's own allocation, and the one call are unmeasured in this layer; so are `GAP` = 8
-and the three-quarter threshold, which are chosen numbers, not measured ones. And the two
-attempts that failed earlier both copied a whole table **per binding** (t28 cached the
-construction and never reached the per-entry work; t33 kept three vectors and a
+the plan's own allocation, and the arrays the call reads are unmeasured in this layer; so are
+`GAP` = 8 and the three-quarter threshold, which are chosen numbers. (`GAP` has since been
+measured — see the next part — and it is within a few nanoseconds of the value it should be.)
+And the two attempts that failed earlier both copied a whole table **per binding** (t28 cached
+the construction and never reached the per-entry work; t33 kept three vectors and a
 `CopyDescriptors` for each of 3.2 million tables). Nothing here is per binding: there is one
 heap per title heap, and its work is the entries the title wrote.
+
+#### B, measured: what one descriptor copy costs, and what that makes `GAP`
+
+`crates/victory2-desc/tests/device.rs` puts the three shapes on a real card, twenty-five timed
+reps a cell, with the card made idle and waited for on both sides of every rep — the card's
+time, not the CPU's estimate. `cargo test -p victory2-desc --features device --release --
+--nocapture`, NVIDIA GeForce RTX 5070 Ti, three runs; the numbers below are the span of the
+three. Time is printed, never asserted.
+
+Two things decide how the table reads. A descriptor's handle increment is **32 bytes** (asked of
+the device, not assumed), and `Instant` reads in **100 ns** steps here, so any cell under about
+0.2 µs is under one tick and only the big ones carry a conclusion. And the **destination's kind
+is the price**: a heap the card never reads takes a copy at 0.4 ns an entry, the shader-visible
+mirror decision B writes takes it at 2.6 ns an entry — six times more. Ours is the second, so
+both columns are given.
+
+| shape | CPU-only destination | shader-visible destination |
+|---|---|---|
+| one `CopyDescriptorsSimple`, 8,192 entries | **3.8–5.6 µs** (0.4–0.6 ns an entry) | **23.7–24.3 µs** (2.5–2.6 ns an entry) |
+| one call's own fixed cost | ~2–5 ns | under the clock (< 20 ns) |
+| one run inside `CopyDescriptors` | 7.4–8.2 ns | 25–27 ns |
+| 2,800 × `Simple(200)` — the first layer's frame | 258–397 µs | **1.65 ms** |
+| 256 KiB through `copy_nonoverlapping`, for scale | 3.4–4.4 µs (60–77 GB/s) | — |
+
+The whole table in one call and a memcpy of the same 256 KiB are the same number on a CPU-only
+heap: a descriptor copy there **is** byte work, and the call is nothing beside it. On the mirror
+it is six times the byte work, and still microseconds for a whole table.
+
+What each answer costs, measured directly — one decision repeated over 32 different regions,
+512 a rep, so that a ten-nanosecond answer sits above the clock:
+
+| the answer | CPU-only destination | shader-visible destination |
+|---|---|---|
+| `k` × `CopyDescriptorsSimple` | 4.6–4.8 ns a call + 0.4 ns an entry | 5.8–6.0 ns a call + 2.5 ns an entry |
+| one `CopyDescriptors` of `k` runs | 7.4–8.2 ns a run + the entries | 25–27 ns a run + the entries |
+| `Simple` vs `Ranges`, 8 runs of 8 entries | 45 vs 46 ns a plan | 207 vs 211 ns a plan |
+| … 32 runs | **145** vs 176 ns | 862 vs 864 ns |
+| … 128 runs | 917 vs **810** ns | 3,442 vs 3,445 ns |
+| … 256 runs | 1,876 vs **1,663** ns | 6,846 vs 6,900 ns |
+| joining a gap of `g` entries instead of keeping a run | cheaper up to `g` ≈ 24–32 | cheaper up to `g` ≈ 5–6 |
+
+**`GAP` = 8, on this evidence: keep it, and do not raise it.** The mirror is the shader-visible
+heap, and there the two answers cross at a gap of about six entries — joining is cheaper at 1–4
+and dearer from 6 up — so 8 is two or three entries more generous than the measurement wants,
+and the whole price of that is (8 − 6) × 2.5 ns ≈ **5 ns a gap decision**. That is not worth
+changing a constant for; if it ever is, the number to move to is 5, downward. A CPU-only
+destination crosses at 24–32, so the same constant is comfortably conservative there: the two
+regimes bracket 8, which is why it survives.
+
+**`Call::{Simple, Ranges}`, on this evidence: the choice is free in the case it is built for.**
+On the mirror the two are within 1% of each other at every run count from 2 to 256, because an
+entry is twenty to a hundred times the price of a call. On a CPU-only heap `Ranges` wins in the
+middle (32 runs: 145 against 176 ns) and `k` separate calls win at the edges (2 runs; 128 and 256
+runs). So the "one call" half of the planner's rule costs nothing either way here — what must not
+be got wrong is how many entries the plan carries.
+
+**The first layer's 12–13 ms was not a copy.** Its shape — 2,800 draws × 200 entries, one call a
+draw — costs **1.65 ms** into a shader-visible heap and 0.26–0.40 ms into a CPU-only one. Two
+inferences follow, and they are inferences: 25 ns an entry cannot have been the copy, which
+measures 10 to 50 times cheaper; and 2,800 × 200 × 25 ns = 14 ms matching 12–13 ms says the old
+number was the shape of *rebuilding* a descriptor a draw, not of moving one. Decision B removes
+that rebuild rather than speeding it up, which is why its bound can be the heap's dirtiness.
+
+**Still unmeasured, and therefore not claimed.** What the first layer actually did per entry
+(its path is `victory-gpu`'s, outside this crate — one experiment settles it: time its table
+construction against its `CopyDescriptors`). The price of building the three arrays the call
+reads: it belongs to the caller's frame, it was deliberately kept outside every timed body, and
+when it was inside it added about 0.15 µs a decision and read `GAP` backwards. And why a
+*repeated* write to the same shader-visible range costs three to five times a fresh one on this
+driver (12.5 ns a call at 8 repeats against 67 ns at 4,096) — a frame never does it, which is why
+the sweep cycles regions, and it is the one place where a plausible way to write this test
+inverts its own answer.
 
 ### C. Threads: the title enqueues and returns
 

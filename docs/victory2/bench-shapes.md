@@ -222,6 +222,50 @@ let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
 The test that proves it reads **the shader's** answer, not the CPU's bytes, was falsified once
 on purpose: adding `+ 1` inside the kernel made it fail with `lane 0 ... left: 1165 right: 1164`.
 
+## Descriptor copies: two API traps and two measurement traps
+
+`crates/victory2-desc/tests/device.rs` is the working shape (`cargo test -p victory2-desc
+--features device --release -- --nocapture`). It cost an attempt on the first item below, and
+each of the other three would have produced a table of numbers that reads backwards.
+
+1. **`CreateShaderResourceView(NULL, NULL, slot)` is not a null descriptor.** The call returns
+   `void`, so nothing failed and the test ran to the end — on a dead device, printing zeroes.
+   `GetDeviceRemovedReason` answered `0x887A0001` (`DXGI_ERROR_INVALID_CALL`) for everything.
+   The debug layer said it in one line per slot, which is the whole argument for turning it on
+   when a `void` call is suspect:
+
+   > `ID3D12Device::CreateShaderResourceView: A ShaderResourceView cannot be created from a NULL Resource and NULL Desc.`
+
+   Fill a heap with a **real** view instead: one 256-byte upload buffer and a raw
+   `D3D12_SHADER_RESOURCE_VIEW_DESC` (`Format: R32_TYPELESS`, `ViewDimension: BUFFER`,
+   `NumElements: 1`, `Flags: RAW`) written into every slot once, untimed.
+
+2. **A shader-visible heap cannot be the source of `CopyDescriptors`/`CopyDescriptorsSimple`.**
+   Only the destination may be shader-visible:
+
+   > `ID3D12Device::CopyDescriptorsSimple: SrcDescriptorRangeStart points to a descriptor heap type that is CPU write only, so reading it (in this case a copy source) is invalid.`
+
+   This is a constraint on decision B, not only on the test: the title's heap is the CPU-only
+   one, and ours is the shader-visible one.
+
+3. **The debug layer's messages, in `windows` 0.62.** Enable it *before* the device exists
+   (`D3D12GetDebugInterface::<ID3D12Debug>`, then `EnableDebugLayer()`); afterwards
+   `device.cast::<ID3D12InfoQueue>()`. `GetMessage` takes a buffer the caller owns and sizes, by
+   a first call with `None`: allocate it as `Vec<u64>` (`D3D12_MESSAGE` holds a pointer, so a
+   `Vec<u8>` would be misaligned), pass `Some(ptr as *mut D3D12_MESSAGE)`, then read
+   `pDescription`/`DescriptionByteLength`. Drain at phase boundaries and `ClearStoredMessages`,
+   or one fault floods 1,024 identical lines and hides where it happened. The layer validates
+   per call, so its microseconds are not the card's — and for these calls it *was* the whole
+   difference between 0.4 ns and 86 ns an entry, so never measure with it on by accident: gate it
+   behind an environment variable and print which way it is.
+
+4. **Two measurement traps in the same file.** A `Vec` built inside the timed body put 0.15 µs of
+   allocator in front of every `CopyDescriptors` and made a pair of runs read cheaper to keep
+   apart than it is; build the three arrays once. And a loop that writes the *same* range
+   thousands of times is not a frame: a repeated write to a shader-visible range costs 12.5 ns a
+   call at 8 repeats against 67 ns at 4,096 on this driver, so cycle a few dozen regions and
+   print a flatness check beside the table.
+
 ## S1 v0: the dirty upload's shapes, and the one that cost a run
 
 `crates/victory2-s1` is one resource in video memory written through a page upload

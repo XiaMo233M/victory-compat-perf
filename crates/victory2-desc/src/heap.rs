@@ -48,10 +48,16 @@
 /// way it is not: the source is the title's heap and our heap is its mirror, so copying an
 /// unchanged entry again writes the same bytes it already held. That is what lets two runs
 /// be joined across the gap between them. The gap is not free either, so it is bounded, and
-/// the bound has to be small: a wasted entry is a few nanoseconds of copy inside the
-/// driver's own loop, while a second run is another loop entry and — under
-/// `CopyDescriptorsSimple` — another whole call. Eight is comfortably on the side of one
-/// call, and it is a chosen number, not a measured one; see the note at the end.
+/// the bound has to be small: a wasted entry is cheap bytes inside the driver's own loop,
+/// while a second run is another range for it to decode.
+///
+/// **Measured** (`crates/victory2-desc/tests/device.rs`, RTX 5070 Ti, three runs): an entry
+/// costs 2.5 ns copied into the shader-visible mirror this layer writes (0.4 ns into a heap the
+/// card never reads), and one more run in a `CopyDescriptors` costs 25 ns (7 ns into a CPU-only
+/// heap). Joining a gap of `g` entries is therefore the cheaper answer up to `g` ≈ 6 on the
+/// mirror and ≈ 24–32 on a CPU-only heap. Eight is inside that bracket and two or three entries
+/// on the generous side of the mirror's crossing, which is worth about 5 ns a gap decision — the
+/// choice of a constant, not a frame. See design.md, "B, measured".
 pub const GAP: u32 = 8;
 
 /// The shape of one of the title's heaps, as a plan needs it.

@@ -7,6 +7,29 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The descriptor calls on a real card: what one `CopyDescriptors` costs, what a run or a slot
+# costs inside it, and where `CopyDescriptorsSimple` stops being the cheaper call. Off by
+# default, so that a `cargo test --workspace` run never makes a device. The table comes out of
+# `cargo test -p victory2-desc --features device --release -- --nocapture`.
+device = ["dep:windows"]
+
 [dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    # (`CreateEventW` is gated behind this one, as in `victory2-dev`: the fence's event.)
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
+
+[[test]]
+name = "device"
+path = "tests/device.rs"
+# (Built and run only with `--features device`: a workspace test run stays device-free.)
+required-features = ["device"]
