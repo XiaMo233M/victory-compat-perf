@@ -12,6 +12,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// B v1, step 1: the title's main view heap as this layer's own write-watched reservation
+/// (`VICTORY2_DESC_OWN=1`, off by default; `docs/victory2/b-v1-design.md` §1.2).
+#[cfg(windows)]
+pub(crate) mod own;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -63,6 +67,12 @@ pub(crate) struct Heap {
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
     written: Option<crate::watch::Tracked>,
+    /// Set when this layer placed the heap itself (`VICTORY2_DESC_OWN=1`,
+    /// `descriptor/own.rs`): the reservation the title's descriptors are in,
+    /// private and write-watched, so that the kernel's page watch answers for
+    /// a heap the title's own memory could not be watched through.
+    #[cfg(windows)]
+    own: Option<own::Reservation>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -425,6 +435,14 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
+        // A heap this layer placed itself (`VICTORY2_DESC_OWN=1`, `descriptor/own.rs`): what the
+        // kernel's watch names *now*, taken before the frame's own ask clears the bits. Flags 0,
+        // so it is a look and not a take: the ask below still sees the same pages.
+        let owned = heap.own.is_some();
+        let peek = heap.own.as_ref().map(own::Reservation::peek);
+        if let Some(peek) = &peek {
+            own::note_ask(peek);
+        }
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
@@ -495,6 +513,12 @@ pub(crate) fn sync_heaps() {
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
                 unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                // Of the heap this layer placed, the blocks whose *bytes* really differ — the one
+                // count of step 1's evidence that does not come from the watch (`own.rs`).
+                if owned && !changed.is_empty() {
+                    out.changed += changed.len() as u64;
+                    out.blocks.push(((from - start as usize) / crate::watch::PAGE) as u32);
+                }
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -541,6 +565,7 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
+        let (mut own_blocks, mut own_slots, mut own_changed) = (Vec::new(), 0u64, 0u64);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -556,6 +581,15 @@ pub(crate) fn sync_heaps() {
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
+            if owned {
+                own_blocks.append(&mut part.blocks);
+                own_slots += part.looked;
+                own_changed += part.changed;
+            }
+        }
+        if let (true, Some(peek)) = (owned, &peek) {
+            own_blocks.sort_unstable();
+            own::note_round(peek, &own_blocks, own_slots, own_changed);
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
@@ -601,6 +635,10 @@ struct SyncPart {
     make: Vec<u32>,
     wait: Vec<u32>,
     kinds: [u64; 5],
+    /// Of the heap this layer placed: how many slots on these pages really differed, and which
+    /// 64 KiB blocks (§1's step 1 evidence; `descriptor/own.rs`).
+    changed: u64,
+    blocks: Vec<u32>,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -630,6 +668,9 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    // (Before the early return below: step 1's line is about the heap this layer placed, and its
+    // rounds happen whatever the first layer's pages did.)
+    own::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -1586,7 +1627,8 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
-    let (start, memory) = if placed {
+    #[allow(unused_mut)]
+    let (mut start, mut memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
         }
@@ -1597,6 +1639,32 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
+    // B v1, step 1 (`VICTORY2_DESC_OWN=1`, off by default; `descriptor/own.rs`): the title's main
+    // view heap is memory *this layer* places — private, committed, write-watched — so that the
+    // kernel's page watch answers for it. The placement the title asked for is left to the title's
+    // allocator and unused: that memory is a view of a section, and the watch refuses it (231 asks,
+    // 231 refusals, 0 pages named: `docs/victory2/state.md`). Both handles this layer hands out are
+    // affine in the slot number (`start + slot × 32`), which is what keeps the title's own
+    // arithmetic on them correct — only the address changes.
+    #[cfg(windows)]
+    let mut own: Option<own::Reservation> = None;
+    #[cfg(windows)]
+    if own::on()
+        && own::wanted(desc.kind, desc.flags, desc.count, placed)
+        && let Some(reservation) = own::Reservation::new(size as usize)
+    {
+        tracing::info!(
+            "B v1 step 1 (VICTORY2_DESC_OWN=1): the title's main view heap is this layer's own \
+             write-watched reservation at {:#x} (the title asked for {:#x}), {} slots, {} bytes",
+            reservation.base(),
+            placement.address,
+            desc.count,
+            reservation.bytes()
+        );
+        start = reservation.base();
+        memory = None;
+        own = Some(reservation);
+    }
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
@@ -1611,6 +1679,8 @@ pub(crate) extern "system" fn create_heap(
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(windows)]
+        own,
     });
     #[cfg(windows)]
     if visible {

@@ -64,17 +64,18 @@ use std::time::Instant;
 
 use victory2_desc::heap::Segment;
 use victory2_desc::own::{
-    Frame, HEAP_BYTES, HEAP_PAGES, HEAP_SLOTS, PAGE_BYTES, PageCall, Reservation, SLOT_BYTES,
-    Shadow, Us, drop_run, own_on, plan_from_pages, reason_name,
+    Frame, HEAP_BYTES, HEAP_PAGES, HEAP_SLOTS, PAGE_BYTES, PageCall, Reservation, SAMPLER_BYTES,
+    SAMPLER_SLOTS_PER_PAGE, SLOT_BYTES, SLOTS_PER_PAGE, Shadow, Us, drop_run, own_on,
+    plan_from_pages, reason_name,
 };
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_EVENT};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::{Error, Interface, Result};
@@ -187,21 +188,27 @@ fn raw_srv(words: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-/// The mirror: `slots` entries, shader-visible, made by the runtime — the heap the card reads.
+/// A shader-visible heap of `kind` with `slots` entries, made by the runtime — the heap the card
+/// reads.
 ///
 /// v0 makes this one with `CreateDescriptorHeap` rather than placing it, because the card has to
 /// read it and a shader-visible heap is the runtime's to place. What this layer places is the
 /// *source* heap (§1.2), which is the one that has to be watchable.
-fn mirror_heap(device: &ID3D12Device, slots: u32) -> Result<ID3D12DescriptorHeap> {
+fn heap_of(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, slots: u32) -> Result<ID3D12DescriptorHeap> {
     // SAFETY: plain heap creation; the returned heap owns its descriptor memory.
     unsafe {
         device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            Type: kind,
             NumDescriptors: slots,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })
     }
+}
+
+/// The same for the heap of views v0's loop reads.
+fn mirror_heap(device: &ID3D12Device, slots: u32) -> Result<ID3D12DescriptorHeap> {
+    heap_of(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots)
 }
 
 /// The reading kernel: 64 lanes copy one word each from the buffer the table names into the buffer
@@ -290,6 +297,14 @@ fn srv_table_and_root_uav(device: &ID3D12Device) -> Result<ID3D12RootSignature> 
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
     ];
+    root_signature(device, &parameters)
+}
+
+/// `parameters`, serialised and made into a root signature.
+fn root_signature(
+    device: &ID3D12Device,
+    parameters: &[D3D12_ROOT_PARAMETER],
+) -> Result<ID3D12RootSignature> {
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
@@ -794,3 +809,504 @@ fn the_two_buffers_and_the_two_records_are_told_apart() {
     page[SLOT as usize * SLOT_BYTES..(SLOT as usize + 1) * SLOT_BYTES].fill(1);
     assert_eq!(shadow.diff(0, &page), vec![SLOT], "the sample names exactly the slot stored");
 }
+
+/// **The title's own size**: 1,245,184 slots of 32 bytes, 38.0 MiB, 9,728 pages. The design's
+/// numbers for the real heap (§1.1, §2.2) were derived, and the ask over a heap that size was never
+/// made with the watch on — this asks it, and the timer is printed and not asserted.
+///
+/// What it settles without a game: the kernel answers for a reservation of the title's size, at a
+/// page's granularity, and names exactly the pages stored into. What it cannot settle: whether the
+/// title accepts memory this layer places — that is the product's question, and the real machine
+/// answered it (`docs/victory2/state.md`, step 1: it does not; it pins the address).
+#[test]
+fn the_kernel_answers_for_a_heap_of_the_title_s_size() -> Result<()> {
+    const TITLE_SLOTS: u32 = 1_245_184;
+    const TITLE_BYTES: usize = TITLE_SLOTS as usize * SLOT_BYTES;
+    let mut heap = Reservation::new(TITLE_SLOTS)?;
+    assert_eq!(heap.bytes(), TITLE_BYTES);
+    assert_eq!(TITLE_BYTES, 39_845_888, "38.0 MiB, the title's view heap");
+    // The fill is 9,728 pages of this layer's own stores: the watch has to name every one.
+    heap.null_fill();
+    let started = Instant::now();
+    let (pages, granularity) = heap.take()?;
+    let fill_us = started.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(granularity as usize, PAGE_BYTES);
+    assert_eq!(pages.len(), TITLE_BYTES / PAGE_BYTES, "every page of 38.0 MiB");
+    // One slot at the far end, and the next ask names exactly its page and nothing else.
+    let last = TITLE_SLOTS - 1;
+    heap.store(last, &[0x5a; SLOT_BYTES]);
+    let started = Instant::now();
+    let (pages, _) = heap.take()?;
+    let one_us = started.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(pages, vec![last / SLOTS_PER_PAGE], "one store, one page, of the 9,728");
+    println!(
+        "    the title's size: {TITLE_BYTES} bytes, {} pages, one ask over all of it; the fill's ask \
+         named every page in {fill_us:.1} us, and the one store's ask named page {} in {one_us:.1} us",
+        TITLE_BYTES / PAGE_BYTES,
+        last / SLOTS_PER_PAGE
+    );
+    Ok(())
+}
+
+// =============================================================================================
+// The second arm: the two kinds of descriptor a buffer's raw SRV is not — **a texture view and a
+// sampler** — placed in memory this layer owns, copied into the mirror, and read by the card.
+//
+// Why an arm of its own: v0 proved one 32-byte record of a raw buffer SRV. The heap the title
+// fills holds views of textures and samplers too, and a sampler is a **16-byte** entry in a heap
+// of its own type — a different stride, a different `CopyDescriptors` heap type, and a different
+// descriptor entirely. §6.3's "no sampler heap" is what this arm closes.
+//
+// What it asserts, and what it only prints: the four values the kernel reads through two texture
+// views and two samplers are asserted (they are structure: a wrong one means a descriptor did not
+// arrive), and nothing about time is asserted anywhere in this arm.
+// =============================================================================================
+
+/// The sampler heap this arm places: **two pages** of them — 512 entries of 16 bytes — so that a
+/// slot in the second page can be named and the page arithmetic checked.
+const SAMPLER_SLOTS: u32 = 2 * SAMPLER_SLOTS_PER_PAGE;
+
+/// The four texels of the first texture, row 0 first: a linear sample of them at the centre of the
+/// texture is `LINEAR_OF_A`, which is **none of the four** — so that value alone says the filter
+/// the card used was the sampler this layer placed and copied, not a default one.
+const TEXTURE_A: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
+const LINEAR_OF_A: f32 = 25.0;
+
+/// The second texture is one value everywhere, so every filter of it is that value.
+const TEXTURE_B: f32 = 500.0;
+
+/// The slots the arm uses, and the reason each is where it is: the views heap's 3 and 4 are page 0
+/// (128 entries a page); the sampler heap's 5 is page 0 and its 300 is page 1 (256 entries a page);
+/// and the sampler mirror's 0 and 1 are where the two samplers are made.
+const VIEW_A_SLOT: u32 = 3;
+const VIEW_B_SLOT: u32 = 4;
+const SAMPLER_SLOT: u32 = 5;
+const SAMPLER_LATER_SLOT: u32 = 300;
+const LINEAR_SLOT: u32 = 0;
+const POINT_SLOT: u32 = 1;
+
+/// The kernel of this arm: two textures through two samplers, and the four values they give.
+const SAMPLING_KERNEL: &str = r#"
+Texture2D<float> a : register(t0);
+Texture2D<float> b : register(t1);
+SamplerState s_linear : register(s0);
+SamplerState s_point : register(s1);
+RWByteAddressBuffer dst : register(u0);
+[numthreads(1, 1, 1)]
+void cs(uint3 id : SV_DispatchThreadID) {
+    float2 uv = float2(0.5, 0.5);
+    dst.Store4(0, asuint(float4(
+        a.SampleLevel(s_linear, uv, 0),
+        b.SampleLevel(s_linear, uv, 0),
+        a.SampleLevel(s_point, uv, 0),
+        b.SampleLevel(s_point, uv, 0))));
+}
+"#;
+
+/// A root signature of three parameters: a table of **two SRV ranges** at `t0`, a table of **two
+/// sampler ranges** at `s0`, and the root UAV the answer is read through.
+///
+/// The sampler table is what makes the sampler heap's copy a thing the card can be wrong about: a
+/// sampler descriptor that did not arrive leaves the shader reading through whatever was there.
+fn sampling_root(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
+    let views = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let samplers = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+        NumDescriptors: 2,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let parameters = [
+        table(&views),
+        table(&samplers),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    root_signature(device, &parameters)
+}
+
+/// A `Texture2D` SRV of one mip, `R32_FLOAT`: what a title makes at a view-heap slot for a texture
+/// it reads through a table.
+fn texture2d_srv() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        // (Required; the view is refused without it.)
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    }
+}
+
+/// One sampler of the two the arm needs: linear or point filtering, clamped, one mip level.
+fn sampler(linear: bool) -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: if linear { D3D12_FILTER_MIN_MAG_MIP_LINEAR } else { D3D12_FILTER_MIN_MAG_MIP_POINT },
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        // (Never: this sampler is not a shadow comparison one.)
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+    }
+}
+
+/// One command queue, one list and one fence: the two submissions this arm makes — the textures'
+/// fill and the read.
+struct Card {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    event: HANDLE,
+    value: u64,
+}
+
+impl Card {
+    fn new(device: &ID3D12Device) -> Result<Self> {
+        // SAFETY: plain object creation; a list from `CreateCommandList` is already recording, so
+        // it is closed by the first `run`.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(Self { device: device.clone(), queue, allocator, list, fence, event, value: 0 })
+        }
+    }
+
+    /// Close, submit, wait for the card, and open the list again.
+    fn run(&mut self) -> Result<()> {
+        // SAFETY: the list is recording, nothing else holds the allocator, and the fence and the
+        // event are live.
+        unsafe {
+            self.list.Close()?;
+            let generic: ID3D12CommandList = self.list.cast()?;
+            self.queue.ExecuteCommandLists(&[Some(generic)]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value)?;
+            self.fence.SetEventOnCompletion(self.value, self.event)?;
+            if WaitForSingleObject(self.event, INFINITE) != WAIT_EVENT(0) {
+                return Err(Error::from(E_FAIL));
+            }
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this struct's own and is closed once.
+        unsafe {
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+/// A 2×2 `R32_FLOAT` texture holding `values` row by row (row 0 first), filled through an upload
+/// buffer and left in the state a compute shader reads it.
+///
+/// Row pitch is 256 bytes, the alignment a texture's rows have.
+fn square_texture(card: &mut Card, values: [f32; 4]) -> Result<ID3D12Resource> {
+    const ROW_PITCH: u32 = 256;
+    let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 2,
+        Height: 2,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain resource creation with a live description and our own out parameter.
+    unsafe {
+        card.device.CreateCommittedResource(
+            &properties,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut made,
+        )?
+    };
+    let texture = made.ok_or_else(Error::empty)?;
+    let staging = buffer(
+        &card.device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        u64::from(ROW_PITCH) * 2,
+    )?;
+    // SAFETY: a live upload resource written on the CPU while nothing reads it, two live resources
+    // in the copy's two locations, and a recording list.
+    unsafe {
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        staging.Map(0, None, Some(&mut at))?;
+        let first = at as *mut f32;
+        first.write(values[0]);
+        first.add(1).write(values[1]);
+        let second = (at as *mut u8).add(ROW_PITCH as usize) as *mut f32;
+        second.write(values[2]);
+        second.add(1).write(values[3]);
+        staging.Unmap(0, None);
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(staging.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        Width: 2,
+                        Height: 2,
+                        Depth: 1,
+                        RowPitch: ROW_PITCH,
+                    },
+                },
+            },
+        };
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        card.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        transition(
+            &card.list,
+            &texture,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+    }
+    // (The upload buffer lives until the copy has run; the wait inside `run` is what makes that
+    // true, and the card is idle when it returns.)
+    card.run()?;
+    Ok(texture)
+}
+
+/// **The second arm**: a texture view and a sampler, written by the driver into memory this layer
+/// placed, copied into the mirror, and read back by the card.
+#[test]
+fn a_texture_view_and_a_sampler_written_into_our_heap_are_read_by_the_card() -> Result<()> {
+    let _one = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let device = match device() {
+        Ok(device) => device,
+        Err(error) => {
+            println!("no device: {error}");
+            return Ok(());
+        }
+    };
+    println!("v0 of B v1, second arm: a texture view and a sampler, placed by this layer, and what the card reads");
+
+    // The two heaps this layer places: views of 32 bytes an entry, and samplers of 16 — **two
+    // pages** of sampler entries, so that a slot in the second page can be named.
+    let mut views = Reservation::new(HEAP_SLOTS)?;
+    views.null_fill();
+    let mut samplers = Reservation::samplers(SAMPLER_SLOTS)?;
+    samplers.null_fill();
+    assert_eq!(views.step(), SLOT_BYTES, "a view is 32 bytes");
+    assert_eq!(samplers.step(), SAMPLER_BYTES, "a console sampler is 16");
+    // (The null fill is this layer's own writing: one ask forgets it, so the pages below are the
+    // stores that matter and nothing else.)
+    let (filled, _) = views.take()?;
+    assert_eq!(filled.len() as u32, HEAP_PAGES, "the fill dirtied every page of the views heap");
+    let _ = samplers.take()?;
+
+    // The mirrors the card reads: made by the runtime, one of each heap type.
+    let view_mirror = mirror_heap(&device, HEAP_SLOTS)?;
+    let sampler_mirror = heap_of(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS)?;
+    let mut card = Card::new(&device)?;
+    let a = square_texture(&mut card, TEXTURE_A)?;
+    let b = square_texture(&mut card, [TEXTURE_B; 4])?;
+
+    // **The increments, measured and not assumed, and they are the finding of this arm.** A view is
+    // 32 bytes on the host and 32 in this layer; a sampler is **16** in this layer's console heap
+    // (`descriptor.rs`'s `increment`) and **32** on the host. So a sampler slot cannot be
+    // byte-copied into the mirror at all — `CopyDescriptors` strides both sides by the driver's
+    // increment — and the mirror of a sampler heap keeps the path it has today: the record is read
+    // and a sampler is *made* at the mirror's slot. The views half is the byte copy v0 proved for a
+    // raw SRV and this arm proves for a texture.
+    let (view_step, sampler_step) = unsafe {
+        (
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+        )
+    };
+    assert_eq!(view_step as usize, SLOT_BYTES, "the driver's view entry is the 32 bytes this layer placed them in");
+    assert!(sampler_step >= 32, "the driver's sampler entry ({sampler_step}) is at least twice a console one");
+
+    // The driver's own stores into the memory this layer placed: two texture views, written through
+    // the CPU descriptor handles we gave it (§1.2's one capability).
+    // SAFETY: two live textures and a live reservation with those slots inside it.
+    unsafe {
+        device.CreateShaderResourceView(&a, Some(&texture2d_srv()), views.cpu(VIEW_A_SLOT));
+        device.CreateShaderResourceView(&b, Some(&texture2d_srv()), views.cpu(VIEW_B_SLOT));
+    }
+    for slot in [VIEW_A_SLOT, VIEW_B_SLOT] {
+        assert!(
+            views.record(slot).iter().any(|byte| *byte != 0),
+            "the driver wrote nothing at slot {slot} of the heap this layer placed: a CPU descriptor \
+             handle into its memory was not accepted"
+        );
+    }
+    // And the title's own store into the sampler heap: 16 bytes at slot 5, and 16 more at slot 300
+    // — the second page of it, because 4 KiB of 16-byte entries is 256 of them.
+    samplers.store(SAMPLER_SLOT, &[0x5a; SAMPLER_BYTES]);
+    samplers.store(SAMPLER_LATER_SLOT, &[0xa5; SAMPLER_BYTES]);
+    // The watch has to name the pages the stores landed in, and only those.
+    let (view_pages, granularity) = views.take()?;
+    assert_eq!(granularity as usize, PAGE_BYTES, "the kernel's unit is one page");
+    assert_eq!(view_pages, vec![0], "the driver's two texture views are page 0 of the heap this layer placed");
+    let (sampler_pages, _) = samplers.take()?;
+    assert_eq!(
+        sampler_pages,
+        vec![0, 1],
+        "a page of a heap of 16-byte samplers is 256 entries: slot {SAMPLER_SLOT} is page 0 and slot \
+         {SAMPLER_LATER_SLOT} is page 1"
+    );
+    println!(
+        "    the driver wrote two texture views into page 0 of the views heap; the title's stores \
+         are page 0 and page 1 of the sampler heap; the watch named exactly those"
+    );
+
+    // The copy the views make: one whole-table `CopyDescriptorsSimple`, as v0's first fill does.
+    let view_cpu = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a live shader-visible heap holding `HEAP_SLOTS` entries.
+        ptr: unsafe { view_mirror.GetCPUDescriptorHandleForHeapStart().ptr }
+            + slot as usize * view_step as usize,
+    };
+    // SAFETY: both handles are live descriptor arrays covering `HEAP_SLOTS` entries: the
+    // destination is the mirror, the source is this layer's own reservation.
+    unsafe {
+        device.CopyDescriptorsSimple(
+            HEAP_SLOTS,
+            view_cpu(0),
+            views.cpu(0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+    }
+    // The samplers' mirror is *made*, slot by slot, for the reason above: the driver's increment is
+    // not this layer's stride. This is the path a sampler heap keeps under B v1.
+    // SAFETY: a live shader-visible sampler heap with both slots inside it.
+    unsafe {
+        let start = sampler_mirror.GetCPUDescriptorHandleForHeapStart();
+        let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + slot as usize * sampler_step as usize,
+        };
+        device.CreateSampler(&sampler(true), at(LINEAR_SLOT));
+        device.CreateSampler(&sampler(false), at(POINT_SLOT));
+    }
+    println!(
+        "    copied: 1 x CopyDescriptorsSimple of {HEAP_SLOTS} views; the samplers are made at the \
+         mirror's slots, because the driver's entry is {sampler_step} bytes and this layer's is \
+         {SAMPLER_BYTES}"
+    );
+
+    // The card reads four values through those two tables: the two textures, each through the
+    // linear sampler and through the point one.
+    let root = sampling_root(&device)?;
+    let shader = compile(SAMPLING_KERNEL, "cs", "cs_5_1")?;
+    let state = pipeline(&device, &root, &shader)?;
+    let out = buffer_with(
+        &device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        BUFFER_BYTES,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )?;
+    let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, BUFFER_BYTES)?;
+    // SAFETY: a live resource; the address is what a root UAV wants.
+    let out_va = unsafe { out.GetGPUVirtualAddress() };
+    // SAFETY: live heaps and a recording list; the table bases are the mirrors' GPU handles for the
+    // slots the copied descriptors are in.
+    let read: [f32; 4] = unsafe {
+        let view_gpu = view_mirror.GetGPUDescriptorHandleForHeapStart().ptr
+            + u64::from(VIEW_A_SLOT) * u64::from(view_step);
+        let sampler_gpu = sampler_mirror.GetGPUDescriptorHandleForHeapStart().ptr;
+        card.list.SetDescriptorHeaps(&[Some(view_mirror.clone()), Some(sampler_mirror.clone())]);
+        card.list.SetComputeRootSignature(&root);
+        card.list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: view_gpu });
+        card.list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: sampler_gpu });
+        card.list.SetComputeRootUnorderedAccessView(2, out_va);
+        card.list.SetPipelineState(&state);
+        card.list.Dispatch(1, 1, 1);
+        transition(
+            &card.list,
+            &out,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        card.list.CopyBufferRegion(&back, 0, &out, 0, BUFFER_BYTES);
+        card.run()?;
+        let mut at: *mut std::ffi::c_void = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut at))?;
+        let mut values = [0f32; 4];
+        std::ptr::copy_nonoverlapping(at as *const f32, values.as_mut_ptr(), 4);
+        back.Unmap(0, None);
+        values
+    };
+
+    println!(
+        "    the card read: A through linear = {}, B through linear = {}, A through point = {}, \
+         B through point = {}",
+        read[0], read[1], read[2], read[3]
+    );
+    assert_eq!(
+        read[0], LINEAR_OF_A,
+        "the texture view at slot {VIEW_A_SLOT} and the linear sampler at slot {LINEAR_SLOT} did \
+         not both reach the mirror: the average of A's four texels is {LINEAR_OF_A}"
+    );
+    assert_eq!(read[1], TEXTURE_B, "the second texture view, the one at slot {VIEW_B_SLOT}, is not B's value");
+    assert!(
+        TEXTURE_A.contains(&read[2]) && read[2] != LINEAR_OF_A,
+        "the point sampler at slot {POINT_SLOT} must give one of A's texels and not their average, \
+         and gave {}",
+        read[2]
+    );
+    assert_eq!(read[3], TEXTURE_B, "B is one value everywhere, whatever the filter");
+    println!("    both kinds of descriptor arrived: the card read the textures through the samplers");
+    Ok(())
+}
+

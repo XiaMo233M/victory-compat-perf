@@ -63,6 +63,14 @@ use crate::heap::{Reason, Segment};
 /// `docs/victory2/design.md`, "the slot is 32 bytes".
 pub const SLOT_BYTES: usize = 32;
 
+/// One **sampler** entry, in bytes: a sampler descriptor is half a view's, and a heap of them is
+/// a heap of its own type (16 bytes, `descriptor.rs`'s `increment`). Measured by the acceptance
+/// with `GetDescriptorHandleIncrementSize`, not assumed.
+pub const SAMPLER_BYTES: usize = 16;
+
+/// Samplers in one 4 KiB page: 4 KiB / 16 B.
+pub const SAMPLER_SLOTS_PER_PAGE: u32 = (PAGE_BYTES / SAMPLER_BYTES) as u32;
+
 /// The kernel's watch granularity: one page. `GetWriteWatch` reports whole pages of this size,
 /// and the demonstration test asserts the granularity it is told.
 pub const PAGE_BYTES: usize = 4 * 1024;
@@ -374,17 +382,22 @@ mod reserve {
     use windows::Win32::System::SystemServices::{MEM_WRITE_WATCH, WRITE_WATCH_FLAG_RESET};
     use windows::core::{Error, Result};
 
-    use super::{PAGE_BYTES, SLOT_BYTES};
+    use super::{PAGE_BYTES, SAMPLER_BYTES, SLOT_BYTES};
 
     /// One private, committed, write-watched reservation, holding a descriptor heap's entries.
     ///
-    /// The CPU descriptor handle of slot `n` is `base() + n × 32`: this memory *is* the title's
+    /// The CPU descriptor handle of slot `n` is `base() + n × step`: this memory *is* the title's
     /// heap under B v1 (§1.2), so the handle the title adds an increment to is an address here,
-    /// and every one of its 32-byte stores is a store the kernel's page watch can see.
+    /// and every one of its stores is a store the kernel's page watch can see.
+    ///
+    /// `step` is 32 bytes for a heap of views and **16 for a heap of samplers** — the driver's own
+    /// increment, measured by the acceptance rather than assumed
+    /// (`GetDescriptorHandleIncrementSize`), and the reason [`Reservation::samplers`] exists.
     pub struct Reservation {
         at: *mut u8,
         bytes: usize,
         slots: u32,
+        step: usize,
     }
 
     // SAFETY: the reservation is a plain allocation with no interior mutability of its own; the
@@ -400,7 +413,18 @@ mod reserve {
         /// requirements parameter (§1.2); v0 asks for no requirement, which is the same call with
         /// a null parameter list, so the shape a build moves to later is already the one used.
         pub fn new(slots: u32) -> Result<Self> {
-            let bytes = slots as usize * SLOT_BYTES;
+            Self::with_step(slots, SLOT_BYTES)
+        }
+
+        /// The same for a heap of **samplers**, whose entries are half a view's: 16 bytes, and 256
+        /// of them in a 4 KiB page.
+        pub fn samplers(slots: u32) -> Result<Self> {
+            Self::with_step(slots, SAMPLER_BYTES)
+        }
+
+        /// `slots` entries of `step` bytes each.
+        pub fn with_step(slots: u32, step: usize) -> Result<Self> {
+            let bytes = slots as usize * step;
             let flags = MEM_RESERVE | MEM_COMMIT | VIRTUAL_ALLOCATION_TYPE(MEM_WRITE_WATCH);
             // SAFETY: a fresh reservation; no base address and no extended parameters are asked
             // for, so nothing here outlives the call.
@@ -417,7 +441,12 @@ mod reserve {
             if at.is_null() {
                 return Err(Error::from_thread());
             }
-            Ok(Self { at, bytes, slots })
+            Ok(Self { at, bytes, slots, step })
+        }
+
+        /// The bytes one entry of this reservation takes: 32 for views, 16 for samplers.
+        pub fn step(&self) -> usize {
+            self.step
         }
 
         /// How many entries the reservation holds.
@@ -442,7 +471,7 @@ mod reserve {
 
         /// The CPU descriptor handle of `slot`, which is an address in this reservation.
         pub fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.base() + slot as usize * SLOT_BYTES }
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.base() + slot as usize * self.step }
         }
 
         /// A null descriptor in every slot, which is how a heap the title has not filled yet
@@ -460,10 +489,10 @@ mod reserve {
         /// Store `record` at `slot` with a plain CPU store — the store the title makes when it
         /// copies a descriptor it built into the heap it was given.
         pub fn store(&self, slot: u32, record: &[u8]) {
-            assert_eq!(record.len(), SLOT_BYTES, "one descriptor record");
-            let at = self.base() + slot as usize * SLOT_BYTES;
+            assert_eq!(record.len(), self.step, "one descriptor record");
+            let at = self.base() + slot as usize * self.step;
             // SAFETY: `slot` is inside the reservation and `record` is one entry long.
-            unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), at as *mut u8, SLOT_BYTES) };
+            unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), at as *mut u8, self.step) };
         }
 
         /// The bytes of `slot`, read from this reservation's own memory.
@@ -471,9 +500,9 @@ mod reserve {
         /// Only correct because this memory is ours: a heap the runtime made has no address a
         /// CPU may read, which is the honest boundary §6.3 draws.
         pub fn record(&self, slot: u32) -> &[u8] {
-            let at = self.base() + slot as usize * SLOT_BYTES;
+            let at = self.base() + slot as usize * self.step;
             // SAFETY: `slot` is inside the reservation, and the mirror never outlives it.
-            unsafe { std::slice::from_raw_parts(at as *const u8, SLOT_BYTES) }
+            unsafe { std::slice::from_raw_parts(at as *const u8, self.step) }
         }
 
         /// One page's bytes, read from this reservation's own memory.
@@ -551,6 +580,16 @@ mod tests {
         assert_eq!(HEAP_SLOTS, 4_096);
         assert_eq!(HEAP_BYTES, 128 * 1024);
         assert_eq!(HEAP_PAGES, 32);
+    }
+
+    /// A sampler heap is the same kind of array with half the stride: 16 bytes an entry and 256 of
+    /// them in a page, which is the arithmetic the sampler arm of the acceptance copies by.
+    #[test]
+    fn a_sampler_page_names_two_hundred_and_fifty_six_entries() {
+        assert_eq!(SAMPLER_BYTES, 16);
+        assert_eq!(SLOT_BYTES / SAMPLER_BYTES, 2);
+        assert_eq!(SAMPLER_SLOTS_PER_PAGE, 256);
+        assert_eq!(PAGE_BYTES / SAMPLER_BYTES, 256);
     }
 
     #[test]
