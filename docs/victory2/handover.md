@@ -116,6 +116,18 @@ C 已由 `f073192` 钉死：那 167 ms 是 **8 个 list 线程之和**，每线�
 
 三条硬约束：①该堆**不得进 `SHADER_HEAPS`**（两个问者互相偷页）；②`VICTORY_HEAP_SYNC=0` 必须以 v1 已在写镜像为前提；③标题 1,245,184 槽 > 视堆上限 1,000,000 ⇒ 镜像封顶 **737,855**，且 **flights = 1**（descriptor 写要等上一帧 fence）。
 
+### B v0 已跑通（`9a0ff05`，真机设备测试）
+
+```
+frame 0: pages=32 reason=first-fill      runs=1 copies=1 entries=4096   → 卡读到 A 的字节
+frame 1: pages=1  reason=entries         runs=1 copies=1 entries=128    → 一槽、一页、一个 128 条的 run、一次拷贝；卡读到 B
+frame 2: pages=0  reason=nothing-changed runs=0 copies=0                → 零次调用；卡仍读到 B
+```
+
+`ask_us` 7.5 / 1.7 / 1.3（64 KiB 小堆）；`VICTORY2_DESC_DROP=1` 的伪证路径已写进测试文档（丢掉 frame 1 那次 run ⇒ 测试必须失败）。
+
+这是决策 B 的**第一个端到端证据**：我们自己放置可监视的堆、自己算脏页→run、每页一次拷贝，卡读到的就是标题写的。**尚未接进产品路径。**
+
 ---
 
 ## 5. 门禁（已修）
