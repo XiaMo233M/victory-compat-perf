@@ -34,12 +34,39 @@
 //! the allocator, the list must be executed on the frame's queue just before the frame's own
 //! lists, and after the dirty ranges are known the title has the compare's plan to make
 //! anyway — so recording it elsewhere would be the same wait with a hand-over added.
+//!
+//! ## The runs from S1's page path (`VICTORY2_S1_UPLOAD=1`, off by default)
+//!
+//! A submission's sends up are one run a dirty range, and a range is what a dword diff left
+//! (`joined_over`): thousands of small ones a frame. `victory2_s1` plans the same bytes in
+//! its own unit — the 4 KiB page (§2.2 of `docs/victory2/s1-design.md`) — so with this
+//! switch on, a copy's runs are `victory2_s1::Pages::from_ranges` of its ranges, planned by
+//! `victory2_s1::plan` and recorded here in the same list as before: the page list is the
+//! dirty source's answer, and the runs are what it becomes (§3.1).
+//!
+//! The page is coarser than a dword, so the bytes a copy sends up are a superset of its
+//! ranges: the bytes between two ranges of one page go up with it. What the switch must not
+//! do is lose a byte, and the counter printed below is the evidence that it does not: for
+//! each frame it prints what the range path would have sent, what the page path sends, and
+//! how many of those bytes the two have in common — which is every byte of the range path's
+//! total unless something was left out. The difference between the two totals is the page
+//! rounding's, and is printed beside them.
+//!
+//! A copy whose plan says the whole resident (§3.4's 3/4 rule) does not go up whole: what
+//! the CPU's side holds is not the copy's bytes where a flight wrote them, so one range over
+//! the copy could put back what the card has newer. It takes the range path, and the counter
+//! counts it as one.
 
 use super::*;
 use crate::shadow::Shadow;
 #[cfg(feature = "diagnostics")]
 use victory2_lane::carry::Stats;
 use victory2_lane::carry::{Carrier, Ticket};
+// S1's dirty-page path, which plans a copy's sends when [`s1_upload`] is on (diagnostics
+// builds only: `victory2-s1` is an optional dependency of this crate, and that feature is
+// where it is linked).
+#[cfg(feature = "diagnostics")]
+use victory2_s1::{Pages, Upload};
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -125,6 +152,75 @@ mod lane_tests {
         // (As every other switch in this layer: anything but `0` keeps its old
         // meaning, which for a switch that did not exist before is on.)
         assert!(lane_from(Some(OsStr::new("true"))));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S1's dirty-page path decides a copy's runs (`VICTORY2_S1_UPLOAD=1`, off).
+// ---------------------------------------------------------------------------
+
+/// `victory2_s1::SWITCH`, as the environment spells it: upload the pages the title wrote
+/// rather than the ranges a dword diff left. The name is S1's own, and a test pins the two
+/// together — a reader who sets the crate's switch sets this one.
+const S1_SWITCH: &str = "VICTORY2_S1_UPLOAD";
+
+/// `=1`: leave the first page run of every copy out — the falsified run of the counter
+/// [`note_s1`] prints, which must then report the bytes it carried as missed (off by
+/// default; diagnostics builds only, and never with the switch it falsifies off).
+#[cfg(feature = "diagnostics")]
+const S1_DROP_SWITCH: &str = "VICTORY2_S1_UPLOAD_DROP";
+
+/// Whether this submission's sends up are planned by S1's dirty-page path.
+///
+/// Off unless `VICTORY2_S1_UPLOAD=1` — unset, `0`, anything else, or a build without
+/// `diagnostics` (which is where `victory2-s1` is linked) leaves [`take`] the code it was,
+/// byte for byte. `=1` and nothing else is S1's own rule (`victory2_s1::Switches::from_env`),
+/// and a switch named in `VICTORY_AB` changes while the title runs, as the lane's does.
+pub(crate) fn s1_upload() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick(S1_SWITCH) {
+        return on;
+    }
+    // (A build without `diagnostics` does not link `victory2-s1`: there is no page path in
+    // it to plan with, and every copy takes the range path, whatever the variable says.)
+    if !cfg!(feature = "diagnostics") {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| s1_from(std::env::var_os(S1_SWITCH).as_deref()))
+}
+
+/// [`s1_upload`]'s rule for a value a test gives: `1` is on, and nothing else.
+fn s1_from(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_some_and(|v| v == "1")
+}
+
+/// Whether the first page run of a copy is left out ([`S1_DROP_SWITCH`]).
+#[cfg(feature = "diagnostics")]
+fn dropped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(S1_DROP_SWITCH).is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+mod s1_switch_tests {
+    use super::S1_SWITCH;
+    use std::ffi::OsStr;
+
+    /// The default binary sends up the ranges it always did: the switch is on for `1` and
+    /// for nothing else (S1's own rule, so that a value that crate reads as off cannot turn
+    /// the page path on here).
+    #[test]
+    fn the_page_path_is_off_unless_the_switch_is_one() {
+        assert!(!super::s1_from(None), "unset is off");
+        assert!(!super::s1_from(Some(OsStr::new("0"))));
+        assert!(!super::s1_from(Some(OsStr::new("true"))), "`1` and nothing else, as S1 reads it");
+        assert!(!super::s1_from(Some(OsStr::new(""))));
+        assert!(super::s1_from(Some(OsStr::new("1"))));
+        // (The crate's own constant, so the two cannot drift apart: whoever sets
+        // `victory2_s1::SWITCH` sets this switch.)
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(S1_SWITCH, victory2_s1::SWITCH);
     }
 }
 
@@ -339,6 +435,182 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// The bytes of `ranges` that lie in `runs`: both ascending and disjoint (a joined range
+/// list, and a page plan), so one walk of the two.
+///
+/// This is the counter's own arithmetic and the reason it can fail: a run left out, a page
+/// clipped away, a range read as the wrong pages — each shows up here as a byte of the range
+/// path's total that no run holds.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn covered(ranges: &[(usize, usize)], runs: &[(u64, u64)]) -> u64 {
+    let mut sum = 0u64;
+    let mut j = 0usize;
+    for &(from, to) in ranges {
+        let (from, to) = (from as u64, to as u64);
+        // (The runs before this range are behind it: the list is ascending, as a page plan
+        // of ascending ranges is.)
+        while j < runs.len() && runs[j].0 + runs[j].1 <= from {
+            j += 1;
+        }
+        for &(at, bytes) in &runs[j..] {
+            if at >= to {
+                break;
+            }
+            let (lo, hi) = (at.max(from), (at + bytes).min(to));
+            if hi > lo {
+                sum += hi - lo;
+            }
+        }
+    }
+    sum
+}
+
+/// One frame's numbers of the two paths: what the range path would send, what the page path
+/// sends, and how many of those bytes the two have in common.
+///
+/// It is the counter the switch is judged by, so it is a type of its own and is tested
+/// without a device: `common` is the range path's total while no byte is left out, and
+/// `missed` is the one number that must be 0.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Default)]
+struct Bytes {
+    /// The bytes the range path would send: every dirty range's length.
+    old: u64,
+    /// The bytes the page path sends: every page run's length (the pages are coarser, so
+    /// this is the larger of the two, by the page rounding).
+    new: u64,
+    /// The bytes of the ranges that lie in the runs: `old` unless something was left out.
+    common: u64,
+    ranges: u64,
+    runs: u64,
+    /// The copies whose plan said the whole resident, which the range path sent instead.
+    whole: u64,
+    takes: u64,
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+impl Bytes {
+    fn add(&mut self, old: u64, new: u64, common: u64, ranges: usize, runs: usize, whole: bool) {
+        self.old += old;
+        self.new += new;
+        self.common += common;
+        self.ranges += ranges as u64;
+        self.runs += runs as u64;
+        self.whole += u64::from(whole);
+        self.takes += 1;
+    }
+
+    /// What the page path left out of the range path's bytes: 0 unless a byte the title
+    /// wrote did not go up.
+    fn missed(&self) -> u64 {
+        self.old.saturating_sub(self.common)
+    }
+
+    /// The page rounding, as the page path's bytes against the range path's.
+    fn ratio(&self) -> f64 {
+        if self.old > 0 { self.new as f64 / self.old as f64 } else { 0.0 }
+    }
+}
+
+/// The counter of the two paths' bytes, one set a frame: taken by [`take`] for every copy the
+/// page path plans, printed when the frame's number changes, and never touched with the
+/// switch off.
+///
+/// The line prints the numbers that decide whether the page path is a replacement or a loss:
+/// the bytes the range path would send, the bytes the page path sends, the bytes they have in
+/// common (which is the range path's total when no byte was left out), and how many copies
+/// the plan said were whole. A loss is warned about at once, because it is what this switch
+/// must never do.
+#[cfg(feature = "diagnostics")]
+fn note_s1(old: u64, new: u64, common: u64, ranges: usize, runs: usize, whole: bool) {
+    // (The frame, and its numbers: a frame's takes come one after another, and the frame's
+    // number changes at its own wait, so the line holds one frame's takes and no other's.
+    // This take's numbers go in after the line, being the new frame's.)
+    static SLOT: Mutex<(u64, Bytes)> = Mutex::new((0, Bytes { old: 0, new: 0, common: 0, ranges: 0, runs: 0, whole: 0, takes: 0 }));
+    let frame = crate::frame::current();
+    let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.1.takes > 0 && slot.0 != frame {
+        let b = std::mem::take(&mut slot.1);
+        tracing::info!(
+            "the upload's bytes ({} = 1), frame {}: the range path would send {} B in {} ranges; S1's page path \
+             sends {} B in {} page runs ({:.3}x), of which {} B are the range path's bytes and {} B are missed \
+             ({} copies planned whole and sent as ranges); {} takes",
+            S1_SWITCH,
+            slot.0,
+            b.old,
+            b.ranges,
+            b.new,
+            b.runs,
+            b.ratio(),
+            b.common,
+            b.missed(),
+            b.whole,
+            b.takes,
+        );
+        if b.missed() != 0 {
+            tracing::warn!(
+                "the page path left out {} B of what the range path would have sent ({} = 1): a byte of a copy the \
+                 title wrote did not go up, which is the one thing this switch must not do",
+                b.missed(),
+                S1_SWITCH
+            );
+        }
+    }
+    slot.0 = frame;
+    slot.1.add(old, new, common, ranges, runs, whole);
+}
+
+/// One copy's sends as S1's dirty-page path plans them, in the shape the range path builds
+/// ([`Copy`]): the page runs it will record, taken to the submission's own memory, and no
+/// pairs — a page run is never a run of some words.
+///
+/// `None` when the switch is off, when the copy has no card side to clip the pages to, or
+/// when the plan says the whole resident (§3.4's 3/4 rule): those copies take the range path
+/// exactly as they did, and the counter counts the whole-resident ones.
+///
+/// The counter is taken on what this copy will actually record, so that the left-out run of
+/// [`S1_DROP_SWITCH`] is visible in it — a check that cannot fail is not a check.
+fn s1_copy(shadow: &Shadow, ranges: &[(usize, usize)], at: &mut u64) -> Option<Copy> {
+    #[cfg(feature = "diagnostics")]
+    {
+        let (_, _, len) = shadow.card_sides()?;
+        let mut runs = match victory2_s1::plan(len, &Pages::from_ranges(0, ranges)) {
+            Upload::Runs(runs) => runs,
+            // (One range over the copy is not this layer's to send: what the CPU's side
+            // holds is not the copy's bytes where a flight wrote them, so a whole copy could
+            // put back what the card has newer. The range path sends what changed only, and
+            // its bytes are this copy's to the counter too: nothing is missed by it.)
+            Upload::Whole => {
+                let old: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                note_s1(old, old, old, ranges.len(), 0, true);
+                return None;
+            }
+            Upload::Nothing => Vec::new(),
+        };
+        if dropped() && !runs.is_empty() {
+            runs.remove(0);
+        }
+        let old: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+        let new: u64 = runs.iter().map(|&(_, bytes)| bytes).sum();
+        let common = covered(ranges, &runs);
+        let mut copy = Copy { runs: Vec::with_capacity(runs.len()), pairs: (0, 0) };
+        for (offset, bytes) in runs {
+            copy.runs.push((offset as usize, *at, bytes as usize));
+            *at += bytes.next_multiple_of(16);
+        }
+        copy.pairs = (*at, 0);
+        note_s1(old, new, common, ranges.len(), copy.runs.len(), false);
+        Some(copy)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        // (`victory2-s1` is linked only in diagnostics builds: this binary has no page path
+        // to plan with, and the range path is what every copy uses.)
+        let _ = (shadow, ranges, at);
+        None
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -348,7 +620,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    for (shadow, ranges) in dirty {
+        // (`VICTORY2_S1_UPLOAD=1`: the runs are the dirty pages' runs, planned by S1, and
+        // the counter about the two shapes' bytes is taken there. Off: the ranges
+        // themselves, as before.)
+        if s1_upload() && let Some(copy) = s1_copy(shadow, ranges, &mut at) {
+            copies.push(copy);
+            continue;
+        }
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
@@ -367,13 +646,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
+        // (80,000 runs of some words a frame: in pieces of work. A copy the page path
+        // planned has no words — every run of a page is a copy — so its ranges are not
+        // walked for them at all.)
         let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        if copy.pairs.1 > 0 {
+            for ranges in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                if words > 0 {
+                    work.push((from, ranges, to));
+                    to += words * 8;
+                }
             }
         }
     }
@@ -528,5 +811,82 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod s1_tests {
+    use super::covered;
+
+    /// The counter's arithmetic: the bytes of the ranges that the runs hold, and nothing
+    /// else. It is what says the page path lost no byte, so it has to be exact at the ends —
+    /// a run that starts before a range, one that ends inside it, a run that holds nothing.
+    #[test]
+    fn the_bytes_the_two_shapes_have_in_common_are_the_runs_inside_the_ranges() {
+        let ranges = [(100usize, 200usize), (4000, 5000), (9000, 9010)];
+        // (The page plan of those ranges: page 0, pages 0-1, page 2.)
+        let runs = [(0u64, 4096u64), (4096, 4096), (8192, 4096)];
+        assert_eq!(covered(&ranges, &runs), 100 + 1000 + 10, "every byte of the ranges is in a run");
+        // (A run clipped short, as a copy's last page is: the bytes past it are not in any
+        // run, and the counter must not count them.)
+        assert_eq!(covered(&ranges, &[(0, 4096), (4096, 4096), (8192, 100)]), 100 + 1000);
+        // (A run left out, which is the falsified run's arithmetic.)
+        assert_eq!(covered(&ranges[..1], &runs), 100);
+        // (A range that is only part of a page.)
+        assert_eq!(covered(&[(4100, 4104)], &runs), 4);
+        assert_eq!(covered(&[(0, 4096)], &[]), 0, "no run, no byte");
+    }
+
+    /// One frame's counter: the two paths' totals, what they share, and the one number that
+    /// must be 0 — which it is not when a run is left out (the falsified switch's shape).
+    #[test]
+    fn the_counter_of_a_frame_is_both_paths_bytes_and_what_they_have_in_common() {
+        let mut frame = super::Bytes::default();
+        frame.add(100, 4096, 100, 2, 1, false);
+        frame.add(50, 4096, 50, 1, 1, false);
+        assert_eq!((frame.old, frame.new, frame.common), (150, 8192, 150));
+        assert_eq!((frame.ranges, frame.runs, frame.takes), (3, 2, 2));
+        assert_eq!(frame.missed(), 0, "the page path carried every byte the ranges held");
+        assert_eq!(frame.ratio(), 8192.0 / 150.0);
+        // (A copy the plan called whole goes up as its ranges: its bytes count on both
+        // sides, no run of the page path's, and nothing missed.)
+        frame.add(1200, 1200, 1200, 4, 0, true);
+        assert_eq!((frame.old, frame.new, frame.common), (1350, 9392, 1350));
+        assert_eq!((frame.whole, frame.takes, frame.missed()), (1, 3, 0));
+        // (A run left out: the bytes it held are missed, and the counter says so.)
+        frame.add(30, 0, 0, 1, 0, false);
+        assert_eq!(frame.missed(), 30, "the counter can fail");
+    }
+}
+
+/// S1's plan of a dirty range list, without a device: the page runs, and the counter's
+/// `common` equal to the range path's total — the evidence that the page path is a
+/// replacement and not a loss.
+#[cfg(all(test, feature = "diagnostics"))]
+mod s1_plan_tests {
+    use super::covered;
+    use victory2_s1::{PAGE, Pages, Upload, plan};
+
+    #[test]
+    fn the_page_plan_of_a_dirty_range_list_covers_all_of_it() {
+        let len = 1u64 << 20;
+        let ranges = [(0usize, 1usize), (4090, 4100), (8192, 12000), (len as usize - 3, len as usize)];
+        let runs = match plan(len, &Pages::from_ranges(0, &ranges)) {
+            Upload::Runs(runs) => runs,
+            other => panic!("a page plan of a few ranges was {other:?}"),
+        };
+        let old: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+        assert_eq!(covered(&ranges, &runs), old, "every byte the range path would send is in a run");
+        // (The runs are pages: page-aligned, inside the copy, and adjacent pages merged.)
+        for &(at, bytes) in &runs {
+            assert_eq!(at % PAGE, 0, "a run starts at a page");
+            assert!(at + bytes <= len, "and stays inside the copy");
+        }
+        assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "adjacent pages are one run");
+        // (The page unit is coarser than the ranges: the runs hold more bytes than they
+        // send, which is the rounding the line prints beside the two totals.)
+        assert!(runs.iter().map(|&(_, bytes)| bytes).sum::<u64>() > old);
+        // (A run left out, as the falsified switch leaves one: the counter must see it.)
+        assert!(covered(&ranges, &runs[1..]) < old, "the counter can fail");
     }
 }

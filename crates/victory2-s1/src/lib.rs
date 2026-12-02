@@ -74,6 +74,37 @@ impl Pages {
         Self::default()
     }
 
+    /// The pages that hold the bytes `ranges` name, in the reservation's numbering: a
+    /// caller that knows its dirty bytes as `(offset, end)` ranges — the first layer's dword
+    /// diff — arrives at the same page list a caller that is told the pages has (the kernel's
+    /// watch, §2.1), so that one plan serves both.
+    ///
+    /// `base_page` is the resident's first page in the reservation the pages are numbered in,
+    /// so offset `at` of the resident is page `base_page + at / PAGE`. A range is read as the
+    /// pages its bytes lie in — `from / PAGE` to `(to - 1) / PAGE` — never fewer; an empty
+    /// range names none. The bytes between two ranges that share a page go up with the page:
+    /// that is the unit's cost, and why the caller weighs it (§3.4, and the counter the first
+    /// layer prints beside its old path's bytes).
+    pub fn from_ranges(base_page: u64, ranges: &[(usize, usize)]) -> Self {
+        let mut pages: Vec<u64> = Vec::with_capacity(ranges.len());
+        for &(from, to) in ranges {
+            if from >= to {
+                continue;
+            }
+            // (A page count of the bytes, not of the range: the last page of a range that
+            // ends on a page boundary is the one before it.)
+            let first = (from as u64) / PAGE;
+            let last = ((to as u64) - 1) / PAGE;
+            for page in first..=last {
+                pages.push(base_page + page);
+            }
+        }
+        // (Sorted and deduplicated here, so that a range list out of order, or two ranges
+        // in one page, is the page list the kernel's own answer would be: what `runs` and
+        // `clipped` walk has to be ascending and without repeats.)
+        Self::new(base_page, pages)
+    }
+
     /// Did the ask report anything at all?
     pub fn any(&self) -> bool {
         !self.pages.is_empty()
@@ -797,6 +828,29 @@ mod tests {
         assert_eq!(dirty.clipped(PAGE + 100), vec![(0, PAGE + 100)]);
         let past = Pages::new(0, vec![9]);
         assert_eq!(plan(4 * PAGE, &past), Upload::Nothing, "a page past the end sends nothing");
+    }
+
+    #[test]
+    fn a_byte_range_names_the_pages_its_bytes_lie_in() {
+        // (§2.2's unit, from the other source: a caller whose dirty bytes are ranges. One
+        // range inside a page is that page; one that crosses a page boundary is two; two
+        // ranges in one page are one page — and the bytes between them go up with it.)
+        let inside = Pages::from_ranges(0, &[(100, 200)]);
+        assert_eq!(inside.pages(), &[0], "one range inside a page is one page");
+        assert_eq!(inside.runs(), vec![(0, PAGE)], "and one run of the page");
+        let crossing = Pages::from_ranges(0, &[(PAGE as usize - 4, PAGE as usize + 4)]);
+        assert_eq!(crossing.pages(), &[0, 1], "a range over a boundary is two pages");
+        assert_eq!(crossing.runs(), vec![(0, 2 * PAGE)], "and one run, the pages being adjacent");
+        let apart = Pages::from_ranges(0, &[(3000, 3010), (10, 20)]);
+        assert_eq!(apart.pages(), &[0], "two ranges in one page, however they were written down");
+        // (An empty range names no page, and a page past the resident's end is the plan's to
+        // drop, as it is for a declared list.)
+        assert!(!Pages::from_ranges(0, &[(7, 7)]).any());
+        assert_eq!(Pages::from_ranges(0, &[(PAGE as usize, PAGE as usize + 8)]).clipped(PAGE), Vec::new());
+        // (`base_page`: the same byte range seen from a resident that starts one page in.)
+        let second = Pages::from_ranges(100, &[(PAGE as usize, 2 * PAGE as usize)]);
+        assert_eq!(second.pages(), &[101]);
+        assert_eq!(second.runs(), vec![(PAGE, PAGE)], "the resident's own offset, not the reservation's");
     }
 
     #[test]
