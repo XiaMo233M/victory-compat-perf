@@ -19,9 +19,15 @@
 //! [`guard`] is the other half of "only the entries whose bytes changed": where that
 //! answer comes from when the kernel's page watch refuses the heap, what a page of
 //! guards costs to read, and the spread that decides whether it is worth having.
+//!
+//! [`own`] is what both halves become when this layer places the heap itself: a private,
+//! committed, write-watched reservation holding the title's entries, the pages an ask names
+//! turned into runs of entries, and one shader-visible mirror filled from them —
+//! `docs/victory2/b-v1-design.md` §6, built as v0 and exercised by a device test only.
 
 pub mod guard;
 pub mod heap;
+pub mod own;
 
 /// How many entries of a table a binding must write.
 #[derive(Clone, Debug, PartialEq, Eq)]

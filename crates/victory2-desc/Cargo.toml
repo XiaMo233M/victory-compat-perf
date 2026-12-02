@@ -18,11 +18,17 @@ device = ["dep:windows"]
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
+    # (`D3DCompile`: v0's reading kernel, and the only compiler this repository uses.)
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     # (`CreateEventW` is gated behind this one, as in `victory2-dev`: the fence's event.)
     "Win32_Security",
+    # (The reservation v0 places: `VirtualAlloc2`, `GetWriteWatch`, `VirtualFree`.)
+    "Win32_System_Memory",
+    # (`MEM_WRITE_WATCH` and `WRITE_WATCH_FLAG_RESET` live here, not in `Memory`.)
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 
@@ -32,4 +38,10 @@ windows = { workspace = true, optional = true, features = [
 name = "device"
 path = "tests/device.rs"
 # (Built and run only with `--features device`: a workspace test run stays device-free.)
+required-features = ["device"]
+
+[[test]]
+name = "own"
+path = "tests/own.rs"
+# (v0 of B v1: the reservation this layer places, and the mirror it fills.)
 required-features = ["device"]

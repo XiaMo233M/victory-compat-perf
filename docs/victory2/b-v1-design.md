@@ -478,6 +478,68 @@ Also not in v0, and each a later step: any flight arithmetic (§3.2 — there is
 frames in flight), the 75 % rule beyond the first fill, a guard as the source, more than one
 descriptor heap, sampler heaps, the read set, and the lane.
 
+### 6.4 v0 as built, and what it measured
+
+`crates/victory2-desc/src/own.rs` (the reservation, the pages-to-runs arithmetic, the plan, the
+counts, the two switches) and `crates/victory2-desc/tests/own.rs` (the one device test). The
+demonstration switch is `VICTORY2_DESC_OWN`, **off by default and read by nothing** — v0 is a
+device test, not a path the title is on, and with the switch off nothing in this repository
+behaves differently than it did before.
+
+| | as built |
+|---|---|
+| the title's heap | `VirtualAlloc2(MEM_RESERVE \| MEM_COMMIT \| MEM_WRITE_WATCH, PAGE_READWRITE)`: 128 KiB, 4,096 records of 32 B, 32 pages; private, no placeholder, no section, registered in nothing (§1.3's contract 1) |
+| the mirror | `CreateDescriptorHeap(CBV_SRV_UAV, 4096, SHADER_VISIBLE)`, and two 256-byte buffers behind raw SRVs |
+| the ask | one `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` a frame over the reservation; the granularity it reports is asserted to be 4,096 |
+| pages → runs | `page × 128`, `guard::runs(pages, 0)`, one `Segment` a run — no entry join, no compare (§4.3) |
+| the copy | `CopyDescriptorsSimple(4096)` on the fill; `CopyDescriptors` over the runs after it |
+| the card's answer | a compute kernel reads through a table based at slot 7 of the mirror and writes what it read through a root UAV; the readback is the bytes of whichever buffer that descriptor names |
+
+The counts, which are asserted (release, three runs, the same numbers every time):
+
+| frame | pages | runs | copies | entries | the card read |
+|---|---|---|---|---|---|
+| 0, the fill | 32 | 1 | **1** (`CopyDescriptorsSimple(4096)`) | 4,096 | A |
+| 1, one plain 32-byte store into slot 7 | **1** (page 0) | **1** | **1** (`CopyDescriptors`) | **128** | B |
+| 2, nothing stored | 0 | 0 | **0** | 0 | B |
+
+The timers, printed and never asserted (µs, release, the range over three runs):
+
+| frame | `ask_us` | `plan_us` | `copy_us` | `record_us` | `execute_us` |
+|---|---|---|---|---|---|
+| 0 | 8.4–11.1 | 0.3–0.5 | 13.1–14.6 | 7.2–15.0 | 1,709–7,474 |
+| 1 | 1.9–4.0 | 0.4–0.8 | 2.5–6.6 | 0.5–2.0 | 451–714 |
+| 2 | 1.2–2.3 | 0.2–0.3 | 0.0–0.3 | 0.0–0.1 | 742–757 |
+
+What those numbers say, and what they do not:
+
+- **The ask is priced by the pages it names, not by the range it walks.** The same 128 KiB costs
+  8.4–11.1 µs when 32 pages are named and 1.9–4.0 µs when one is. §8's 0.30–0.52 ms for the
+  title's heap is a straight line through a 2 GiB series and v0 cannot confirm it — 128 KiB is
+  300 times smaller — but the page term is the one that dominates, which is what the line assumes.
+- **The copy is the small part.** 4,096 entries in 13.1–14.6 µs is 3.2–3.6 ns an entry, a little
+  over `device.rs`'s 2.5 ns on the same kind of heap (a smaller table and a cold path), and one
+  run of 128 costs 2.5–6.6 µs — the run's own 25 ns is visible at that size, which is what §4.4
+  said would happen.
+- **`execute_us` is the fence, not the loop.** One dispatch and an idle-queue `Signal` and wait is
+  450–760 µs. v0 does not price a frame; it prices the three steps a frame's descriptor work is
+  made of, and the submission is not one of them.
+- **Not measured**: anything at the title's size. 4,096 slots is 1/304 of 1,245,184, one heap is
+  not one flight, and there is no second asker who could steal the page set.
+
+The capability v1 rests on, now measured rather than inferred (§9's item 7, for one descriptor
+kind): **a CPU descriptor handle that is an address in a reservation this layer placed is accepted
+by the driver.** The raw buffer SRV made into slot 7 of the watchable reservation left 13 of its
+32 bytes nonzero, a plain 32-byte store after it made the kernel's watch name page 0, and
+`CopyDescriptors` read that memory into the mirror — after which the card read B. Sampler and
+texture views are not covered by this run.
+
+The falsified run, and its exit code: `VICTORY2_DESC_DROP=1` leaves frame 1's run out of the
+copy, the mirror keeps A's record, and the card reads A (words from `0xA000_0000`) where the test
+requires B (`0xB000_0000`). The test fails at that assertion, exit code 101, and the message names
+slot 7 and page 0. Without the variable the same binary passes. A check that has never failed is
+decoration, so this is the check's own proof.
+
 ## 7. Failure modes, and the switches back
 
 | failure | what the card does | how it is found | the switch |
@@ -618,4 +680,7 @@ measured block whose removal is the design's claim, not a measurement.
    written into the title's heap survives the title's own copies and is what `CopyDescriptors`
    reads. The first layer already writes such records for buffer views
    (`VICTORY_RAW_VIEWS`, "raw twins"), so the shape is proven for one descriptor kind; a sampler
-   and a texture view are the two that are not.
+   and a texture view are the two that are not. **Answered for a raw buffer SRV by v0** (§6.4):
+   the view the runtime made into this layer's reservation is what `CopyDescriptors` read and what
+   the card then followed. A sampler view and a texture view are still open, and so is the case the
+   title copies a record into a slot *itself* rather than under our hand.
