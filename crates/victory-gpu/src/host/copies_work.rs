@@ -1,6 +1,12 @@
 //! What a submission's "copies in the card's memory" (`Host::card_before`) spends
 //! its time on, and what each block worked on: one line every 120 submissions.
 
+    // B's dirty source, measured on the title's own descriptor heap
+    // (`VICTORY2_DESC_GUARD=1`; diagnostics builds only, off by default). Its own
+    // file, because it is its own question: where "which entries changed" can
+    // come from when the kernel's page watch refuses the heap.
+    mod descguard;
+
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     /// The blocks, in the order a submission runs them (of `Host::card_before`, then the
@@ -86,6 +92,9 @@
 
     /// A submission of copies in the card's memory begins.
     pub(super) fn submission() {
+        // B's dirty source, when asked for: guards on the title's descriptor
+        // heap, taken once a frame (`VICTORY2_DESC_GUARD=1`, off by default).
+        descguard::tick();
         if (SUBMISSIONS.fetch_add(1, Relaxed) + 1) % EVERY == 0 {
             report();
         }

@@ -213,6 +213,74 @@ driver (12.5 ns a call at 8 repeats against 67 ns at 4,096) — a frame never do
 the sweep cycles regions, and it is the one place where a plausible way to write this test
 inverts its own answer.
 
+#### B's dirty source, measured: what guards on the title's heap cost, and what they cannot share
+
+B's dirty set can only come from a guard. The title's descriptor heap is a view of a section,
+and the kernel's page watch refuses it — the whole heap and the first page of every one of its
+regions answer `87 ERROR_INVALID_PARAMETER`, 231 asks a frame and not one page (`dcd8f1a`). So
+the question this part answers is what a guard on that heap costs when *this* layer owns it: the
+count of stores a frame trips it, the spread of those, what one fault costs us, and what putting
+the guards back costs. Measured in the product binary
+(`crates/victory-gpu/src/host/copies_work/descguard.rs`, `VICTORY2_DESC_GUARD=1`, diagnostics
+builds, **off by default**), on the title, 240 s with the keys, `E:\vt\t75\v-240.err`, binary
+`6F66A809…`. Time is printed, never asserted.
+
+**The guards on that heap are the first layer's, and a second watcher cannot share them.** This
+part was paid for three times, and all three are structural, not tuning:
+
+| what was tried | what happened |
+|---|---|
+| take the store's fault ourselves, open the 4 KiB page, arm it again a frame | the first layer's descriptor sync never learns the store; its mirror of the title's raw-written tables goes stale; the title dies **at the first heavy frame** (`victory-20261203-004724-19016.crash.log`, frame 1,238, 66 s in) |
+| the same, and feed the first layer's own bookkeeping (`watch::opened_for_writing`) | its `open` drops the block from its protected set while our re-arm makes it read-only again, so the store's **second** fault has no owner: `0xc0000005` write to `0xcdde4e0` — inside the heap — reported the second time with the page *read-write*, at `victory.exe+0x5bf01e`, 114 s in (`E:\vt\t75\g3-240.err`) |
+| take the faults and switch its sync off (`VICTORY_HEAP_SYNC=0`) | the world never loads: 240 s of the menu at 30 fps, 2 blocks a frame (`E:\vt\t75\o-240.err`) — the sync is load-bearing, not an optimisation |
+
+A control run of the same binary with the probe off reaches the world and holds 3,300–5,300
+draws a frame for 150 s (`E:\vt\t75\c-150.err`), so the three failures above are the probe's and
+not the tree's. **What follows for B is a constraint, not a number:** a guard source on the
+title's heap can only be measured beside the first layer by *counting* what that layer's guards
+see; to *own* it, B must also own the mirror the faults feed — which is what this layer is for,
+and what this measurement has to price in pieces.
+
+So the probe registers ahead of the first layer's handler, takes the fault's block and its span,
+and passes the fault on. That measures the count and the read; the protection changes are priced
+at their measured unit cost, **2,815 ns a 64 KiB block** (median of 71 windows in the own-arm
+run, 5,593 the most): a layer that owned the heap pays it once a fault and once a re-arm.
+
+**Heavy windows only** (72 windows, 1,440 frames, 52–165 s in, 2,900–5,300 draws a frame;
+median unless said):
+
+| per frame | B's guard, measured | the first layer's own guards path (`t71`) |
+|---|---|---|
+| stores the guard trips | **154.6** blocks (mean 152.7, max 200.0) | 210.1 64 KiB pages |
+| how they are spread | 53 blocks with **one page only**, 102 with 2–16, most 16: clustered, not scattered | not recorded |
+| bytes read | **9.66 MiB** (max 12.93) | 13.1 MB |
+| read and compare | **3,794 µs** (a word-wise pass at 2.5 GB/s) | 2.54 ms (read + compare) |
+| entries whose bytes changed | **85,422** (7.0% of the 1,245,184 slots) | 9,300 (a lower bound; 244,672 slots looked) |
+| runs at `GAP` = 8 = driver calls | **394** | — |
+| our handling of the faults | 14.07 µs (counting: 90 ns a fault) + **870 µs** of protection work, priced | inside its asking: 2.75 ms |
+| the make | **224 µs**, priced at the measured 2.5 ns an entry + 25 ns a run | 4.06 ms |
+| **total** | **≈ 4.9 ms** = 28.5% of the 17,160 µs a list thread spends rebuilding its tables | **9.35 ms** (2.75 + 2.54 + 4.06) |
+
+**The verdict on decision B's dirty source: it holds, with the compare as the piece to fix.**
+B's whole dirty-source account — the guard's faults, the reading and comparing, the guards put
+back, and the writes themselves — is **4.9 ms a frame**, against the 17,160 µs *one* list thread
+spends rebuilding its tables (and 137,200 µs for the eight), and against the 9.35 ms the first
+layer's own guards path costs for the same heap. Two thirds of B's figure is the read and
+compare (3.8 ms for 9.7 MiB, 2.5 GB/s); the rest is the protection work (0.87 ms) and the make
+(0.22 ms). The old path's "making" — 4.06 ms, which is *building* entries — becomes 0.22 ms
+copied from a heap that already holds them, and that 3.8 ms of difference is the whole of B's
+argument.
+
+**What that leaves unverified, and what would settle it.** The read and compare has not been
+made fast: 2.5 GB/s is the word compare plus writing the shadow, and a pass that only compared
+(a `memcmp`-shaped loop, and the shadow written only where a word did change) should be one to
+two milliseconds cheaper — *an inference, not a measurement*. The kernel's delivery of the
+exception is not in any span above (ours starts at the handler's entry), so the per-fault price
+is a floor by that much. And the count is the first layer's cadence, not B's: a layer that owns
+the heap and its mirror can choose a 4 KiB unit, which on this heap splits the same 9.7 MiB into
+2,400 faults and 16 times the protection calls — at 2,815 ns a call the block unit is the one to
+keep, but that arithmetic is inference from measured unit prices, not a run.
+
 ### C. Threads: the title enqueues and returns
 
 The first layer prepares and submits on the title's thread, so the title waits for

@@ -15,7 +15,12 @@
 //! A table is not one plan, though: a heap has a shape, a history and a card that may be
 //! reading it. [`heap`] takes this rule and answers what a real binding needs — which runs
 //! of entries this frame copies, and in how many calls.
+//!
+//! [`guard`] is the other half of "only the entries whose bytes changed": where that
+//! answer comes from when the kernel's page watch refuses the heap, what a page of
+//! guards costs to read, and the spread that decides whether it is worth having.
 
+pub mod guard;
 pub mod heap;
 
 /// How many entries of a table a binding must write.
