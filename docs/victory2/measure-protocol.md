@@ -211,3 +211,204 @@ that shows fps, ms a frame and draws; a pilot does not.
 - **The first second of a phase is left out of its samples** (the switch's change is not
   instant); a 4 s phase therefore measures about 3 s of frames.
 - **Time numbers are printed, never asserted.** No test in this tree asserts a wall clock.
+
+## The coarse screen: is a switch worth a measurement at all?
+
+The gates above are the right instrument for a candidate that is already believed in, and the
+wrong one for choosing among ten. A deciding run is 3 to 5 minutes and resolves +/- 2 ms a
+frame, which is about 2 % of a heavy frame; ten candidates is most of a day, and the effects
+this fork is chasing are 0.3 to 11 % of a frame, inside that instrument's noise. So there are
+two tiers, and only one of them is allowed to guess:
+
+- **The screen** (`scripts\screen.ps1`): one run, one candidate, 180 s, no instrumentation,
+  fps and microseconds a draw and nothing else. It answers *"is this worth the four gates"*.
+- **The four gates** (the rest of this page): the winner of a screen, measured the way a claim
+  is measured.
+
+The screen does not check the picture, does not pair phases, and does not conclude anything.
+A screen result is a note that says "spend the next hour here", and the note is allowed to be
+wrong: every switch it screens is off by default and reversible, so a false "worth trying"
+costs an hour, while a missed gain costs a day.
+
+### What one run is
+
+```powershell
+# a baseline first, then the candidate, then the grade (one candidate a run)
+scripts\screen.ps1 -Run -Tag base-1
+scripts\screen.ps1 -Run -Tag skip-1 -Set @{VICTORY_SKIP_PIPELINES='5cf00dc39042edaf'} -Baseline base-1
+# grade two records made earlier, or read runs that already exist as logs
+scripts\screen.ps1 -Compare -Baseline base-1 -Tag skip-1
+scripts\screen.ps1 -Read -Log E:\vt\t84\pipes-2.err, E:\vt\t84\pipes-skip.err -Tag pipes-2, pipes-skip
+```
+
+180 seconds, the keys of the way in (`VICTORY_KEYS`, under "Getting to the world quickly"),
+`VICTORY_LOG=warn` with only
+`victory_gpu::host=info` for the frame line, and **no instrumentation**: `VICTORY_GPU_PIPES`,
+`VICTORY_DESC_WORK`, `VICTORY_LATE_WAIT` and the `VICTORY_AB*` phases all cost more than most
+switches save (the pipeline timestamps alone are +38 % of a frame on this scene, below), so a
+screen that left one on would be measuring it. The one exception is a candidate that *is* an
+instrument: `-Set @{VICTORY_GPU_PIPES='1'}` is allowed, and the tool says so in its output.
+
+The command checks that the machine is exclusive before the run, waits for another member's
+run to end (up to `-WaitFor` seconds), kills the title at the end, waits for `victory.exe` to
+be gone, and writes `start=`, the binary's `sha256`, every `VICTORY_*` setting, `pid=` and
+`end=... left=0` into `<tag>.out.meta` beside the log.
+
+**A run is void** when it reached the world zero times (no frame line drew `-WorldDraws`, 1000,
+or more) or fewer than `-MinSamples` (5) times: the way in takes 42 to 204 s, so a 180 s run
+can be all menu. A void run is reported as void, not as a number.
+
+### The three numbers, and the band
+
+| number | what it is |
+|---|---|
+| `fps` | median of the run's world frame lines |
+| `us/draw frame` | median over the world frame lines of `ms a frame / draws a frame` |
+| `us/draw prep` | the same with the line's **preparing** milliseconds (the submit thread's copies, textures and everything before the wait) |
+| `us/draw copies` | printed for information only: the line's copies milliseconds a draw |
+
+The medians are taken over per-line ratios, so they are not the ratio of the medians; say
+which one is quoted. `us/draw copies` is the stage this fork is paying for and is printed to
+watch it move, not to grade on.
+
+**The draws band goes with every number.** A frame carries a fixed cost and the draws divide
+it, so `us/draw` is a property of the band before it is a property of a switch. This is not
+theory: two baseline runs of *one* binary with *nothing* changed, 180 s each, half an hour
+apart, came out **49.08 and 25.59 us/draw (-47.9 %)** because one drew 3,692 draws a frame
+and the other 4,561. Bands are `menu` (< 1000), `1k-2k`, `2k-3k`, `3k-4k`, `4k-6k`, `6k-9k`,
+`9k+`, and the record keeps the run's draws median, its range and its band.
+
+Within one band, two runs of one binary are much steadier: four runs of one binary in `t81`
+spanned 29.3 to 32.9 us/draw a frame, about **+/- 5 %** either side of the median.
+
+The screen's policy on a mismatch is the team's, not the protocol's: a comparison across two
+bands, or across two executables, is **warned about and still graded** (a false "worth
+trying" is cheap), and `-Strict` turns that warning into a refusal. The binary's `sha256` is
+checked for the same reason as the band: the diag build is rebuilt by whoever is working in
+the tree, and it changed under this screen's own batch (`D789C390...` to `482696E3...` between
+the third and the fourth run). A delta across two binaries has the layer's changes in it as
+well as the switch's.
+
+### The rule
+
+| \|delta us/draw\| | verdict | what it means |
+|---|---|---|
+| >= 20 % | **send-to-precise** | worth the four gates; the run is written to the provisional list |
+| 5 to 20 % | **needs-precise** | the gates must decide; **this is not a result** |
+| < 5 % | **drop** | not worth the time |
+
+The larger of the two `us/draw` deltas decides, because a switch can be cheap on one side of
+the frame and dear on the other (`VICTORY2_LANE` moves microseconds from the submit thread's
+preparing into the list's wait, and the two metrics disagree in sign). fps is printed and is
+not graded: on this title it moves with `us/draw frame` and the draws folded in, and it is
+noisier. The thresholds are `-SendCut` and `-KeepCut`.
+
+**A switch that makes the frame worse is graded the same way as one that makes it better**:
+the size of the delta is what sends it to the gates, and its sign says which direction the
+price is in.
+
+### A screen win is not a result
+
+A line in the provisional list (`E:\vt\screen\wins.tsv` by default: when, tag, switches,
+metric, delta %, draws band, seconds, sha256, `UNCONFIRMED`) means *worth the time*, never
+*true*. The path from there, and it is the only path:
+
+1. **screen** a candidate (minutes);
+2. it lands on the provisional list, marked `UNCONFIRMED`;
+3. when the direction of the work has converged, the survivors go through the four gates of
+   this page — scene fingerprint, saves gate, a resolution;
+4. only then may a switch be turned on by default, and only with a picture checked by a
+   person (part 5's blind spot).
+
+Nothing on the list may be quoted as a saving. The list exists so that a screen's arithmetic
+stays visible later, not so that it becomes a claim.
+
+### The four known effects, predicted and measured
+
+The screen is only worth using if it grades effects whose size is already known the way the
+book says. Four such switches exist. Predicted is what the project's earlier runs priced;
+measured is what the screen reads out of a run (`E:\vt\screen\<tag>.json`, 180 s, one run a
+side, 2026-12-03).
+
+| # | candidate | predicted | measured (same band and binary) | screen verdict |
+|---|---|---|---|---|
+| 1 | `VICTORY_SKIP_PIPELINES=5cf00dc39042edaf` | card -8 % (`t84`: 84.5 to 77.7 ms) | **-5.3 %** us/draw frame, -2.4 % preparing (`t84` same-binary pair, 270 s, both `3k-4k`) | **needs-precise** |
+| 2 | `VICTORY_GPU_PIPES=1` | +11 % (the instrument's own cost, `t86`) | **+38.5 %** frame, +25.4 % preparing (screen `base-3` to `pipes-1`, both `4k-6k`, one binary) | **send-to-precise** |
+| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms (-2 %) | **+431 %** frame, **+1124 %** preparing, 1.2 fps (screen `base-1` to `refresh-1`, both `3k-4k`, one binary) | **send-to-precise** |
+| 4 | `VICTORY2_S1_UPLOAD=1` | -0.3 ms | **+3.1 %** frame, +3.2 % preparing (`t81`: four runs a side, one binary, both `3k-4k`, pooled by hand from the four records `-Read` writes) | **drop** |
+
+The screen's own runs, for the record:
+
+| tag | switch | world lines | draws median | band | fps | us/draw frame | us/draw prep | sha256 |
+|---|---|---|---|---|---|---|---|---|
+| `base-1` | - | 23 | 3462 | 3k-4k | 7.8 | 45.25 | 16.936 | D789C390 |
+| `skip-1` | SKIP_PIPELINES | 22 | 4798 | 4k-6k | 8.7 | 31.11 | 16.514 | D789C390 |
+| `refresh-1` | REFRESH_KERNEL | 20 | 3645 | 3k-4k | 1.2 | 240.45 | 207.274 | D789C390 |
+| `s1-1` | S1_UPLOAD | 25 | 4770 | 4k-6k | 6.2 | 35.08 | 16.729 | D789C390 |
+| `base-2` | - | 25 | 3692 | 3k-4k | 7.8 | 49.08 | 16.210 | 482696E3 |
+| `base-3` | - | 27 | 4561 | 4k-6k | 9.4 | 25.59 | 12.817 | 482696E3 |
+| `pipes-1` | GPU_PIPES | 23 | 4516 | 4k-6k | 7.0 | 35.43 | 16.073 | 482696E3 |
+
+Rows 1 and 4 are the archive's same-binary pairs, because the screen's own runs for those two
+landed in a different band from their baseline (`skip-1` and `s1-1` drew 4,798 and 4,770 a
+frame against `base-1`'s 3,462), and the cross-band delta there is -31 % and -22 % for two
+switches whose measured effects are 5 % and 3 %: the band does that, not the switch.
+
+The archive rows are not read by eye: `scripts\screen.ps1 -Read -Log <a.err>, <b.err>` writes
+the same records the screen writes, and `-Compare` grades them. Run on `t84`'s own pair it
+gives `pipes-2` 62.95 us/draw at 3,436 draws and `pipes-skip` 59.63 at 3,368 -- -5.28 %, the
+number in row 1 -- from two runs of one binary in one band.
+
+### What the calibration says
+
+**Two of the four come out the way the project expected, two do not, and both misses are the
+rule's arithmetic or the tree, not a fault in the tool.**
+
+- **The 20 % floor is above every known effect.** The four are 0.3 % to 11 % of a frame, so a
+  screen whose "worth the gates" line is 20 % cannot certify an 8 % lever:
+  `VICTORY_SKIP_PIPELINES` measured -5.3 % and grades `needs-precise`, where the request that
+  asked for this screen expected `send-to-precise`. With `-SendCut 5` all four come out
+  exactly as that request's table says (5.3 % sends, 38 % sends, 2.2 % drops, 3 % drops),
+  which is the calibration to use if the screen is to rank small levers at all. It is not the
+  default, because the in-band spread is about +/- 5 % and a 5 % line files noise as a win.
+- **`VICTORY_REFRESH_KERNEL=1` is not a -2 % switch in this tree.** It reads as a 12x
+  regression: 1.2 fps, 821 ms a frame, 207 us/draw of preparing against 16.9. The book's
+  -2.4 ms was priced for the kernel's answer replacing the page walk; the builds this screen
+  ran carry the in-flight refresh-and-watch work, so this row is not a verdict on the kernel.
+  It is a verdict on the tree: do not turn this switch on, and re-run it on a clean commit.
+- **The instrument is not free.** `VICTORY_GPU_PIPES=1` read +38.5 % of a frame here, against
+  the +11 % an earlier paired run priced (`t86`: 89.15 against 79.75 ms of card time). Either
+  the timestamps cost more on this scene, or the two runs saw different moments of the walk;
+  they are one band and one binary, so the honest reading is "at least +11 %, up to +38 %,
+  needs a repeat". Either way: instrumentation stays off in timed runs.
+- **A drop is a drop.** `VICTORY2_S1_UPLOAD=1` was priced at -0.3 ms before and reads +3 % now;
+  both are under the floor, and the switch stays off (`t81` had already rejected it).
+
+### First round: five candidates to screen
+
+The four known effects double as the screen's calibration; the fifth is the lever this fork is
+actually chasing. The expected magnitudes are the earlier runs' prices, not hopes.
+
+| # | switch | expected magnitude | if it screens as a win |
+|---|---|---|---|
+| 1 | `VICTORY_SKIP_PIPELINES=5cf00dc39042edaf` | card -8 %, frame -5 to -6 % | the top compute is 9.4 ms a frame (10 %), and the three 57,600-group computes are 12.8 ms together (15 %): merge them into one dispatch (`t86`), then screen again |
+| 2 | `VICTORY_GPU_PIPES=1` | +11 % of a frame (measured +38 % once) | nothing to adopt: it is the instrument's price list, and its answer is that instrumentation stays off in timed runs |
+| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms by the book, +431 % in this tree | a clean-commit repeat first; if the regression holds, the kernel's answer is not the lever it was priced as; if it turns negative, the four gates and then the picture |
+| 4 | `VICTORY2_S1_UPLOAD=1` | -0.3 ms | nothing: already rejected (`t81`); keep it as the screen's "must drop" control |
+| 5 | `VICTORY2_LANE=1` | copies off the submit thread: -4 to -11 % of preparing | the copies accounting is then not the submit thread's cost at all, and the next block is `lists' steps` (16.7 ms). Screen `VICTORY_HEAP_SYNC_SEND=1` (6 to 11 ms of waiting) next, after the fence bug of `t18` is fixed |
+
+### Traps this section exists to stop
+
+- **A screen number is not a saving.** It is a decision to spend an hour. Never quote one in a
+  design note without `UNCONFIRMED` and its band.
+- **`us/draw` across bands is a picture of the band.** Two baselines of one binary, nothing
+  changed, read -47.9 % between bands. Compare inside a band or not at all (the tool warns;
+  `-Strict` refuses).
+- **Runs of two binaries are two layers.** Check the `sha256` in the record; the diag build is
+  rebuilt by whoever is in the tree, and it changed inside one batch.
+- **`preparing` is the submit thread, not the frame.** A 128 ms frame can hold 65 ms of
+  preparing and 20 ms on the card; the copies stage's 23.5 ms in `base-1` is 18 % of the frame
+  and is where this fork's target sits.
+- **A 180 s run can be all menu.** 42 to 204 s is the way in; a void run says so.
+- **An instrument's cost is a candidate, not a setting.** Screen it once with `-Set`, and never
+  leave it on in another candidate's run.
