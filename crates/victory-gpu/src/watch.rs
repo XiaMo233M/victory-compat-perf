@@ -814,6 +814,78 @@ pub(crate) fn nothing_new_why(start: usize, end: usize, base: usize, copied: &[u
     0
 }
 
+/// The pages of `[start, end)` that [`nothing_new`]'s last condition judges dirty — those the
+/// journal names with a write newer than the copy's take — appended to `dirty` in order: `Some(true)`
+/// when it judges none, `Some(false)` when it judges some, `None` when it could not answer without an
+/// asking (then nothing is appended). For the checks that stand beside a kernel ask
+/// (`crate::host::kernelrefresh`): the same pages, one walk, to be compared.
+pub(crate) fn dirt(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, dirty: &mut Vec<usize>) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return None;
+    }
+    let taken = first.checked_sub(base).and_then(|from| copied.get(from..last - base))?;
+    if ranged == 0 && taken.iter().any(|&at| at == 0) {
+        // (A page never taken has no write newer than its take: the walk's
+        // answer is not a set of pages, so this is not one either.)
+        return None;
+    }
+    for (&page, &write) in j.written.range(first..last) {
+        if write > taken[page - first].max(ranged) {
+            dirty.push(page);
+        }
+    }
+    Some(dirty.is_empty())
+}
+
+/// With `cfg(test)`: the journal filled for a measurement — `pages` named, the
+/// ahead window over `[base, end)` — so a benchmark of the kernel's answer
+/// against the walk (`crate::host::kernelrefresh`) compares like with like.
+#[cfg(test)]
+pub(crate) fn bench_journal(pages: &[usize], base: usize, end: usize, version: u64) {
+    let mut j = journal_mut();
+    j.written.clear();
+    j.ahead.clear();
+    for &page in pages {
+        j.written.insert(page, version);
+    }
+    j.ahead.push((base, end));
+    j.ahead_asked = 1;
+}
+
+/// The kernel's answer for `[base, base + len)` (`GetWriteWatch`): the pages it says were written/// since the range was last asked about, as addresses in `found`, and how many; or its code when it
+/// refuses — 87 for a range no reservation made with `MEM_WRITE_WATCH` covers (a section's view, a
+/// placeholder, memory that is not watched at all). `reset` clears what it names, so a range has one
+/// resetting asker; this is the peek (no reset) a second reader must use.
+pub(crate) fn ask_kernel(base: usize, len: usize, reset: bool, found: &mut Vec<usize>) -> Result<usize, u32> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let want = len.div_ceil(KERNEL_PAGE) + 1;
+    if found.len() < want {
+        found.resize(want, 0);
+    }
+    let mut count = found.len();
+    let mut granularity = 0;
+    // SAFETY: `found` holds `count` entries, and `base`..`base + len` is a range of title memory the
+    // kernel answers about (a range no watched reservation covers is answered with a code, not read).
+    let code = unsafe {
+        GetWriteWatch(
+            if reset { WRITE_WATCH_FLAG_RESET } else { 0 },
+            base as *const _,
+            len,
+            found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if code != 0 {
+        return Err(code);
+    }
+    Ok(count.min(found.len()))
+}
+
 /// What a watch of a chunk at a time would cost: of the chunks a range of `start` to `end` covers
 /// (`pages_a_chunk` pages each), how many have any page the journal names at all. A chunk with no
 /// page named can be answered without walking its pages (`VICTORY_WATCH_STAMPS=1` measures this,
@@ -4481,7 +4553,7 @@ mod many_askers_tests {
 /// `cargo test -p victory-gpu --features diagnostics bench_nothing_new -- --ignored --nocapture`
 #[cfg(test)]
 mod bench_nothing_new {
-    use super::{journal_mut, nothing_new, PAGE};
+    use super::{journal, journal_mut, nothing_new, PAGE};
 
     #[test]
     #[ignore]
@@ -4567,6 +4639,201 @@ mod bench_nothing_new {
                     now - after,
                     (now - after) * CHECKS / 1e6
                 );
+            }
+        }
+    }
+
+    /// What the kernel's own answer costs beside the page walk it would
+    /// replace (`crate::host::kernelrefresh`): a 38 MiB write-watched
+    /// reservation with 1.3 % of its 64 KiB pages written, asked whole and
+    /// asked a range at a time; and `nothing_new` over the same range, as it is
+    /// today (the walk) and by the two shapes a kernel answer allows (only the
+    /// pages the journal names; the journal's last write in the range).
+    ///
+    /// `cargo test -p victory-gpu --features diagnostics --release -- bench_nothing_new::what_a_kernel_ask_costs --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_a_kernel_ask_costs() {
+        use windows_sys::Win32::System::Memory::{GetWriteWatch, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        /// The kernel's own page.
+        const KP: usize = 4096;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        /// The heap the task measured: 9,728 pages of 4 KiB.
+        const BYTES: usize = 39_852_032;
+        let pages = BYTES / PAGE;
+        // SAFETY: a plain allocation of our own, written and asked by us.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), BYTES, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0, "the reservation");
+        // 1.3 % of the pages written (86-100 MB of 7.4 GB), one byte each.
+        let mut dirty = Vec::new();
+        for p in (0..pages).step_by(77) {
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::write_volatile((at + p * PAGE) as *mut u8, 1) };
+            dirty.push(p);
+        }
+        let mut buffer = vec![0usize; (BYTES / KP) + 1];
+        let mut ask = |offset: usize, len: usize, reset: bool| {
+            let mut count = buffer.len();
+            let mut granularity = 0;
+            // SAFETY: the buffer holds `count` entries, and the range is inside
+            // the watch-watched reservation.
+            let failed = unsafe {
+                GetWriteWatch(
+                    u32::from(reset),
+                    (at + offset) as *const _,
+                    len,
+                    buffer.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            assert_eq!(failed, 0, "the kernel answers for a watched reservation");
+            count
+        };
+        let n = 20;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            ask(0, BYTES, false);
+        }
+        let whole = t.elapsed().as_nanos() as f64 / n as f64 / 1e3;
+        let named = ask(0, BYTES, false);
+        println!(
+            "the whole 38 MiB heap asked (flags 0): {whole:.1} us a call, {:.1} ns a page of its {} pages, {} pages named",
+            whole * 1e3 / pages as f64,
+            pages,
+            named
+        );
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            ask(0, BYTES, true);
+        }
+        let reset = t.elapsed().as_nanos() as f64 / n as f64 / 1e3;
+        println!("the same asked with WRITE_WATCH_FLAG_RESET: {reset:.1} us a call (it clears what it names)");
+        // A range at a time: the width a refresh check has (9-16 pages and more).
+        for width in [4usize, 16, 64, 256] {
+            let mut named = 0;
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                named = ask(((100 + i * 300) % (pages - width)) * PAGE, width * PAGE, false);
+            }
+            let us = t.elapsed().as_nanos() as f64 / n as f64 / 1e3;
+            println!("  a range of {width:>3} pages asked: {us:>7.2} us a call ({named} pages named)");
+        }
+        // The journal as the ask above would leave it: only the pages written.
+        let base = 0x40_0000usize / PAGE;
+        {
+            let mut j = journal_mut();
+            j.written.clear();
+            j.ahead.clear();
+            for p in 0..pages {
+                if p % 77 == 0 {
+                    j.written.insert(base + p, 1);
+                }
+            }
+            j.ahead.push((base, base + pages));
+            j.ahead_asked = 1;
+        }
+        let copied = vec![5u64; pages];
+        let start = (base + 100) * PAGE;
+        let n = 200_000usize;
+        println!("a check over the same journal (1.3 % of the pages named), {} pages:", "width");
+        println!("{:>5} {:>12} {:>12} {:>12}", "width", "the walk", "dirt only", "one lookup");
+        for width in [1usize, 4, 9, 16, 64, 256] {
+            let end = start + width * PAGE;
+            let t = std::time::Instant::now();
+            let mut said = 0usize;
+            for _ in 0..n {
+                if nothing_new(start, end, base, &copied, 5) {
+                    said += 1;
+                }
+            }
+            let walk = t.elapsed().as_nanos() as f64 / n as f64;
+            // The pages the journal names, and nothing else: what a whole take
+            // (`ranged != 0`) makes of the same question.
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            let t = std::time::Instant::now();
+            let mut said_dirt = 0usize;
+            for _ in 0..n {
+                let j = journal();
+                let taken = &copied[first - base..last - base];
+                let nothing = j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(5));
+                if nothing {
+                    said_dirt += 1;
+                }
+            }
+            let dirt = t.elapsed().as_nanos() as f64 / n as f64;
+            // What the kernel's answer costs once it is a set to look in: the
+            // journal's last write in the range (a whole take makes every page
+            // of it at the same asking).
+            let t = std::time::Instant::now();
+            let mut said_one = 0usize;
+            for _ in 0..n {
+                let j = journal();
+                let nothing = match j.written.range(..last).next_back() {
+                    Some((&page, &write)) if page >= first && write > 5 => false,
+                    _ => true,
+                };
+                if nothing {
+                    said_one += 1;
+                }
+            }
+            let one = t.elapsed().as_nanos() as f64 / n as f64;
+            println!("{width:>5} {walk:>9.0} ns {dirt:>9.0} ns {one:>9.0} ns  ({said} / {said_dirt} / {said_one} said nothing new)");
+        }
+        assert_eq!(ask(0, BYTES, false), dirty.len(), "the pages the writes made");
+        drop(dirty);
+    }
+
+    /// The same check against a journal the size a run's is (every page the
+    /// title has written since it was last asked, the whole heap and more):
+    /// the walk's price is the map's positioning as much as its entries, so a
+    /// small journal measures the wrong thing.
+    ///
+    /// `cargo test -p victory-gpu --features diagnostics --release -- bench_nothing_new::cost_against_a_runs_journal -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn cost_against_a_runs_journal() {
+        for entries in [1_000usize, 100_000, 1_000_000] {
+            let base = 0x40_0000usize / PAGE;
+            {
+                let mut j = journal_mut();
+                j.written.clear();
+                j.ahead.clear();
+                // Every page named, a fifth of them: the journal of a frame
+                // that wrote some 86-100 MB of a heap spread over 1.8 M pages.
+                for p in (0..entries).filter(|p| p % 5 == 0) {
+                    j.written.insert(base + p, 1);
+                }
+                j.ahead.push((base, base + entries));
+                j.ahead_asked = 1;
+            }
+            let copied = vec![5u64; entries];
+            let start = (base + 100) * PAGE;
+            let n = 200_000usize;
+            println!("a journal of {} pages ({} named):", entries, entries.div_ceil(5));
+            for width in [1usize, 7, 16, 64, 256] {
+                let end = start + width * PAGE;
+                let t = std::time::Instant::now();
+                let mut said = 0usize;
+                for _ in 0..n {
+                    if nothing_new(start, end, base, &copied, 5) {
+                        said += 1;
+                    }
+                }
+                let ns = t.elapsed().as_nanos() as f64 / n as f64;
+                // The pages the journal names in the range, and nothing else.
+                let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+                let t = std::time::Instant::now();
+                let mut said_dirt = 0usize;
+                for _ in 0..n {
+                    let j = journal();
+                    let taken = &copied[first - base..last - base];
+                    if j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(5)) {
+                        said_dirt += 1;
+                    }
+                }
+                let dirt = t.elapsed().as_nanos() as f64 / n as f64;
+                println!("  {width:>3} pages: the walk {ns:>7.0} ns, the pages the journal names {dirt:>7.0} ns ({said}/{said_dirt} said nothing)");
             }
         }
     }
