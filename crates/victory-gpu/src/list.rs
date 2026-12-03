@@ -783,6 +783,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         if count > 0 {
             with_state(this, |_, state| state.synced());
+            #[cfg(feature = "diagnostics")]
+            crate::host::pipes::barrier();
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -826,6 +828,8 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        #[cfg(feature = "diagnostics")]
+        crate::host::pipes::transition();
     }
 }
 
@@ -2143,6 +2147,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        crate::host::pipes::group();
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }

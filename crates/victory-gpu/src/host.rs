@@ -1128,6 +1128,9 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_GPU_PIPES`: one at each pipeline change ([`pipes`]).
+    #[cfg(feature = "diagnostics")]
+    pipes: OnceLock<Option<pipes::Pipes>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3688,6 +3691,9 @@ pub(crate) mod indirects;
 pub(crate) mod kernelrefresh;
 #[cfg(feature = "diagnostics")]
 mod panel;
+/// Per-pipeline time on the card (`VICTORY_GPU_PIPES=1`).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod pipes;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, send_gap, words_under};
@@ -5353,6 +5359,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                pipes: OnceLock::new(),
             })
         }
     }
@@ -7352,6 +7360,8 @@ impl Host {
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
+        pipes::card_us(gpu.as_micros() as u64);
+        #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
@@ -7807,6 +7817,8 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
+        pipes::close(self);
+        #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
@@ -7862,6 +7874,12 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Every submission of the list has been waited for: its pipeline runs
+        // can be read here, whichever path sent them.
+        #[cfg(feature = "diagnostics")]
+        pipes::read(self);
+        #[cfg(feature = "diagnostics")]
+        pipes::reset(self);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -8348,6 +8366,8 @@ impl HostList {
     /// the list is reset, and its name noted, the first time only (a kept
     /// pipeline's address names no other).
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        #[cfg(feature = "diagnostics")]
+        pipes::bound(self, name, pso.as_raw() as usize);
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
@@ -11269,6 +11289,8 @@ impl Meter {
         card_clock_line(frames, ms);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
+        #[cfg(feature = "diagnostics")]
+        pipes::line(frames);
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
