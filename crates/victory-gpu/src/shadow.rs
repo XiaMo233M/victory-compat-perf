@@ -52,6 +52,11 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// The asking after which the whole copy was last taken (`0`: never), as
+    /// `ranged` has it for one range: read without a lock by the kernel's page
+    /// watch ([`crate::host::kernelrefresh`]), which may answer for a range
+    /// only when every page of the copy has been taken at least once.
+    whole_taken: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3386,6 +3391,14 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Whether the kernel watches this copy's memory (its pages are its own
+    /// private, watched reservation), so an asking about them can be answered:
+    /// a copy whose ranges are guarded view memory cannot
+    /// (`crate::host::kernelrefresh`, `VICTORY_REFRESH_KERNEL`).
+    pub(crate) fn write_watched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == 1
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)
@@ -3471,6 +3484,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             chunk_floor: Mutex::new(vec![0; (pages as usize).div_ceil(16)]),
             ranged: Mutex::default(),
+            whole_taken: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_len: std::sync::atomic::AtomicUsize::new(0),
@@ -4265,6 +4279,37 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         let entered = std::time::Instant::now();
+        // The kernel's answer first (`VICTORY_REFRESH_KERNEL`, off): the flush
+        // asked the kernel once about the pages of all the ranges it is about
+        // to check, so a range inside that asking and a copy taken whole needs
+        // no walk and no lock (`crate::host::kernelrefresh`). Every other check
+        // walks, as it always did. The `pending` count is read as the atomic it
+        // is kept as: a range shaders are writing must not be answered here.
+        // Only memory the kernel watches (1, not `GUARDED`): a view of a
+        // section is not in its watch, so its pages would be reported clean.
+        if crate::host::kernelrefresh::mode() != 0
+            && self.watched.load(Ordering::Relaxed) == 1
+            && self.pending_len.load(Ordering::Relaxed) == 0
+            && self.whole_taken.load(Ordering::Relaxed) != 0
+        {
+            if let Some(nothing) = crate::host::kernelrefresh::fast(from, to, true) {
+                if crate::host::kernelrefresh::comparing() {
+                    // (`=2`: the walk is worked out beside it and the two page
+                    // sets compared. It takes the locks the answer above did
+                    // not; that is the point of measuring rather than trusting.)
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranged = self.ranged(from, to);
+                    crate::host::kernelrefresh::compare(from, to, start / PAGE, &copied, ranged);
+                }
+                #[cfg(feature = "diagnostics")]
+                if nothing {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return nothing;
+            }
+        }
         // Around ranges shaders are writing the refresh asks gap by gap.
         let pending_hit =
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from);
@@ -4449,6 +4494,12 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
+        // (For the kernel's page watch: a range that covers the whole copy took
+        // every one of its pages, and a check of any of them may then be
+        // answered from the kernel's asking.)
+        if from == self.start as usize && to == (self.start + self.len) as usize {
+            self.whole_taken.store(now, Ordering::Relaxed);
+        }
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and

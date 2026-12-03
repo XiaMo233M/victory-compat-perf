@@ -3683,6 +3683,9 @@ use resident::wait_resident;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
+/// The kernel's page watch standing in for the page walk at a refresh's
+/// decision (`VICTORY_REFRESH_KERNEL`, off).
+pub(crate) mod kernelrefresh;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
@@ -9935,6 +9938,11 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         let (mut nothing_ns, mut update_ns) = (0u64, 0u64);
         let light = crate::watch::light();
+        // One kernel asking about the pages of these checks
+        // (`VICTORY_REFRESH_KERNEL`, off).
+        if crate::host::kernelrefresh::mode() != 0 {
+            crate::host::kernelrefresh::begin(ranges);
+        }
         for &(from, to) in ranges {
             #[cfg(feature = "diagnostics")]
             let checked = std::time::Instant::now();
@@ -9955,6 +9963,7 @@ impl Batch {
                 }
             }
         }
+        crate::host::kernelrefresh::end();
         #[cfg(feature = "diagnostics")]
         {
             let ns = started.elapsed().as_nanos() as u64;
@@ -10060,6 +10069,11 @@ impl Batch {
         spans.iter().for_each(|(_, from, to)| note_width(*from, *to));
         #[cfg(feature = "diagnostics")]
         front_work::block(front_work::WIDTH, width_at);
+        // One kernel asking about the pages all the checks below are about
+        // (`VICTORY_REFRESH_KERNEL`, off: the walk decides as it always did).
+        let kernel_ranges: Vec<(usize, usize)> =
+            if crate::host::kernelrefresh::mode() != 0 { spans.iter().map(|(_, from, to)| (*from, *to)).collect() } else { Vec::new() };
+        let _kernel_at = crate::host::kernelrefresh::begin(&kernel_ranges);
         // (The walk of the steps is not in the refreshes' time as the preparing
         // line counts it — that starts below —, but it is in the lists' steps.)
         #[cfg(feature = "diagnostics")]
@@ -10108,6 +10122,9 @@ impl Batch {
         FLUSHES[2].fetch_add(dropped as u64, Ordering::Relaxed);
         #[cfg(not(feature = "diagnostics"))]
         let _ = dropped;
+        // (The ask was for these checks; the copies that follow ask the kernel
+        // themselves.)
+        crate::host::kernelrefresh::end();
         #[cfg(feature = "diagnostics")]
         let ask_at = std::time::Instant::now();
         let ahead = spans.len() > 1;
@@ -10340,6 +10357,14 @@ impl Batch {
             // the refresh.)
             #[cfg(feature = "diagnostics")]
             self.refreshes.iter().for_each(|(_, from, to)| note_width(*from, *to));
+            // One kernel asking about the pages every check below is about
+            // (`VICTORY_REFRESH_KERNEL`, off).
+            let kernel_ranges: Vec<(usize, usize)> = if crate::host::kernelrefresh::mode() != 0 {
+                self.refreshes.iter().map(|(_, from, to)| (*from, *to)).collect()
+            } else {
+                Vec::new()
+            };
+            let _kernel_at = crate::host::kernelrefresh::begin(&kernel_ranges);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let (all, mut nothing) = (self.refreshes.len(), 0u64);
@@ -10355,6 +10380,7 @@ impl Batch {
                 new
             });
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            crate::host::kernelrefresh::end();
             #[cfg(feature = "diagnostics")]
             {
                 FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
