@@ -512,6 +512,72 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
+/// Dropped work by pipeline, a frame at a time (`VICTORY_DROP_REPORT=1`, off
+/// by default): the `once!` lines name a program once, which says nothing
+/// about how much work it costs a frame. This counts every drop by the
+/// pipeline's stage and hashes, and prints one line a program when the frame
+/// changes, with the frame's total beside it — so the share of a frame's
+/// draws that never ran can be read against the frame line's own count.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod drop_report {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Whether drops are counted (`VICTORY_DROP_REPORT` set to `1`).
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_DROP_REPORT").is_ok_and(|v| v == "1"))
+    }
+
+    /// The frame the counts belong to, and the frame they were printed for.
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    /// (stage and hashes, count) for the frame being counted.
+    static BY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+    /// One drop of a pipeline named `what` (its stage and hashes).
+    pub(crate) fn drop(what: String) {
+        if !on() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let was = FRAME.load(Ordering::Relaxed);
+        if was != frame {
+            // (A new frame: what the last one dropped is a result now.)
+            if was != u64::MAX {
+                print(was);
+            }
+            FRAME.store(frame, Ordering::Relaxed);
+        }
+        TOTAL.fetch_add(1, Ordering::Relaxed);
+        let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+        match by.iter_mut().find(|(k, _)| *k == what) {
+            Some((_, n)) => *n += 1,
+            None => by.push((what, 1)),
+        }
+    }
+
+    fn print(frame: u64) {
+        let total = TOTAL.swap(0, Ordering::Relaxed);
+        let mut by = std::mem::take(&mut *BY.lock().unwrap_or_else(|e| e.into_inner()));
+        by.retain(|(_, n)| *n > 0);
+        by.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let draws = crate::draw::dispatched();
+        tracing::info!(
+            frame,
+            dropped = total,
+            dispatched = draws,
+            programs = by.len(),
+            "work dropped for want of a host pipeline: one line a pipeline"
+        );
+        for (what, n) in by {
+            tracing::info!(frame, what = %what, n, share_of_dropped = n as f64 / total.max(1) as f64,
+                "  dropped, by program");
+        }
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -525,7 +591,8 @@ pub(crate) fn note_drop(this: This) {
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
-        note_why(why);
+        note_why(why.clone());
+        drop_report::drop(why);
     }
 }
 
