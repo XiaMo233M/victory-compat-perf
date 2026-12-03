@@ -783,8 +783,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         if count > 0 {
             with_state(this, |_, state| state.synced());
-            #[cfg(feature = "diagnostics")]
-            crate::host::pipes::barrier();
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -812,8 +810,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            let record = || {
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host) }
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::host::pipes::op(list, crate::host::pipes::Op::Barrier, record);
+            #[cfg(not(feature = "diagnostics"))]
+            record();
         }
     }
     0
@@ -826,10 +830,14 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let record = || {
+            // SAFETY: an open list and a live texture.
+            unsafe { list.list.ResourceBarrier(&[barrier]) }
+        };
         #[cfg(feature = "diagnostics")]
-        crate::host::pipes::transition();
+        crate::host::pipes::op(list, crate::host::pipes::Op::Transition, record);
+        #[cfg(not(feature = "diagnostics"))]
+        record();
     }
 }
 
@@ -957,8 +965,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            let copy = || {
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.CopyResource(to, from) }
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::host::pipes::op(list, crate::host::pipes::Op::Copy, copy);
+            #[cfg(not(feature = "diagnostics"))]
+            copy();
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1308,7 +1322,7 @@ extern "system" fn resolve(
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
+        let resolve = || unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
@@ -1334,7 +1348,11 @@ extern "system" fn resolve(
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
-        }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::host::pipes::op(list, crate::host::pipes::Op::Resolve, resolve);
+        #[cfg(not(feature = "diagnostics"))]
+        resolve();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
@@ -1377,18 +1395,24 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-                list.list.ResourceBarrier(&[crate::host::transition(
-                    texture,
-                    State(before as i32),
-                    State(RENDER_TARGET as i32),
-                )]);
+        let clear = || {
+            // SAFETY: an open list, a fresh view of a live texture.
+            unsafe {
+                if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+                    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        texture,
+                        State(before as i32),
+                        State(RENDER_TARGET as i32),
+                    )]);
+                }
+                list.list.ClearRenderTargetView(rtv, color, rects);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
-        }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::host::pipes::op(list, crate::host::pipes::Op::Clear, clear);
+        #[cfg(not(feature = "diagnostics"))]
+        clear();
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1431,11 +1455,17 @@ extern "system" fn clear_dsv(
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
-        // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+        let clear = || {
+            // SAFETY: an open list, a fresh view of a live texture.
+            unsafe {
+                list.list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            }
         };
+        #[cfg(feature = "diagnostics")]
+        crate::host::pipes::op(list, crate::host::pipes::Op::Clear, clear);
+        #[cfg(not(feature = "diagnostics"))]
+        clear();
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1586,8 +1616,14 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            let record = || {
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) }
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::host::pipes::op(list, crate::host::pipes::Op::Sync, record);
+            #[cfg(not(feature = "diagnostics"))]
+            record();
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2147,7 +2183,6 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
-        crate::host::pipes::group();
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
@@ -2160,8 +2195,14 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let record = || {
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::host::pipes::op(list, crate::host::pipes::Op::Group, record);
+        #[cfg(not(feature = "diagnostics"))]
+        record();
     }
     #[cfg(not(windows))]
     let _ = (this, count);

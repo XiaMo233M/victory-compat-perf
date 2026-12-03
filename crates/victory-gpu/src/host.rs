@@ -7898,6 +7898,10 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // The list's first command: where its share of the card's time starts
+        // (`VICTORY_GPU_PIPES`, [`pipes`]).
+        #[cfg(feature = "diagnostics")]
+        pipes::opening(self);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -8349,6 +8353,12 @@ impl HostList {
     /// ([`indirects`]).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
+        // An indirect draw or dispatch runs under the pipeline bound last: it
+        // counts as its run's work, at a size the argument buffer holds
+        // (`pipes`). A direct mesh dispatch counts itself, with its groups.
+        if kind != indirects::DIRECT {
+            pipes::work(self, 0);
+        }
         if dred_on() || dred_light() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
         }
