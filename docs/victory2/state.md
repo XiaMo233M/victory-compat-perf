@@ -5,6 +5,19 @@ around them. This page is the state of it: what is built, what is proven on the 
 what is deliberately not started, and what the next step is. It is meant to be read first
 by whoever continues.
 
+## How a switch is measured
+
+Every number below that compares the two sides of a switch comes from one run with both
+sides in the same scene: the phases are held back until the frame the world begins
+(`VICTORY_AB_GATE`), they alternate every four seconds, each ON phase is read against the
+OFF phase right before it, a pair whose two sides drew more than 5 % different draws is
+void, **a pair with a save written inside it is void** (the title writes checkpoints while
+it runs), and the run prints a scene fingerprint — the world's first 30 s of draws — that
+has to be within 5 % of the reference's before its numbers are used at all. The protocol is
+`docs/victory2/measure-protocol.md`; the tool that reads a run's log is
+`scripts/measure-pairs.ps1` (`-SelfTest` checks the tool itself against a known effect, a
+shifted pair, a save inside a pair, and an effect of nothing).
+
 ## What is built, and tested
 
 Seven crates of rules and machinery, and two that touch the device. **67 tests in a
@@ -595,3 +608,89 @@ need it. `victory2-s1` carries its own `SERIAL` and `serial()` at its crate root
 reason: its one device test makes a device, a queue and three 4 MiB resources.
 
 This is recorded because it cost a round: the descriptor code was right, the run was not.
+
+## The protocol, measured (t88)
+
+The four gates of `docs/victory2/measure-protocol.md`, run on this machine on 2026-12-03.
+The switch under them is `VICTORY_READY_ONCE` (`0`: every table entry gone through again at
+every draw — a CPU-side cache), chosen because it is the team's own domain and it is
+A/B-able while the title runs. Settings: the `t72` set, `VICTORY_AB=4,VICTORY_READY_ONCE`,
+`VICTORY_AB_GATE=4`, `VICTORY_AB_FINGERPRINT=60`, `VICTORY_LOG=warn,victory_gpu::ab=info,victory_gpu::host=info`.
+Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72` (pairs-1/2),
+`177D2929…F8C4BF` (pairs-3), `2FA78722…D0E516` (win-1/2), `D789C390…8A4CBF` (span-1/2, short-1/2).
+
+### Measured facts
+
+| run | start (local) | anchor reached | phases | kept / void | median ON−OFF | 95 % interval | ON slower |
+|---|---|---|---|---|---|---|---|
+| pairs-1 | 12:18:39 | 195.9 s | 40 | 12 / 9 | −1.00 ms | [−24.00, +13.90] | 5 of 11 |
+| pairs-2 | 12:24:59 | 187.9 s | 42 | 12 / 9 | −1.55 ms | [−31.95, +5.90] | 5 of 12 |
+| win-1 | 12:38:10 | 191.8 s | 42 | 12 / 9 | −0.10 ms | [−8.70, +7.00] | 6 of 12 |
+| win-2 | 12:44:30 | 61.2 s | 40 | **void** | — | — | — |
+| span-1 | 12:49:38 | 67.8 s | 40 | 12 / 8 | −1.10 ms | [−3.40, +0.40] | 4 of 12 |
+| span-2 | 12:53:46 | 67.4 s | 44 | 12 / 10 | −0.30 ms | [−2.85, +1.10] | 5 of 12 |
+| short-1 | 12:59:16 | 66.4 s | 20 | 2 / 8 | −3.35 ms | [−4.50, 0.00] | 0 of 2 |
+| short-2 | 13:02:03 | 65.7 s | 20 | 2 / 8 | +3.25 ms | [0.00, +6.30] | 2 of 2 |
+
+1. **The anchor is the way in, and it is not a constant.** Start to first world frame came
+   at 61.2, 65.7, 66.4, 67.4, 67.8, 187.9, 191.8 and 195.9 s. A 240 s run therefore holds
+   anywhere from 44 s to 179 s of measured world; the anchor is what makes the runs
+   comparable, not the length.
+2. **The title writes saves while it runs**, and one of them landed inside a measured run:
+   `saves\…\0` 244,064 B at 11:38:35 and 2,012 B at 12:45:31. The second is inside **win-2**
+   (started 12:44:30, anchored 61.2 s — 12:45:31 is exactly its first world frame). win-2 is
+   void under the save gate, and its 12 pairs are not used. No save was written during
+   pairs-1/2/3, span-1/2 or short-1/2 (the watch file records none, and the saves directory's
+   mtimes confirm it).
+3. **The run ends itself when it has the pairs it wants** (`VICTORY_AB_PAIRS`): 146.4 s and
+   145.8 s (2 pairs, short-1/2), 221.3 s (12 pairs, win-2), 300.2 s (3 pairs, pairs-3) — each
+   before its ceiling, and each left no `victory.exe` behind.
+4. **The 12-pair runs agree on the direction** (−1.00, −1.55, −0.10, −1.10, −0.30 ms: ON is
+   very slightly faster in all of them) and **none of their intervals is clear of 0**.
+5. **The short window (2 pairs) does not reproduce a direction**: short-1 said −3.35 ms,
+   short-2 said +3.25 ms. Two pairs is not an answer; the tool says so itself ("the runs do
+   NOT agree on the direction of the effect").
+6. **Void pairs are counted and named**: 8 to 10 per run, nearly all
+   `draws differ by ±5 to ±85 %, over the 5 % gate` — the walk moves fastest in the first
+   minute after the anchor, and 4 s phases are not the same scene there. Voids from too few
+   frames (a phase under 8 frames) and from the save gate appear too.
+7. **The fingerprint's window shape matters more than its threshold.** The whole-run snapshot
+   put two runs of one binary 5.7 % apart (p90) and called them incomparable; a 120-frame
+   window put two others 7.7 % (median) and 11.2 % (p90) apart; the 30 s window put span-1 and
+   span-2 at 3.7 % (first world frame), 1.4 % (median) and 3.0 % (p90) — comparable. But
+   short-1 against short-2, same binary, anchors 0.7 s apart, still came out 12.3 % apart in
+   the median and 33.7 % in the p90: **the p90 of the world's first 30 s is not stable at the
+   start of the world**, where the walk is fastest and 10 % of the frames are the opening
+   spike.
+
+### Inferred
+
+- **`VICTORY_READY_ONCE=0` costs the frame less than the protocol can see.** Every run's
+  median lies between −3.4 and +3.3 ms and every interval holds 0; the 12-pair runs from a
+  still stretch put the interval 3.8 to 4.0 ms wide, so an effect below about 4 ms a frame
+  cannot be claimed from them. That is consistent with the frame being bound by the card
+  (85.5 ms of the card's time in the heavy window, `t86`) while this switch is CPU-side.
+- **Frame time is the wrong instrument for the copies stage.** The stage is 11.4 ms of CPU
+  work behind a card that takes 3 to 5 times as long, so a 7.6 ms change in it would sit at
+  the very edge of what pairing can resolve — and even if resolved, nothing in a frame
+  median says *which* stage moved. The same four gates (anchor, alternation, draws gate,
+  save gate) should be put on the stage's own `copies_*_us_frame` counters, which see the
+  stage directly.
+- **The 30 s fingerprint is the right shape, the p90 is not.** The first world frame's draws
+  and the median of the world's first 30 s are stable across runs of one binary (1.7 to
+  3.7 %); the p90 is not, because the opening spike sits on the 90th percentile. A gate on
+  that p90 will refuse runs that are in fact the same scene.
+
+### Still to verify
+
+- **Whether 4 short windows beat one long one.** Two pairs a run is too few for a
+  direction; four short runs (8 pairs) is the smallest promising shape and has not been run.
+- **Whether a window placed away from the opening spike makes the p90 stable** (for example
+  the world's second 30 s), or whether the gate should simply drop the p90 and keep the
+  median and the first world frame.
+- **Whether pairing a CPU-side metric behaves.** `copies_*_us_frame` per phase, paired OFF →
+  ON, is the measurement the copies work actually needs; its interval on this title is
+  unknown.
+- **Whether the 244 KB checkpoint at 11:38:35 is why some runs reach the world at 60 s** and
+  others at 190 s. The menu's Continue path was never driven by hand here: the fast runs are
+  the ones started after that save was on disk, and that is all that is known.
