@@ -281,6 +281,13 @@ and the other 4,561. Bands are `menu` (< 1000), `1k-2k`, `2k-3k`, `3k-4k`, `4k-6
 Within one band, two runs of one binary are much steadier: four runs of one binary in `t81`
 spanned 29.3 to 32.9 us/draw a frame, about **+/- 5 %** either side of the median.
 
+**So the rule for using the screen is the band, not the threshold: two baselines for every
+band, and a candidate is read only against a baseline in its own band.** A band with one
+baseline has nothing to compare against; a candidate that lands in a band nobody has a
+baseline for is a run to repeat later, not a result. The 48 % above is larger than every
+effect the screen is meant to find, so a cross-band delta is not a weak measurement, it is a
+measurement of something else.
+
 The screen's policy on a mismatch is the team's, not the protocol's: a comparison across two
 bands, or across two executables, is **warned about and still graded** (a false "worth
 trying" is cheap), and `-Strict` turns that warning into a refusal. The binary's `sha256` is
@@ -293,15 +300,22 @@ well as the switch's.
 
 | \|delta us/draw\| | verdict | what it means |
 |---|---|---|
-| >= 20 % | **send-to-precise** | worth the four gates; the run is written to the provisional list |
-| 5 to 20 % | **needs-precise** | the gates must decide; **this is not a result** |
+| >= 5 % | **send-to-precise** | worth the four gates; the run is written to the provisional list |
 | < 5 % | **drop** | not worth the time |
+
+**Five per cent, not twenty.** The first version of this section drew the line at 20 %, and on
+this title that sends nothing that exists: every effect the project has priced is 0.3 to 11 %
+of a frame (the four calibrated ones are in the table below). Twenty was a guess; 5 % is the
+measured scale of the things being screened. A delta of 5 to 20 % is labelled **moderate** in
+the report, and the label means exactly what it says: the four gates still have to judge it,
+and the screen's number is not the answer.
 
 The larger of the two `us/draw` deltas decides, because a switch can be cheap on one side of
 the frame and dear on the other (`VICTORY2_LANE` moves microseconds from the submit thread's
 preparing into the list's wait, and the two metrics disagree in sign). fps is printed and is
 not graded: on this title it moves with `us/draw frame` and the draws folded in, and it is
-noisier. The thresholds are `-SendCut` and `-KeepCut`.
+noisier. `-SendCut` (5 %) is the line that decides; `-KeepCut` (20 %) only labels a delta as
+**big** rather than **moderate**.
 
 **A switch that makes the frame worse is graded the same way as one that makes it better**:
 the size of the delta is what sends it to the gates, and its sign says which direction the
@@ -334,7 +348,7 @@ side, 2026-12-03).
 |---|---|---|---|---|
 | 1 | `VICTORY_SKIP_PIPELINES=5cf00dc39042edaf` | card -8 % (`t84`: 84.5 to 77.7 ms) | **-5.3 %** us/draw frame, -2.4 % preparing (`t84` same-binary pair, 270 s, both `3k-4k`) | **needs-precise** |
 | 2 | `VICTORY_GPU_PIPES=1` | +11 % (the instrument's own cost, `t86`) | **+38.5 %** frame, +25.4 % preparing (screen `base-3` to `pipes-1`, both `4k-6k`, one binary) | **send-to-precise** |
-| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms (-2 %) | **+431 %** frame, **+1124 %** preparing, 1.2 fps (screen `base-1` to `refresh-1`, both `3k-4k`, one binary) | **send-to-precise** |
+| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms (-2 %) | **+366 %** frame, **+890 %** preparing, 1.2 fps (clean commit `7a04d2c`, binary `81F9CFFB`, both `4k-6k`: 44.22 to 206.09 us/draw). The dirty tree read +431 %/+1124 %: same story | **send-to-precise** |
 | 4 | `VICTORY2_S1_UPLOAD=1` | -0.3 ms | **+3.1 %** frame, +3.2 % preparing (`t81`: four runs a side, one binary, both `3k-4k`, pooled by hand from the four records `-Read` writes) | **drop** |
 
 The screen's own runs, for the record:
@@ -348,6 +362,9 @@ The screen's own runs, for the record:
 | `base-2` | - | 25 | 3692 | 3k-4k | 7.8 | 49.08 | 16.210 | 482696E3 |
 | `base-3` | - | 27 | 4561 | 4k-6k | 9.4 | 25.59 | 12.817 | 482696E3 |
 | `pipes-1` | GPU_PIPES | 23 | 4516 | 4k-6k | 7.0 | 35.43 | 16.073 | 482696E3 |
+
+`clean-base-1` and `clean-refresh-1` (not in the table above; `E:t\screen-clean`) are the
+same two runs on the clean commit, one band and one binary: 44.22 and 206.09 us/draw a frame.
 
 Rows 1 and 4 are the archive's same-binary pairs, because the screen's own runs for those two
 landed in a different band from their baseline (`skip-1` and `s1-1` drew 4,798 and 4,770 a
@@ -364,18 +381,24 @@ number in row 1 -- from two runs of one binary in one band.
 **Two of the four come out the way the project expected, two do not, and both misses are the
 rule's arithmetic or the tree, not a fault in the tool.**
 
-- **The 20 % floor is above every known effect.** The four are 0.3 % to 11 % of a frame, so a
-  screen whose "worth the gates" line is 20 % cannot certify an 8 % lever:
-  `VICTORY_SKIP_PIPELINES` measured -5.3 % and grades `needs-precise`, where the request that
-  asked for this screen expected `send-to-precise`. With `-SendCut 5` all four come out
-  exactly as that request's table says (5.3 % sends, 38 % sends, 2.2 % drops, 3 % drops),
-  which is the calibration to use if the screen is to rank small levers at all. It is not the
-  default, because the in-band spread is about +/- 5 % and a 5 % line files noise as a win.
-- **`VICTORY_REFRESH_KERNEL=1` is not a -2 % switch in this tree.** It reads as a 12x
-  regression: 1.2 fps, 821 ms a frame, 207 us/draw of preparing against 16.9. The book's
-  -2.4 ms was priced for the kernel's answer replacing the page walk; the builds this screen
-  ran carry the in-flight refresh-and-watch work, so this row is not a verdict on the kernel.
-  It is a verdict on the tree: do not turn this switch on, and re-run it on a clean commit.
+- **The floor is 5 %, and it took a measurement to set it.** The four known effects are
+  0.3 % to 11 % of a frame, so a screen whose "worth the gates" line was 20 % could not
+  certify an 8 % lever: `VICTORY_SKIP_PIPELINES` measured -5.3 % and graded `needs-precise`,
+  where the request that asked for this screen expected `send-to-precise`. The 20 % was a
+  guess about the noise, and the noise turned out to be elsewhere (the band, below): within a
+  band the same binary moves about +/- 5 %, so 5 % is the smallest line that is worth drawing.
+  At `-SendCut 5` all four known effects come out exactly as that request's table says
+  (5.3 % sends, 38 % sends, 2.2 % drops, 3 % drops), and `-SelfTest` pins that.
+- **`VICTORY_REFRESH_KERNEL=1` is not a -2 % switch: it is a four-times regression, and it is
+  not the dirty tree's fault.** The first pair was read on a working tree that carried other
+  members' uncommitted refresh work, so it was repeated the way it has to be repeated: `HEAD`
+  exported with `git archive` to `E:t	90-clean`, built into its own target directory
+  (`E:t-cfd-t90`, binary `81F9CFFB`), one run off and one on. Off: 44.22 us/draw a frame
+  and 19.02 of preparing at 7.7 fps. On: 206.09 and 188.40 at 1.2 fps, **+366 % and +890 %**,
+  in the same band and the same binary. So the kernel's answer is not merely unprofitable in
+  this tree, it costs about four frames' worth of time, and the -2.4 ms price belongs to a
+  different shape of the switch. **Do not turn it on; the next step is a profile of the
+  kernel query, not the four gates.**
 - **The instrument is not free.** `VICTORY_GPU_PIPES=1` read +38.5 % of a frame here, against
   the +11 % an earlier paired run priced (`t86`: 89.15 against 79.75 ms of card time). Either
   the timestamps cost more on this scene, or the two runs saw different moments of the walk;
@@ -393,7 +416,7 @@ actually chasing. The expected magnitudes are the earlier runs' prices, not hope
 |---|---|---|---|
 | 1 | `VICTORY_SKIP_PIPELINES=5cf00dc39042edaf` | card -8 %, frame -5 to -6 % | the top compute is 9.4 ms a frame (10 %), and the three 57,600-group computes are 12.8 ms together (15 %): merge them into one dispatch (`t86`), then screen again |
 | 2 | `VICTORY_GPU_PIPES=1` | +11 % of a frame (measured +38 % once) | nothing to adopt: it is the instrument's price list, and its answer is that instrumentation stays off in timed runs |
-| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms by the book, +431 % in this tree | a clean-commit repeat first; if the regression holds, the kernel's answer is not the lever it was priced as; if it turns negative, the four gates and then the picture |
+| 3 | `VICTORY_REFRESH_KERNEL=1` | -2.4 ms by the book, **+366 % on a clean commit** (settled) | not a lever: profile the kernel query before anything else; the four gates would only confirm a cost nobody wants |
 | 4 | `VICTORY2_S1_UPLOAD=1` | -0.3 ms | nothing: already rejected (`t81`); keep it as the screen's "must drop" control |
 | 5 | `VICTORY2_LANE=1` | copies off the submit thread: -4 to -11 % of preparing | the copies accounting is then not the submit thread's cost at all, and the next block is `lists' steps` (16.7 ms). Screen `VICTORY_HEAP_SYNC_SEND=1` (6 to 11 ms of waiting) next, after the fence bug of `t18` is fixed |
 

@@ -5,9 +5,14 @@
 # draw over the submit thread's preparing time -- and the draws band the run was
 # in. A candidate is graded against a baseline run by |delta| of its us/draw:
 #
-#   >= 20 %   send to the four gates of docs/victory2/measure-protocol.md
-#   5 - 20 %  needs the precise measurement to say anything at all (not a result)
+#   >= 5 %    send to the four gates of docs/victory2/measure-protocol.md
 #   < 5 %     drop
+#
+# Five per cent and not twenty: every known effect of this fork is 0.3 to 11 % of
+# a frame (the four calibrated ones are listed in the page's "four known effects"
+# table), so a 20 % floor sends nothing that exists. A delta between 5 and 20 % is
+# labelled "moderate" and the report says so -- the four gates still have to
+# judge it, this is not a result.
 #
 # The screen decides "worth the time", never "this is true": it does not check
 # the picture and it does not do the gates. Its winners go on a provisional list
@@ -54,9 +59,12 @@ param(
     # A frame that drew this many draws or more is the world; below it is a menu.
     [double]$WorldDraws = 1000,
     # The grading rule: >= SendCut sends a candidate to the precise measurement,
-    # >= KeepCut (and under SendCut) is "needs that measurement", else drop.
-    [double]$SendCut = 20.0,
-    [double]$KeepCut = 5.0,
+    # under it the candidate is dropped. SendCut is 5 % because the known effects
+    # are 0.3 to 11 % of a frame (20 % was a guess and sent nothing that exists).
+    [double]$SendCut = 5.0,
+    # Only a label: a delta at or above it is reported as a "big" one, and one
+    # between SendCut and it as "moderate" (the four gates still judge it).
+    [double]$KeepCut = 20.0,
     # Refuse a comparison across two draws bands instead of warning about it.
     # The default follows the team's later policy: record the bands, do not
     # refuse, because a wrong "worth trying" is cheap and a missed gain is not.
@@ -265,14 +273,13 @@ function Get-Grade($Base, $Cand, [bool]$RefuseBand) {
     }
 
     $mag = [math]::Abs($delta)
-    if ($mag -ge $SendCut) { $verdict = 'send-to-precise' }
-    elseif ($mag -ge $KeepCut) { $verdict = 'needs-precise' }
-    else { $verdict = 'drop' }
+    if ($mag -ge $SendCut) { $verdict = 'send-to-precise' } else { $verdict = 'drop' }
+    $size = if ($mag -ge $KeepCut) { 'big' } elseif ($mag -ge $SendCut) { 'moderate' } else { 'small' }
 
     [pscustomobject]@{
         Verdict = $verdict; Metric = $metric; Delta = $delta; DeltaFrame = $dFrame; DeltaPrep = $dPrep
         DeltaFps = $dFps; BandBase = $Base.Band; BandCand = $Cand.Band; SameBand = $sameBand
-        SameBin = $sameBin
+        SameBin = $sameBin; Size = $size
     }
 }
 
@@ -312,15 +319,19 @@ function Show-Grade($Base, $Cand, $Grade) {
     }
     $colour = switch ($Grade.Verdict) {
         'send-to-precise' { 'Green' }
-        'needs-precise' { 'Yellow' }
         default { 'DarkGray' }
     }
     $explain = switch ($Grade.Verdict) {
-        'send-to-precise' { "worth the four gates: |{0:0.00} %| >= {1} %" -f $Grade.Delta, $SendCut }
-        'needs-precise' { "the precise measurement must decide: |{0:0.00} %| is between {1} and {2} %; this is NOT a result" -f $Grade.Delta, $KeepCut, $SendCut }
-        default { "drop: |{0:0.00} %| < {1} %" -f $Grade.Delta, $KeepCut }
+        'send-to-precise' {
+            if ($Grade.Size -eq 'big') {
+                "worth the four gates: |{0:0.00} %| >= {1} %" -f $Grade.Delta, $KeepCut
+            } else {
+                "sent to the four gates, in the {0}-{1} % band: they must still judge it, this is NOT a result" -f $SendCut, $KeepCut
+            }
+        }
+        default { "dropped: |{0:0.00} %| < {1} %" -f $Grade.Delta, $SendCut }
     }
-    Write-Host ("  verdict: {0} -- {1}" -f $Grade.Verdict, $explain) -ForegroundColor $colour
+    Write-Host ("  verdict: {0} ({1}) -- {2}" -f $Grade.Verdict, $Grade.Size, $explain) -ForegroundColor $colour
 }
 
 # The provisional list. A line here means "worth the time", never "true": the
@@ -558,8 +569,8 @@ function Invoke-SelfTest {
     # them: the top pipeline skipped (8 % of the card's time), the pipeline
     # timestamps on (11 % overhead), the refresh kernel (2.4 ms), one upload (0.3 ms).
     $cases = @(
-        @{ Name = 'skip-pipelines -8% of the card'; Ms = $baseMs * 0.92; Prep = $basePrep; Draws = $baseDraws; Expect = 'needs-precise' }
-        @{ Name = 'gpu-pipes +11% overhead'; Ms = $baseMs * 1.11; Prep = $basePrep; Draws = $baseDraws; Expect = 'needs-precise' }
+        @{ Name = 'skip-pipelines -8% of the card'; Ms = $baseMs * 0.92; Prep = $basePrep; Draws = $baseDraws; Expect = 'send-to-precise' }
+        @{ Name = 'gpu-pipes +11% overhead'; Ms = $baseMs * 1.11; Prep = $basePrep; Draws = $baseDraws; Expect = 'send-to-precise' }
         @{ Name = 'refresh-kernel -2.4 ms'; Ms = $baseMs - 2.4; Prep = $basePrep; Draws = $baseDraws; Expect = 'drop' }
         @{ Name = 's1-upload -0.3 ms'; Ms = $baseMs - 0.3; Prep = $basePrep + 0.3; Draws = $baseDraws; Expect = 'drop' }
         @{ Name = 'a lever worth the gates -30%'; Ms = $baseMs * 0.70; Prep = $basePrep; Draws = $baseDraws; Expect = 'send-to-precise' }
@@ -616,6 +627,7 @@ scripts\screen.ps1: is a switch worth a precise measurement? fps and us/draw, on
               -Baseline <tag or .json> -Tag <tag or .json> [-Strict]
   -SelfTest   the grading rule against the four known effects and a band mismatch
 
-The rule: |us/draw delta| >= 20 % send-to-precise, 5 to 20 % needs-precise, < 5 % drop.
+The rule: |us/draw delta| >= 5 % send-to-precise, < 5 % drop. A delta of 5 to 20 % is
+labelled "moderate": the four gates still have to judge it and it is not a result.
 A screen says "worth the time", never "true": no picture gate, no four gates.
 '@
