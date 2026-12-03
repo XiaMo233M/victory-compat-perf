@@ -159,14 +159,16 @@ fn pair_counts(off: &Taken, on: &Taken, threshold: u64) -> bool {
         && ((on.per_frame - off.per_frame) / off.per_frame * 100.0).abs() <= 5.0
 }
 
-/// The median and the nine tenths of a frame's draws, unsorted input kept.
+/// The median and the nine tenths of a run's draws, the input left as it is.
 fn tenths(draws: &[u32]) -> (u32, u32) {
     if draws.is_empty() {
         return (0, 0);
     }
     let mut sorted = draws.to_vec();
     sorted.sort_unstable();
-    (sorted[sorted.len() / 2], sorted[sorted.len() * 9 / 10])
+    let n = sorted.len();
+    let median = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2 };
+    (median, sorted[len9(n)])
 }
 
 /// What the run has seen of the phase under way.
@@ -455,20 +457,19 @@ mod tests {
 
     #[test]
     fn the_gate_counts_frames_in_a_row_that_drew_the_world() {
-        // Three frames in a row at the threshold open a gate of three; a
-        // frame under it starts the count again.
         let (threshold, k) = (1_000, 3);
+        // One frame under the threshold starts the count again.
         let mut run = 0;
-        for draws in [1_200, 900, 1_500, 2_000, 1_001] {
+        for draws in [1_200, 1_500, 900] {
             run = streak(run, draws, threshold);
         }
-        assert_eq!(run, 0, "the 900 broke the run after the first frame");
+        assert_eq!(run, 0, "the 900 broke the run of two");
+        // Three in a row open a gate of three, and more than three still do.
         let mut run = 0;
         for draws in [1_200, 1_500, 2_000] {
             run = streak(run, draws, threshold);
         }
         assert_eq!(run, k);
-        // A run longer than asked for still opens it: the check is `>=`.
         assert_eq!(streak(3, 5_000, 1_000), 4);
     }
 
@@ -515,7 +516,8 @@ mod tests {
         assert_eq!(tenths(&[]), (0, 0));
         assert_eq!(tenths(&[7]), (7, 7));
         let draws: Vec<u32> = (1..=10).collect();
-        assert_eq!(tenths(&draws), (5, 9), "sorts before it reads");
-        assert_eq!(tenths(&[10, 1, 9, 2]), (2, 9));
+        assert_eq!(tenths(&draws), (5, 10), "sorts before it reads; an even count averages the two middle");
+        assert_eq!(tenths(&[10, 1, 9, 2]), (5, 10));
+        assert_eq!(tenths(&[1, 2, 3]), (2, 3));
     }
 }

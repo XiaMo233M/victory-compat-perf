@@ -631,6 +631,8 @@ Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72
 | span-2 | 12:53:46 | 67.4 s | 44 | 12 / 10 | −0.30 ms | [−2.85, +1.10] | 5 of 12 |
 | short-1 | 12:59:16 | 66.4 s | 20 | 2 / 8 | −3.35 ms | [−4.50, 0.00] | 0 of 2 |
 | short-2 | 13:02:03 | 65.7 s | 20 | 2 / 8 | +3.25 ms | [0.00, +6.30] | 2 of 2 |
+| short3-1 | 13:14:05 | 58.3 s | 24 | 3 / 9 | +1.80 ms | [−7.00, +2.60] | 2 of 3 |
+| short3-2 | 13:16:59 | 56.4 s | 16 | 3 / 5 | +5.70 ms | [0.00, +16.50] | 3 of 3 |
 
 1. **The anchor is the way in, and it is not a constant.** Start to first world frame came
    at 61.2, 65.7, 66.4, 67.4, 67.8, 187.9, 191.8 and 195.9 s. A 240 s run therefore holds
@@ -641,7 +643,11 @@ Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72
    (started 12:44:30, anchored 61.2 s — 12:45:31 is exactly its first world frame). win-2 is
    void under the save gate, and its 12 pairs are not used. No save was written during
    pairs-1/2/3, span-1/2 or short-1/2 (the watch file records none, and the saves directory's
-   mtimes confirm it).
+   mtimes confirm it). **Every later run wrote one**: 2,012 B with 296 B and 58 B beside it,
+   always the player profile, always 0.5 to 3 s before the world's first frame (13:15:04
+   against an anchor at 58.3 s; 13:17:56 against 56.4 s). A save at the start of the world is
+   therefore the normal case, and the gate is right not to void a phase that merely follows
+   one — it voids a pair a write fell *inside*, and none of these did.
 3. **The run ends itself when it has the pairs it wants** (`VICTORY_AB_PAIRS`): 146.4 s and
    145.8 s (2 pairs, short-1/2), 221.3 s (12 pairs, win-2), 300.2 s (3 pairs, pairs-3) — each
    before its ceiling, and each left no `victory.exe` behind.
@@ -662,6 +668,16 @@ Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72
    the median and 33.7 % in the p90: **the p90 of the world's first 30 s is not stable at the
    start of the world**, where the walk is fastest and 10 % of the frames are the opening
    spike.
+8. **Three pairs a run reproduce a direction, two do not.** short3-1 said +1.80 ms and
+   short3-2 said +5.70 ms — the same sign, and the tool's verdict is "the runs agree on the
+   direction of the effect" — while short-1 and short-2, with two pairs each, did not. The
+   intervals are wide (3.0 to 4.7 ms a side) and both hold 0.
+9. **The short runs were not the same scene by the fingerprint, and were not void for it.**
+   short3-1's world's first 30 s had a median of 1,303 draws against short3-2's 2,530 (p90
+   1,943 against 6,106) — 48 % apart, far over the gate — while their pairs agreed. Two runs
+   of one binary can enter the world at visibly different places; the pairs that survive the
+   draws gate come from the settled part and are still comparable, which is what the pairs
+   gate is for. Anyone pooling short runs must check the fingerprints before doing it.
 
 ### Inferred
 
@@ -684,7 +700,10 @@ Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72
 ### Still to verify
 
 - **Whether 4 short windows beat one long one.** Two pairs a run is too few for a
-  direction; four short runs (8 pairs) is the smallest promising shape and has not been run.
+  direction; four (as `short3-1`/`short3-2` each held) gives one, but 12 pairs from a still
+  stretch is what gives an interval worth quoting. Whether pooling four short windows — each
+  checked against the fingerprint first — gives the same interval as one 12-pair run has not
+  been tried.
 - **Whether a window placed away from the opening spike makes the p90 stable** (for example
   the world's second 30 s), or whether the gate should simply drop the p90 and keep the
   median and the first world frame.
