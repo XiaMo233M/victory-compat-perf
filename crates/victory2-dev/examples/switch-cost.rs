@@ -45,6 +45,22 @@ const PS: &str = r#"
 float4 main() : SV_Target { return float4(0.0, 1.0, 0.0, 1.0); }
 "#;
 
+/// Heavier pixel shaders (t27): more arithmetic and more registers each, so a
+/// bind that changes one is a bind that changes shader, not just rasterizer state.
+fn heavier(adds: usize) -> String {
+    let mut body = String::from("float4 main() : SV_Target {
+    float4 c = float4(0.0, 1.0, 0.0, 1.0);
+");
+    for i in 0..adds {
+        body.push_str(&format!("    c = mad(c, {:.6}, float4(0.001, 0.002, 0.003, 0.004));
+", 1.0 + (i % 7) as f64 * 0.01));
+    }
+    body.push_str("    return c;
+}
+");
+    body
+}
+
 /// One graphics pipeline state per `bias`: same shaders, different rasterizer,
 /// so every one of them is a different object the driver cannot fold.
 fn pipeline(
@@ -215,6 +231,16 @@ fn main() -> windows::core::Result<()> {
     for i in 0..SWITCHES {
         states.push(pipeline(&device, &root, &vs, &ps, i as i32)?);
     }
+    // The same 1,038 binds, but four different pixel shaders cycling under them
+    // (t27): here a bind really does change the program the card runs.
+    let heavy: Vec<_> = [4usize, 32, 128, 512]
+        .iter()
+        .map(|adds| compile(&heavier(*adds), "main", "ps_5_1"))
+        .collect::<windows::core::Result<Vec<_>>>()?;
+    let mut by_shader = Vec::with_capacity(SWITCHES);
+    for i in 0..SWITCHES {
+        by_shader.push(pipeline(&device, &root, &vs, &heavy[i % heavy.len()], i as i32)?);
+    }
     println!("made {SWITCHES} pipeline states in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
 
     // One frame of `draws` draws, with `bind` saying which state each one is
@@ -270,18 +296,22 @@ fn main() -> windows::core::Result<()> {
     let _ = frame(None, SWITCHES, false)?;
 
     let ones: Vec<&ID3D12PipelineState> = vec![first; SWITCHES];
+    let root_b = empty_root_signature(&device)?;
     let mut switching = Vec::with_capacity(FRAMES);
     let mut same = Vec::with_capacity(FRAMES);
     let mut rebind = Vec::with_capacity(FRAMES);
     let mut vary = Vec::with_capacity(FRAMES);
+    let mut shaders = Vec::with_capacity(FRAMES);
+    let every_shader: Vec<&ID3D12PipelineState> = by_shader.iter().collect();
     for _ in 0..FRAMES {
         switching.push(frame(Some(&every), SWITCHES, false)?);
         same.push(frame(None, SWITCHES, false)?);
         rebind.push(frame(Some(&ones), SWITCHES, false)?);
         vary.push(frame(Some(&ones), SWITCHES, true)?);
+        shaders.push(frame(Some(&every_shader), SWITCHES, false)?);
     }
     let ms = |v: &[f64]| median(v.to_vec()) * 1e3;
-    let (sw, sa, re, va) = (ms(&switching), ms(&same), ms(&rebind), ms(&vary));
+    let (sw, sa, re, va, sh) = (ms(&switching), ms(&same), ms(&rebind), ms(&vary), ms(&shaders));
     let per = |a: f64| (a - sa) * 1e3 / SWITCHES as f64;
     println!("frame of {SWITCHES} draws, median of {FRAMES}:");
     println!("  switch:  {sw:.3} ms  ({:.3} µs a draw with a different PSO each)", sw * 1e3 / SWITCHES as f64);
@@ -296,6 +326,11 @@ fn main() -> windows::core::Result<()> {
         "  the same PSO again: {:.2} µs a bind, {:.2} ms for {SWITCHES} of them",
         per(re),
         per(re) * SWITCHES as f64 / 1e3
+    );
+    println!(
+        "  shaders: {sh:.3} ms  ({:.3} µs a draw with one of 4 different pixel shaders each: {:.2} µs a switch over the control)",
+        sh * 1e3 / SWITCHES as f64,
+        (sh - sa) * 1e3 / SWITCHES as f64
     );
     println!(
         "  vary:    {va:.3} ms  ({:.3} µs a draw, same PSO bound every time, the draw changing: {:.2} µs a draw over the control)",
