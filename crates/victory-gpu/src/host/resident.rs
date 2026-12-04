@@ -14,7 +14,15 @@ pub(super) fn wait_resident() -> bool {
 
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if wait_resident() {
+        // Counted for the card's memory line (`VICTORY_VRAM`): memory asked
+        // to be mapped into the card's address space later, not now.
+        #[cfg(feature = "diagnostics")]
+        super::vram::made_not_resident();
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -96,6 +104,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    // The wait for that mapping, for the card's memory line (`VICTORY_VRAM`).
+    #[cfg(feature = "diagnostics")]
+    super::vram::mapped_waited(us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);

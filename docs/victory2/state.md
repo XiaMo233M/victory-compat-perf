@@ -896,3 +896,169 @@ events a frame in the world, and turning it on costs time rather than saving it 
 direction the t93 section ended on). It does not close the separate question of what those
 684 events are worth on the card: the report counts `ExecuteIndirect` calls, not the records
 inside them.
+
+## The card's memory, and what of it is ours (t21)
+
+The question: the layer's footprint has been recorded as "19.1 GB on a 16 GB card", the
+card runs 98 % busy with its memory bus 3 % busy, and two dispatches cost microseconds
+that have nothing to do with their work (18 groups → 3,890 µs; 122 groups → 2,746 µs). Is
+the card paging, and does that paging explain the card's unexplained milliseconds?
+
+The instrument: `VICTORY_VRAM=1` (off by default; also `VICTORY_MEM_LEDGER=1`), a line a
+second beside the per-pipeline line, `crates/victory-gpu/src/host/vram.rs`. It only reads:
+`IDXGIAdapter3::QueryVideoMemoryInfo` for both segment groups (budget, use, what is still
+free to reserve, what is reserved), the process's working set, committed bytes and page
+faults, our own class totals from the counters the end-of-run memory line already prints,
+and the `MakeResident` calls the layer makes anyway (count, bytes, microseconds). The
+layer never calls `Evict`, so every eviction count here is zero by construction.
+
+Runs: one instrumented run of this binary (sha256 `4BBF605B…`, 300 s asked, 98 s told —
+another process killed it, see "still to verify"), and three 240 s runs of an earlier
+binary (`4C4765E5…`) that differ only in `VICTORY_LIST_TAX` (0 / 16 / 64), each sampling
+the same two memory groups every fifth second.
+
+### Measured: the card's own segment is never over its budget
+
+| run | the card's own budget | the most in use | share of budget | the most of the PC's memory in use |
+|---|---|---|---|---|
+| t21 instrumented, 98 s | 15,227 → 13,781 MB | 10,789 MB | **77 %** | 9,977 MB |
+| `tax0`, 240 s | 15,227 → 14,029 MB | 11,298 MB | **80 %** | 9,841 MB |
+| `tax16`, 240 s | 15,227 → 13,982 MB | 12,490 MB | **88 %** | 10,666 MB |
+| `tax64`, 240 s | 15,227 → 13,763 MB | 12,335 MB | **89 %** | 10,556 MB |
+
+**No second in any of the four runs had the local use over the local budget**, so the
+"3 GB over a 16 GB card" does not exist in the system's own accounting. What does exist:
+`AvailableForReservation` stays at **7,741–7,742 MB with 0 reserved** in every sample of
+every run — the system says the process could still reserve 7.7 GB of the card's memory.
+Two readings that matter: the budget itself is **not stable** — it drops from 15,227 MB to
+13,760–14,030 MB as the world loads and moves by up to 1.4 GB **between neighbouring
+seconds** late in a run (13,837 MB at 90 s, 15,227 MB at 91 s in the instrumented run) —
+and the use follows it down.
+
+The instrumented run, second by second (MB; `faults` is the process's page faults in that
+second, `resident` the `MakeResident` calls the layer made in it):
+
+| t (s) | local use / budget | % | shared in use | working set | committed | resident / MB | faults |
+|---|---|---|---|---|---|---|---|
+| 1 | 834 / 15,227 | 5 | 1,155 | 4,407 | 8,359 | 46 / 1,042 | 1,455,621 |
+| 10 | 2,599 / 15,227 | 17 | 1,730 | 6,827 | 11,728 | 0 / 0 | 31,026 |
+| 47 | 3,692 / 15,227 | 24 | 2,405 | 11,148 | 14,177 | 22 / 23 | 20,953 |
+| **52** | 6,054 / 15,227 | 39 | 5,947 | 17,279 | 20,737 | **4,991 / 6,635** | **1,945,634** |
+| 55 | 7,347 / 15,227 | 48 | 7,304 | 20,894 | 24,061 | 646 / 224 | 265,293 |
+| 60 | 8,434 / 15,227 | 55 | 7,781 | 23,504 | 25,992 | 318 / 372 | 245,969 |
+| 68 | 9,100 / 15,227 | 59 | 8,308 | 23,652 | 27,434 | 337 / 309 | 242,251 |
+| 75 | 9,920 / 15,227 | 65 | 9,299 | 26,730 | 29,592 | 197 / 599 | 353,007 |
+| 88 | 10,647 / 13,838 | 76 | 9,908 | 28,456 | 31,836 | 76 / 95 | 65,706 |
+| 98 | 10,690 / 13,781 | 77 | 9,077 | 27,692 | 30,519 | 182 / 158 | 98,215 |
+
+So the "19.1 GB" is real but it is **not on the card**: at its worst this process held
+~10.7 GB of the card's own memory *and* ~10.0 GB of the PC's memory used by the card
+(the shared segment, `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`). The card's budget is not
+what that second number is measured against, and exceeding `Budget` is not what is
+happening. What is tight is the PC: 27–32 GB committed of a 48 GB machine, and 4.4 GB
+left to commit at the worst moment (the captain's reading at 10:03, same shape).
+
+### Measured: residency work every frame, and no evictions
+
+In the world (t = 52 s on) the layer makes **76 to 646 objects resident a second**, 23 MB
+to 6,635 MB a second: at ~10 frames a second that is **8 to 60 `MakeResident` calls a
+frame**, not a load-only event. The load itself is one second with **4,991 calls and
+6.6 GB** (t = 52 s) and **1.95 million page faults** in that second; in the world the
+process still faults **20,000–350,000 pages a second**. Every one of those calls is the
+layer's own: memory is made with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` and made resident
+before anything names it (`VICTORY_WAIT_RESIDENT`, on by default), so the count is the
+price of *creating* resources, not of the system evicting them. **No evictions**: the
+layer calls `Evict` nowhere, and the four runs never see the local budget clamp down to
+where the system would demote on its own.
+
+### Measured: what of ours is in the PC's memory (the ledger)
+
+`VRAM ledger` every half minute names the classes; it is the end-of-run memory line, told
+as a timeline. The instrumented run:
+
+| t (s) | title-memory copies | of them windows | host textures | of them title-filled | staging | shaders + translations | snapshots | **ours, in the PC's memory** | committed |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 174 MB in 1 | 0 | 156 MB in 68 | 13 MB | 0 | 72 MB | 0 | **402 MB** | 8,359 MB |
+| 32 | 178 MB in 2 | 4 MB | 978 MB in 2,111 | 539 MB | 53 MB | 261 MB | 0 | **1,471 MB** | 11,784 MB |
+| 68 | 4,212 MB in 4,504 | 3,136 MB in 751 | 6,053 MB in 41,989 | 3,656 MB in 41,485 | 172 MB | 283 MB | 26 MB | **10,745 MB** | 27,434 MB |
+
+The same classes at the end of an earlier run (`t63/a2-off`, 2026-12-01, 27,608 MB
+committed): title-memory copies 3,909 MB in 4,138 (windows 2,844 MB in 673), host
+textures 8,186 MB in 67,007 (2,641 MB in 676 that the host renders to or writes, 5,538 MB
+in 66,133 that the title fills), staging 68 MB, snapshots 46 MB; on the card, blocks of
+textures 5,696 MB (448 MB of staging beside them), and 21 GB of those three kinds *made*
+over the run and let go again.
+
+**Answer to "how much of the ~21 GB is ours": about 10.7–12.2 GB** — half of it, and the
+two blocks that matter are **host copies of textures (6.1 GB, 41,989 of them, 3.66 GB of
+them textures the title fills)** and **host copies of title memory (4.2 GB, 4,504 of them,
+3.1 GB of them windows outside buffers)**. The other ~16 GB of committed bytes is the
+title's own memory (its placeholders committed as it touches them), the driver's command
+memory for 1,979 host lists, our books, and the descriptor heaps.
+
+Are they copies or views? **Copies, every one, and D3D12 has no view to offer**: a buffer
+or texture a shader reads must be a resource of ours, so the title's bytes are copied into
+one (`shadow.rs` says exactly this: "Title buffers are title memory, which the host GPU
+cannot read, so a buffer a draw uses gets a persistent host buffer of its size"). The one
+class where a copy could become a placement is the title buffer itself: the title's
+memory is ours to place (`xmem` hands it placeholders and maps physical pages in), so a
+buffer the card reads could *be* the mapped upload buffer instead of a copy of it.
+
+### Measured: the card's time against how full the card was
+
+`tax64` (240 s of gameplay, 225 seconds with the card's numbers, 45 memory samples
+interpolated):
+
+| how full the card's own segment was | seconds | the card's runs, ms a frame (median) | p90 |
+|---|---|---|---|
+| under 85 % | 181 | 86.8 | 98.4 |
+| 85–92 % | 40 | 93.6 | 101.6 |
+| 92 % and over | 0 | — | — |
+
+The four pipelines that run every second barely move between the two buckets: `5cf00d`
+5.60 → 5.68 ms a frame, `142641` 3.10 → 3.25, `ffdb43` 1.68 → 1.80, `9ef9a9` 2.71 → 2.52
+(−7 %). The frames as a whole were 7.8 % slower at 85–92 % full, but the scene had moved
+on (the prologue's walk) and the same pipelines did not pay it. **No paging-shaped
+slowdown in the data we have**: not one second of the four runs was over the budget, so
+there is no "over-budget period" to compare against.
+
+The two dispatches this task was sent to explain **do not run in these runs at all**:
+`89d08e56` and `17af15` appear in neither `tax64` (240 s) nor the instrumented run. They
+were one window in a 300 s run (`gpu-why.md` §12.2: 3.89 ms, once, at 80 s, the moment the
+world loaded) and 0.3 % of the card in a 150 s run. The one second they coincide with is
+t = 52 s here: the second with 4,991 `MakeResident` calls and 1.95 M faults — the load,
+where the layer builds what the world needs.
+
+### Inferred
+
+1. **VRAM oversubscription is not what the card is waiting for.** The local budget is
+   never exceeded and 7.7 GB of it could still be reserved, so the system is not demoting
+   this process's resources; the card's busy 98 % with 3 % memory bandwidth is a compute
+   occupancy/shape question (the resident compute pipelines' prices), not a page-fault one.
+2. **The real pressure is the PC's memory, and half of it is ours.** With 27–32 GB
+   committed on a 48 GB machine and ~10 GB of the card's memory living in that same RAM,
+   a deep queue (the default late-wait shape, more frames in flight) raises the peak
+   footprint and with it the chance that Windows trims pages the card then reads. That is
+   the mechanism to test between the two shapes, not demotion on the card.
+3. **What to cut first, in order of bytes per line of code**: (a) host copies of
+   title-filled textures, 3.66 GB — the data is re-derivable from title memory, and the
+   copy exists only to avoid a second detile; (b) the windows outside buffers, 3.14 GB —
+   the same argument; (c) staging and snapshots, 0.2 GB — noise. The first two need a
+   measurement of what re-reading costs before anything is changed.
+
+### Still to verify
+
+1. **The instrumented run was killed at 98 s** by another process on this machine (the
+   machine is shared; `end=10:28:44, exited=True`), so its per-second timeline covers the
+   load and the first ~46 s of the world, not a whole run. The 240 s runs cover a whole
+   run but sample memory every fifth second and are an older binary.
+2. **The shared segment's 9–10 GB is not split** into what is there by placement (upload
+   and shared heaps, which are the PC's memory by definition) and what is a demoted
+   texture. The ledger gives the classes; a run with the classes summed *by heap type*
+   would close it.
+3. **The 21 GB made-and-let-go** (upload buffers, shared buffers, card buffers over a run)
+   is churn, not residency: its cost is creation time, not footprint. Not measured here.
+4. **No A/B of the two shapes' peak footprint** yet: that is the experiment that would
+   turn "the PC's memory is tight" into "the extra frames in flight cost 2 GB more and
+   that is worth X ms".
+

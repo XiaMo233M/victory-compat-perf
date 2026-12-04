@@ -225,9 +225,17 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     }
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
+    // Kept for the card's memory line (`VICTORY_VRAM`): the object this call
+    // is for, which the call itself takes (a reference is one AddRef).
+    #[cfg(feature = "diagnostics")]
+    let noted = object.clone();
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    // What this call cost and how many bytes it made resident, for the
+    // card's memory line (`VICTORY_VRAM`).
+    #[cfg(feature = "diagnostics")]
+    vram::resident_returned(device, &noted, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -3601,6 +3609,10 @@ pub(crate) mod indirects;
 pub(crate) mod kernelrefresh;
 #[cfg(feature = "diagnostics")]
 mod panel;
+/// The card's memory as the system accounts it, once a second, with what our
+/// own memory holds and what made it resident (`VICTORY_VRAM=1`).
+#[cfg(feature = "diagnostics")]
+mod vram;
 /// Per-pipeline time on the card (`VICTORY_GPU_PIPES=1`).
 #[cfg(feature = "diagnostics")]
 pub(crate) mod pipes;
@@ -11190,6 +11202,11 @@ impl Meter {
         spans::line(frames);
         #[cfg(feature = "diagnostics")]
         pipes::line(frames);
+        // Beside the per-pipeline line: a second's memory and a second's
+        // pipeline time are then read together (the card's memory,
+        // `VICTORY_VRAM`).
+        #[cfg(feature = "diagnostics")]
+        vram::line(frames);
         crate::shadow::back_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
