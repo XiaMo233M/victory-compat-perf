@@ -3549,6 +3549,20 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    /// The switch that decides whether the console's legacy multiply is
+    /// emulated is in the list the shader cache keys on. A switch the
+    /// translator read but that list did not carry would let a run with it
+    /// set be served the translations a run without it had cached, and the
+    /// difference would then be invisible in every measurement taken.
+    #[test]
+    fn the_legacy_multiply_switch_is_in_the_cache_key() {
+        let names: Vec<&str> = super::switches().split(',').collect();
+        assert!(
+            names.contains(&"VICTORY_LEGACY_MUL"),
+            "not in the list the cache keys on: {names:?}"
+        );
+    }
+
     /// P10 of an attribute the program interpolates is P1 - P0.
     #[test]
     fn p10_of_an_interpolated_attribute() {
