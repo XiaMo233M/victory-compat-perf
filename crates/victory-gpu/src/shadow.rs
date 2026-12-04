@@ -3164,6 +3164,61 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// The most bytes of windows outside buffers kept when they are not idle
+/// (`VICTORY_WINDOW_KEEP_MB`; unset or 0, the default, keeps every window
+/// that passes the rules below — as before).
+///
+/// Measured, and it does not buy footprint (t23, four 240 s runs): with the
+/// bound at 512 MB the run let go 1,026 windows (4,528 MB) instead of 275
+/// (1,200 MB) — 3.7 times the churn — and what stayed resident was 3,352 MB
+/// against 2,968 MB without it, because a window the streaming still wants
+/// is made again as soon as it goes, and the copies live in it are not
+/// slack. The bound is kept as the experiment that showed this, off by
+/// default.
+fn window_keep_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_KEEP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// How many of `ages` — bytes, oldest first — must go so that what stays is
+/// at most `most` bytes.
+fn keep_within(ages: &[(u64, u64)], most: u64) -> usize {
+    let mut bytes: u64 = ages.iter().map(|&(_, len)| len).sum();
+    let mut gone = 0;
+    while bytes > most && gone < ages.len() {
+        bytes -= ages[gone].1;
+        gone += 1;
+    }
+    gone
+}
+
+#[cfg(test)]
+mod window_keep_tests {
+    use super::keep_within;
+
+    /// The oldest go first, and only until what stays fits.
+    #[test]
+    fn the_oldest_windows_go_until_what_stays_fits() {
+        let ages = [(1, 100), (2, 100), (3, 100)];
+        assert_eq!(keep_within(&ages, 300), 0, "nothing over the bound");
+        assert_eq!(keep_within(&ages, 250), 1);
+        assert_eq!(keep_within(&ages, 150), 2);
+        assert_eq!(keep_within(&ages, 0), 3, "a bound of nothing lets all go");
+        // Under the bound: nothing goes, however small it is.
+        assert_eq!(keep_within(&[(1, 10)], 1 << 20), 0);
+        // An empty table has nothing to let go.
+        assert_eq!(keep_within(&[], 0), 0);
+        // Sizes are what counts, not counts: one big window is enough.
+        assert_eq!(keep_within(&[(1, 4 << 20), (2, 1024)], 1 << 20), 1);
+    }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3174,7 +3229,9 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames; or
+/// - more is kept than [`window_keep_most`] allows, and it was asked for
+///   longer ago than the rest that may go.
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
@@ -3197,7 +3254,38 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut go: Vec<(u64, u64)> = idle;
+        // Then the bound: the windows asked for longest ago go while more is
+        // kept than it allows. (A copy under two keys is held by both, so its
+        // count is above one and it is left where it is, as by the rules
+        // above.)
+        let most = window_keep_most();
+        if most > 0 {
+            let mut ages: Vec<(u64, u64, (u64, u64))> = map
+                .iter()
+                .filter(|(key, s)| {
+                    !go.contains(key)
+                        && Arc::strong_count(s) == 1
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, s)| (s.used.load(Ordering::Relaxed), s.len, *key))
+                .collect();
+            ages.sort_by_key(|&(used, ..)| used);
+            let sized: Vec<(u64, u64)> = ages.iter().map(|&(used, len, _)| (used, len)).collect();
+            // What is kept besides what may go counts against the bound.
+            let held: u64 = map
+                .iter()
+                .filter(|(key, _)| !go.contains(key))
+                .map(|(_, s)| s.len)
+                .sum::<u64>()
+                .saturating_sub(sized.iter().map(|&(_, len)| len).sum());
+            let room = most.saturating_sub(held.min(most));
+            let over = keep_within(&sized, room);
+            let oldest: std::collections::HashSet<(u64, u64)> =
+                ages.iter().take(over).map(|&(_, _, key)| key).collect();
+            go.extend(oldest);
+        }
+        go.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());

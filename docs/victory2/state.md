@@ -1062,3 +1062,54 @@ where the layer builds what the world needs.
    turn "the PC's memory is tight" into "the extra frames in flight cost 2 GB more and
    that is worth X ms".
 
+## Windows outside buffers: live work, not slack (t23)
+
+t21 left two blocks of our own copies worth cutting: host copies of title-filled textures
+(6.05 GB) and windows of title memory outside buffers (3.14 GB in 751 copies). Only the
+second is in `shadow.rs`; the first lives in `resource.rs`. This is what four 240 s runs of
+one binary say about the second (only the switch differs; the prologue's walk, so the scenes
+differ too and the peaks are ±1–2 GB — the window counters are exact):
+
+| run | switch | peak committed | peak working set | peak local (of 15,227 MB) | windows resident | windows let go over the run |
+|---|---|---|---|---|---|---|
+| `winA` | none (control) | 29,463 MB | 24,967 MB | 9,881 MB | 2,968 MB / 717 | 275 (1,200 MB) |
+| `winB` | `VICTORY_WINDOW_KEEP_MB=512` | 30,979 MB | 27,538 MB | 11,337 MB | 3,352 MB / 809 | **1,026 (4,528 MB)** |
+| `winC` | `VICTORY_WINDOW_TAILS=1`, `VICTORY_WINDOW_KB=1024` | 30,543 MB | 27,161 MB | 10,858 MB | 2,697 MB / 1,964 | 3,049 (5,408 MB) |
+| `winD` | `VICTORY_WINDOWS_BAR_MB=3072` | 30,469 MB | 25,754 MB | 12,628 MB | 3,500 MB / 848 | 579 (2,704 MB) |
+
+1. **A bound on the windows buys churn, not footprint.** At 512 MB the run let go 3.7 times
+   as many windows (1,026 / 4,528 MB against 275 / 1,200 MB) and what stayed resident was
+   *more*, not less (3,352 MB against 2,968 MB): a window the streaming still wants is made
+   again as soon as it goes. Committed did not fall. The bound is kept as an experiment
+   (`VICTORY_WINDOW_KEEP_MB`, off) because that is how this was found.
+2. **A finer grid and the tails give 9 %.** `VICTORY_WINDOW_KB=1024` with
+   `VICTORY_WINDOW_TAILS=1`: 2,968 → 2,697 MB (−271 MB) at 2.7 times the windows
+   (717 → 1,964), and no committed gain. Below any bar worth a default change.
+3. **Putting them on the card is not a footprint saving.** With
+   `VICTORY_WINDOWS_BAR_MB=3072` the windows did go to card memory the CPU maps — our
+   copies of title memory *on the card* 926 → 3,406 MB, the card's local use 9,881 →
+   12,628 MB — and the PC's committed did not fall (peak 30,469 against 29,463 MB; at the
+   last ledger 11,249 MB of ours against 10,839). The CPU side is still allocated.
+4. **So the 3.1 GB cannot be cut here.** Dropping a window whose buffer a descriptor slot
+   still views is the documented device-loss path; a bound only churns what is live. The
+   block big enough for the task's 2 GB bar is ① (the texture host copies, 6.05 GB, in
+   `resource.rs` — a different file and a different task).
+
+The two things this task was also asked:
+
+- **`MakeResident` a frame**: 4–6 calls in the world (the 8–60 of t21 was the load phase),
+  0.5–1.5 ms each, **15–69 ms a second, 3–10 ms a frame** — on the thread that makes the
+  resource, so it is part of "preparing". It can be cut: `MakeResident` takes an array and
+  the wait for the mapping (`resident::mapped`) is one queue signal per object; one call and
+  one wait per submission would take both down. Not done here (`host.rs`, a task of its own).
+- **The 10,000–120,000 page faults a second**: the copy machinery's own share, as its line
+  counts it, is 200–330 per 120 submissions (≈2 a submission, ≈30 a frame). The rest is title
+  memory touched through the write-watch and the guards — **130,000 pages a frame** are
+  examined (≈530 MB) and 1.3–1.6 GB a frame are asked about. `MakeResident` touches no CPU
+  pages at all: the residency path is not where the faults come from.
+
+Still to verify: the four runs are different scenes, so the committed peaks are ±1–2 GB and
+the switch effects rest on the window counters; a pair with the same scene needs the A/B
+protocol of `measure-protocol.md`, which this task was not given.
+
+
