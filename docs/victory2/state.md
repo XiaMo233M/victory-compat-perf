@@ -821,3 +821,48 @@ time, which is what a queue that a frame's wait cannot cover looks like.
   `make::missing` (diagnostics only) would name what the 632 are; today nothing does.
 - **The 60 fps distance does not shrink.** Whatever the 631 turn out to be, making them run
   adds work to the frame, not removes it.
+
+### Correction (t98): the two counters count disjoint things, and "being made" is not the queue
+
+The section above was read off the drop report alone. The frame line beside it counts a
+**different population**, and one run with the pipelines named (`E:\vt\t93\drop-c.err`, 240 s,
+08:03:03 to 08:07:12, the binary carrying the `make::missing` naming of `7157208`) settles
+which is which.
+
+| world windows (`draws >= 1,000`, 34 of 45 frame lines) | value |
+|---|---|
+| frame line `dropped N without a host pipeline` | median **351**, max **2,031** |
+| the reason line in the same block, `a stage of the ray-tracing structure builder, which is off` | **561 / 2,029 / 348** where the line read 563 / 2,031 / 350 — it *is* that counter |
+| frame line `(M being made)` = `make::waiting()`, the **queue depth** | median **0**, max 1 (menu windows: max 483) |
+| drop report, summed per frame id in those windows | ~**670** events a frame, from **323 distinct compute pipelines** (~229 pending in a frame) |
+
+Three findings, and they correct both the captain's reading and this section's:
+
+1. **The frame line's `dropped` is the builder-stage skip**, not the pipeline drops: in every
+   window it matches that reason to within the one untranslatable dispatch. So 351 a frame —
+   and the 2,031 spike — is work the layer turns off on purpose with `VICTORY_BVH_BUILDER`.
+2. **`(M being made)` is the queue depth, not the report's "being made"**. The 323 pipelines
+   behind the report's biggest line are **not queued at all** (the depth reads 0 through the
+   whole game), so the label covers a state the queue counter says cannot exist. The report's
+   "being made" is therefore *not* a menu-only phenomenon, and the queue's near-zero in game
+   does not mean the drops stop.
+3. **They are not translation failures.** All 323 are single compute shaders; none appears in
+   the run's five `does not translate` lines; each is first set by the title at frame 1586
+   (the world's first frame) and dropped in every frame after — 1,570 frames to the end.
+
+`make::ready` is the only place that returns `None` without queueing anything when the
+pipeline is not made: the deliberate `left_out` skip (the RT-resolve and activate-rays
+families), which `missing()` reports as "being made" as well. 323 single-shader compute
+pipelines fit the RT-resolve family. That is an inference, not a measurement; the test that
+settles it is one run of the same binary with `VICTORY_RT_RESOLVE=1` — those keys stop being
+dropped if `left_out` is the answer, stay if the creation path stalls elsewhere. Having
+`make::missing` print the `left_out` reason string itself would answer it in one line.
+
+**Shape question — why more draws lost more**: the frame-line drops are the builder stages,
+and the builder stages scale with the frame's dispatch work (5,584 draws drew 2,029 builder
+stages; ~4,830 draws drew ~345). That is a property of the frame's work, not of the pipeline
+queue: the report's per-frame pipeline drops sit in the same band across those windows.
+
+**What still stands above**: `emit`/`validate` is not what the drops are; the three named
+hashes are one a frame or one 28 s window; the 71 validator programs are latent; events are
+not work.
