@@ -2944,7 +2944,7 @@ impl HostHeap {
                     crate::draw::alloc_work::LISTED,
                     std::mem::size_of_val(&words) + std::mem::size_of::<ListView>(),
                 );
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, recording: 0 });
             }
             let made = &views.made[&words];
             if write {
@@ -2968,6 +2968,104 @@ impl HostHeap {
                 crate::descwork::took(kept_at, crate::descwork::ENTRY_KEEP);
             }
             Some(made.listed)
+        })
+    }
+
+    /// As [`HostHeap::make_listed`], for the descriptors a thread keeps across
+    /// the lists it records (`VICTORY_LIST_VIEWS_KEPT=1`, **off by default**).
+    ///
+    /// A list's readings are its own: the state `listed` carries (`ready`,
+    /// `tabled`) is reset to what a new recording begins with, once, when the
+    /// record is looked up under that recording. What is not a list's is kept:
+    /// the descriptor, the heap slot it sits in, and the resource that slot
+    /// holds alive. A descriptor is a function of the record (its two words,
+    /// [`super::view_at`]) and of the device, so one made in an earlier list
+    /// names the same view in this one; a record whose resource was released
+    /// and another made at its address is another record (another generation)
+    /// and so another entry here.
+    ///
+    /// Emptied at `ListViews::SLOTS / 4` entries: past that the slots the
+    /// descriptors sit in run out, and the resources are held longer than a
+    /// list has use for them.
+    pub(crate) fn make_listed_kept(&self, recording: u64, words: [u32; 3], index: u32, write: bool) -> Option<Listed> {
+        if self.sampler {
+            return None;
+        }
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            if views.recording != recording {
+                views.recording = recording;
+            }
+            let twins = self.twins.get(index as usize).is_some();
+            if !views.made.contains_key(&words) {
+                if views.made.len() + 1 > ListViews::SLOTS as usize / 4 {
+                    views.made.clear();
+                }
+                let view = super::view_at(words[1], words[2])?;
+                let at = 2 * views.made.len() as u32;
+                // (A constant buffer's bytes are copied for each draw.)
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                let twin = twinned(&view);
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let stride_word = view_stride_word(&view);
+                let listed = Listed {
+                    kind: crate::draw::view_kind(&view),
+                    texture: is_texture_view(&view),
+                    ready: (0, 0, false),
+                    tabled: None,
+                };
+                #[cfg(feature = "diagnostics")]
+                crate::draw::alloc_work::add(
+                    crate::draw::alloc_work::LISTED,
+                    std::mem::size_of_val(&words) + std::mem::size_of::<ListView>(),
+                );
+                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, recording: 0 });
+            }
+            // (One borrow of the entry: what a list reads is copied out of it
+            // before the slots are addresses again.)
+            let (at, twin, stride_word, address, kept, listed) = {
+                let made = views.made.get_mut(&words)?;
+                if made.recording != recording {
+                    made.recording = recording;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                }
+                (
+                    made.at,
+                    made.twin,
+                    made.stride_word,
+                    slot_address(&made.view),
+                    made.kept.clone(),
+                    made.listed,
+                )
+            };
+            if write {
+                #[cfg(feature = "diagnostics")]
+                let copied_at = crate::descwork::mark();
+                self.copy_from(index, views.slot(at));
+                if twin && twins {
+                    self.copy_from(self.raw + index, views.slot(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::descwork::took(copied_at, crate::descwork::ENTRY_COPY);
+                self.write_slot(index, stride_word, address);
+                // (The per-slot lock, timed on its own: t72's open question.)
+                #[cfg(feature = "diagnostics")]
+                let kept_at = crate::descwork::mark();
+                self.keep(index, kept);
+                #[cfg(feature = "diagnostics")]
+                crate::descwork::took(kept_at, crate::descwork::ENTRY_KEEP);
+            }
+            Some(listed)
         })
     }
 
@@ -6008,6 +6106,9 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The recording `listed` is of: the per-list state it carries is reset
+    /// when another list looks the record up ([`HostHeap::make_listed_kept`]).
+    recording: u64,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6083,6 +6184,21 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether the descriptors a thread made are kept across the lists it records
+/// (`VICTORY_LIST_VIEWS_KEPT=1`; **off by default**: they are made once a
+/// list, as [`HostHeap::make_listed`] does).
+pub(crate) fn list_views_kept() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_LIST_VIEWS_KEPT")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_VIEWS_KEPT").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

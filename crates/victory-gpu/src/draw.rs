@@ -1756,6 +1756,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let mut tap = bind_work::Tap::new();
         #[cfg(feature = "diagnostics")]
         alloc_work::tick();
         let l = &list.list;
@@ -1814,6 +1815,7 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
+        tap.mark(bind_work::HEAPS);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1834,6 +1836,7 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
         }
+        tap.mark(bind_work::SIG);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
@@ -1843,6 +1846,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        tap.mark(bind_work::PSO);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1850,6 +1854,7 @@ impl State {
                 crate::picked::runs_in(list);
             }
             let made = self.tables(list, &t.tables, compute);
+            tap.mark(bind_work::TABLES);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2062,6 +2067,7 @@ impl State {
                     return false;
                 }
             }
+            tap.mark(bind_work::ROOTS);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
@@ -3918,6 +3924,11 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         let mut work = crate::descwork::Work::begin();
+        // Whether a table holding an unordered access view may be left as it
+        // is at a second bind in the same list, as one holding shader reads
+        // is (`VICTORY_READY_ONCE_UAV=1`; off by default: a table with a
+        // write is declared again at every draw).
+        let uav_once_on = uav_once();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4023,7 +4034,9 @@ impl State {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
-                let once = ready_once() && selected.is_empty() && !group.has_uav;
+                let once = ready_once()
+                    && selected.is_empty()
+                    && (!group.has_uav || uav_once_on);
                 if once
                     && known.epoch == list.epoch()
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
@@ -4118,6 +4131,9 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            // Whether the descriptors a thread made for a record are kept
+            // across lists (`VICTORY_LIST_VIEWS_KEPT=1`, off by default).
+            let list_views_kept = crate::descriptor::host::list_views_kept();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -4138,7 +4154,11 @@ impl State {
                 let made_at = crate::descwork::mark();
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index, mirrored.is_none())
+                    && let Some(mut listed) = (if list_views_kept {
+                        host.make_listed_kept(recording, words, index, mirrored.is_none())
+                    } else {
+                        host.make_listed(recording, words, index, mirrored.is_none())
+                    })
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -4582,6 +4602,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let mut tap = indirect_work::Tap::new();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -4660,6 +4681,7 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        tap.mark(indirect_work::LOOK);
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -4694,8 +4716,13 @@ impl State {
             .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
             .map(|w| (w.scratch.clone(), offset - w.base));
         let (bounded, at) = match batch.or(hit) {
-            Some(hit) => hit,
+            Some(hit) => {
+                tap.hit();
+                tap.mark(indirect_work::DECIDE);
+                hit
+            }
             None => {
+                tap.mark(indirect_work::DECIDE);
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -4732,6 +4759,8 @@ impl State {
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
+                tap.clamped();
+                tap.mark(indirect_work::BOUND);
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -4761,6 +4790,7 @@ impl State {
             why("prepare failed");
             return false;
         }
+        tap.mark(indirect_work::BIND);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -4790,6 +4820,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
+        tap.mark(indirect_work::RECORD);
         if kind == DISPATCH {
             self.buffers_written();
         } else {
@@ -4846,10 +4877,268 @@ mod thread_tests {
     }
 }
 
+/// Where the microseconds of an indirect execution go, by block
+/// (`VICTORY_INDIRECT_WORK=1`; measuring only, and off unless asked for).
+///
+/// The frame line's `VICTORY_THIN_SPLIT` says how much of a frame's list
+/// translation is `EXECUTE_INDIRECT`; this says what an execution spends it
+/// on: the records' buffers and the signature, the decision which window or
+/// batch they belong to, the clamp into a scratch buffer, the bind, the
+/// execution and the notes after it. A pair of clock reads a record costs
+/// some 30 ns, so a block's number is its own time plus that.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod indirect_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The blocks, in the order a record runs them (a mark closes the block
+    /// that *ended*, so each tag is one stretch of the function).
+    pub(super) const LOOK: usize = 0;
+    pub(super) const DECIDE: usize = 1;
+    pub(super) const BOUND: usize = 2;
+    pub(super) const BIND: usize = 3;
+    pub(super) const RECORD: usize = 4;
+    pub(super) const TAIL: usize = 5;
+    const BLOCKS: usize = 6;
+    const NAMES: [&str; BLOCKS] = ["look", "decide", "bound", "bind", "record", "tail"];
+
+    static NS: [AtomicU64; BLOCKS] = [const { AtomicU64::new(0) }; BLOCKS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Records whose arguments were clamped into a scratch buffer, and
+    /// records that were a batch or a window hit (no clamp).
+    static CLAMPED: AtomicU64 = AtomicU64::new(0);
+    static HITS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether it is asked for.
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WORK").is_some_and(|v| v == "1"))
+    }
+
+    /// One record's clock: silent unless the split is asked for.
+    pub(super) struct Tap {
+        at: Option<Instant>,
+    }
+
+    impl Tap {
+        pub(super) fn new() -> Tap {
+            Tap {
+                at: on().then(Instant::now),
+            }
+        }
+
+        /// The block that ends here took the time since the mark before it.
+        pub(super) fn mark(&mut self, block: usize) {
+            if let Some(prev) = self.at.as_mut() {
+                let now = Instant::now();
+                NS[block].fetch_add(now.duration_since(*prev).as_nanos() as u64, Relaxed);
+                *prev = now;
+            }
+        }
+
+        /// The records' arguments were clamped into a scratch buffer.
+        pub(super) fn clamped(&self) {
+            if self.at.is_some() {
+                CLAMPED.fetch_add(1, Relaxed);
+            }
+        }
+
+        /// The records were a batch or a window hit.
+        pub(super) fn hit(&self) {
+            if self.at.is_some() {
+                HITS.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    impl Drop for Tap {
+        fn drop(&mut self) {
+            if let Some(prev) = self.at.take() {
+                NS[TAIL].fetch_add(prev.elapsed().as_nanos() as u64, Relaxed);
+                if (CALLS.fetch_add(1, Relaxed) + 1) % 1024 == 0 {
+                    line();
+                }
+            }
+        }
+    }
+
+    /// A line every so many records: microseconds and shares by block, and
+    /// how many records took the clamp.
+    fn line() {
+        let ns: [f64; BLOCKS] = std::array::from_fn(|i| NS[i].swap(0, Relaxed) as f64);
+        let total: f64 = ns.iter().sum::<f64>().max(1.0);
+        let calls = CALLS.swap(0, Relaxed).max(1) as f64;
+        let blocks: Vec<String> = (0..BLOCKS)
+            .map(|i| format!("{} {:.1} ({:.0}%)", NAMES[i], ns[i] / 1e3 / calls, ns[i] / total * 100.0))
+            .collect();
+        tracing::info!(
+            indirect_us_each = (total / calls) / 1e3,
+            indirect_clamped = CLAMPED.swap(0, Relaxed),
+            indirect_hits = HITS.swap(0, Relaxed),
+            "indirect work: what an indirect execution spends its microseconds on, by block \
+             (us each, share): {}",
+            blocks.join(", ")
+        );
+    }
+}
+
+/// Where the microseconds of `State::bind` go, by block
+/// (`VICTORY_BIND_WORK=1`; measuring only, and off unless asked for).
+///
+/// `VICTORY_INDIRECT_WORK` says a record's execution spends most of its time
+/// in the bind; this says which part: the heaps and what comes before them,
+/// the root signature, the pipeline state, the descriptor tables, and the
+/// root arguments and views of each stage. A pair of clock reads costs some
+/// 30 ns, so a block's number is its own time plus that.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod bind_work {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    /// The blocks, in the order a bind runs them.
+    pub(super) const HEAPS: usize = 0;
+    pub(super) const SIG: usize = 1;
+    pub(super) const PSO: usize = 2;
+    pub(super) const TABLES: usize = 3;
+    pub(super) const ROOTS: usize = 4;
+    pub(super) const TAIL: usize = 5;
+    const BLOCKS: usize = 6;
+    const NAMES: [&str; BLOCKS] = ["heaps", "sig", "pso", "tables", "roots", "tail"];
+
+    static NS: [AtomicU64; BLOCKS] = [const { AtomicU64::new(0) }; BLOCKS];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    /// Whether it is asked for.
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BIND_WORK").is_some_and(|v| v == "1"))
+    }
+
+    /// One bind's clock: silent unless the split is asked for.
+    pub(super) struct Tap {
+        at: Option<Instant>,
+    }
+
+    impl Tap {
+        pub(super) fn new() -> Tap {
+            Tap {
+                at: on().then(Instant::now),
+            }
+        }
+
+        /// The block that ends here took the time since the mark before it.
+        pub(super) fn mark(&mut self, block: usize) {
+            if let Some(prev) = self.at.as_mut() {
+                let now = Instant::now();
+                NS[block].fetch_add(now.duration_since(*prev).as_nanos() as u64, Relaxed);
+                *prev = now;
+            }
+        }
+    }
+
+    impl Drop for Tap {
+        fn drop(&mut self) {
+            if let Some(prev) = self.at.take() {
+                NS[TAIL].fetch_add(prev.elapsed().as_nanos() as u64, Relaxed);
+                if (CALLS.fetch_add(1, Relaxed) + 1) % 4096 == 0 {
+                    line();
+                }
+            }
+        }
+    }
+
+    /// A line every so many binds: microseconds and shares by block.
+    fn line() {
+        let ns: [f64; BLOCKS] = std::array::from_fn(|i| NS[i].swap(0, Relaxed) as f64);
+        let total: f64 = ns.iter().sum::<f64>().max(1.0);
+        let calls = CALLS.swap(0, Relaxed).max(1) as f64;
+        let blocks: Vec<String> = (0..BLOCKS)
+            .map(|i| format!("{} {:.1} ({:.0}%)", NAMES[i], ns[i] / 1e3 / calls, ns[i] / total * 100.0))
+            .collect();
+        tracing::info!(
+            bind_us_each = (total / calls) / 1e3,
+            "bind work: what a bind spends its microseconds on, by block (us each, share): {}",
+            blocks.join(", ")
+        );
+    }
+}
+
+/// The same marks, in a build without diagnostics: nothing at all.
+#[cfg(not(feature = "diagnostics"))]
+mod bind_work {
+    pub(super) const HEAPS: usize = 0;
+    pub(super) const SIG: usize = 1;
+    pub(super) const PSO: usize = 2;
+    pub(super) const TABLES: usize = 3;
+    pub(super) const ROOTS: usize = 4;
+
+    pub(super) struct Tap;
+
+    impl Tap {
+        pub(super) fn new() -> Tap {
+            Tap
+        }
+        pub(super) fn mark(&mut self, _block: usize) {}
+    }
+}
+
+/// The same marks, in a build without diagnostics: nothing at all.
+#[cfg(not(feature = "diagnostics"))]
+mod indirect_work {
+    pub(super) const LOOK: usize = 0;
+    pub(super) const DECIDE: usize = 1;
+    pub(super) const BOUND: usize = 2;
+    pub(super) const BIND: usize = 3;
+    pub(super) const RECORD: usize = 4;
+
+    pub(super) struct Tap;
+
+    impl Tap {
+        pub(super) fn new() -> Tap {
+            Tap
+        }
+        pub(super) fn mark(&mut self, _block: usize) {}
+        pub(super) fn clamped(&self) {}
+        pub(super) fn hit(&self) {}
+    }
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
+/// once. With `VICTORY_INDIRECT_SIG=1` a thread also keeps the one it used
+/// last (`sig_kept`).
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    if sig_kept() {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<((u32, u32), ID3D12CommandSignature)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let kept = LAST.with(|last| {
+            last.borrow()
+                .as_ref()
+                .filter(|(key, _)| *key == (kind, stride))
+                .map(|(_, signature)| signature.clone())
+        });
+        if let Some(signature) = kept {
+            return Some(signature);
+        }
+        let signature = host_signature_made(kind, stride)?;
+        LAST.with(|last| *last.borrow_mut() = Some(((kind, stride), signature.clone())));
+        return Some(signature);
+    }
+    host_signature_made(kind, stride)
+}
+
+/// Whether a thread keeps the signature it used last: several records in a
+/// row are of one kind and stride, and the table's lock and scan are then off
+/// the hot path.
+fn sig_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SIG").is_some_and(|v| v == "1"))
+}
+
+/// The signature itself, made once per `(kind, stride)` and kept.
+fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4980,6 +5269,29 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether a table that holds an unordered access view is left as it is at a
+/// second bind in the same list, as one that holds only shader reads is
+/// ([`ready_once`]): `VICTORY_READY_ONCE_UAV=1`, **off by default**.
+///
+/// `ready_once` leaves such a table alone only when it could be a read: a
+/// write is declared again at every draw. The list's epoch says nothing has
+/// changed in it since - no texture's state, no twin, no refresh - and a
+/// table already brought up to date for this reader at that epoch has its
+/// writes declared (the list's own deferred set, which dedups by range) and
+/// its views in the state it needs. Off by default because the difference
+/// from `ready_once` is not measurable in the output: only in the split.
+fn uav_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_READY_ONCE_UAV")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READY_ONCE_UAV").is_some_and(|v| v == "1"))
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
