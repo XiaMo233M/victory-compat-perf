@@ -713,3 +713,111 @@ Logs: `E:\vt\t88\`. Binaries: `CE400909…43F0E` (gated-1/2), `2BBA7B7C…904A72
 - **Whether the 244 KB checkpoint at 11:38:35 is why some runs reach the world at 60 s** and
   others at 190 s. The menu's Continue path was never driven by hand here: the fast runs are
   the ones started after that save was on disk, and that is all that is known.
+
+## What the dropped work is (t93)
+
+The handover of 2026-12-03 says 16 % of a frame's work is dropped and puts it down to
+`emit`/`validate` failures. Reproduced on a clean build of the same crates, one run and one
+control, the number is the same and the cause is not.
+
+Run: `E:\vt\t93\drop-a.err`, 240 s from 07:46:32 local, binary sha256 `E2E156DE…B72E0899`
+(`cargo build --release -p victory --features diagnostics`, worktree at `7a64c5a`, whose
+`crates/` is `cfe9c57`), `VICTORY_DROP_REPORT=1`, `VICTORY_KEYS=22:Enter,34:Enter,46:Enter,
+62:Enter,82:Enter`, the `screen.ps1` settings, `VICTORY_LOG=warn,victory_gpu::host=info,
+victory_gpu::pipeline=info`. 1,318 frames printed a drop line (frames 1,889 to 3,198),
+876,200 drops in all.
+
+### Table A — what the report named
+
+| what | drops | share of dropped | frames | drops a frame (median) |
+|---|---|---|---|---|
+| `being made` (no stage, no hash) | 874,686 | 99.83 % | 1,296 | 632 |
+| `compute 02384a60fda6f2d0` | 1,310 | 0.15 % | 1,310 | 1 |
+| `compute 5dc3b25986622949` | 102 | 0.01 % | 99 | 1 |
+| `compute 6f225b641c5b0708` | 102 | 0.01 % | 99 | 1 |
+
+### Table B — a frame's drops against the same frame's work
+
+| | |
+|---|---|
+| dropped a frame | median **633**, p95 780, max 1,559, mean 664.8; 1,310 of 1,318 frames non-zero |
+| share of executed dispatches | median **15.80 %**, p95 32.01 % (denominator: the report's own cumulative `dispatched=`, differenced over the frame) |
+| dropped ÷ the host line's `draws/frame` | median **12.98 %** (the earlier "16 %" was read this way; the two are different counters, below) |
+| the run | host line median 9.6 fps, 103.7 ms, 3,558 draws a frame; 31 world lines, median 4,876 draws, 8.3 fps |
+
+The drops settle and stay put: 595 → 767 → 777 over the first half, then **exactly 633 every
+frame** from frame ~2,536 to the end (min = max = 633). Nothing decays, which rules out a
+backlog that is draining.
+
+### The three counters, which do not count the same events
+
+The frame line and the report disagree in the same run (`dropped 345.5` against `633`), and
+the frame summary names the reasons a second time. All three are right about different things:
+
+- **`being made` 632 a frame** — a `note_drop` from the indirect path
+  (`draw.rs`, `execute_indirect`: `host_pipeline` returns `None`). That path notes the drop
+  but increments neither `DRAWN` nor `DROPPED`, so the frame line never sees it. The frame
+  line's own `indirect` counter, 631.0 a frame, is the same population: **631–632 *indirect
+  executions* a frame, not draws.**
+- **`a stage of the ray-tracing structure builder, which is off` 346.9 a frame** — the
+  `VICTORY_BVH_BUILDER` skip, counted through `note_why` only. With the one dispatch below it
+  is what the frame line's `dropped` (345.5) counts.
+- **`compute 02384a60fda6f2d0` 1 a frame** — the one untranslatable program whose pipeline the
+  title draws with every frame.
+
+So "633 a frame" is 631 dropped `ExecuteIndirect` calls + 1 dispatch + 1, and the record
+counts inside those dropped calls are measured nowhere. A share of *draws* (13.0 %) and a
+share of *dispatch work* (15.8 %) can both be computed, and **neither is a share of the
+picture's work**: the first divides calls by draws, the second assumes one call is one
+dispatch.
+
+### The three hashes
+
+| hash | verdict |
+|---|---|
+| `02384a60fda6f2d0` | **on the hot path, every frame**: 1,310 drops in 1,310 frames, exactly one dispatch a frame, first frame to last. Translation fails the same way in every run: `no wave32 lowering for this wave64 program`. It is 0.15 % of the drops and one dispatch of ~3,558 draws + ~3,500 dispatches a frame. |
+| `5dc3b25986622949` | **not continuous**: 102 drops in 99 frames, all inside one 28 s window (23:48:50Z to 23:49:18Z), one a frame, then never again — a pass the title ran for half a minute. |
+| `6f225b641c5b0708` | the same, 102 drops in the same 28 s. |
+| `6b82bc7d22016cb5` | fails to translate in this run and is **never drawn**: no drop row at all. |
+
+Five shaders fail to translate in the whole 240 s (all compute, all the same wave64 error);
+they are 0.17 % of the drops. `emit`/`validate` is therefore **not** what the 16 % is.
+
+### The 71 validator failures
+
+They are not in this run. The drop table has no `vertex`, `mesh` or `pixel` row, and the log
+has no vertex or mesh translation failure — every failure is a compute program with the
+wave64 error above. The 71 are the `MS_*_PedTransform*` mesh shaders of the 2026-11-28 census
+(`E:\vt\gs-game.log`), and the title never builds those pipeline states in this scene, so
+they are never dropped. They stay a **latent** hole, not a measured one: when a scene does
+build them, their draws drop and no host pipeline is ever attached.
+
+### The control: it is not the two deliberate skips
+
+Second run, same binary, `VICTORY_RT_RESOLVE=1` and `VICTORY_ACTIVATE_RAYS=1` (the two
+`left_out` classes in `make.rs`, which `missing()` also reports as "being made"),
+`E:\vt\t93\drop-b.err`, 07:52:16 to 07:56:26. It changed neither the pipelines nor the drops:
+3,088 first binds against 3,188 (compute 1,036/1,039, mesh 641/651, pixel 940/983, vertex
+471/515) — the title never creates a `CS_RaytracingResolve` or `CS_ScreenProbes_ActivateRays`
+pipeline in this scene, so those switches have nothing to switch — and `being made` stayed
+99.93 % of the drops (391,203 of 391,476; median 1,125 a frame over 25 one-second windows).
+That run was much slower (median 3.0 fps, 332 ms a frame), and the drops rose with the frame
+time, which is what a queue that a frame's wait cannot cover looks like.
+
+### What this means for the fps figures
+
+- **The figure is not for a picture with 16 % missing because programs failed.** It is for a
+  picture whose frame drops 631 `ExecuteIndirect` calls and 347 builder-stage dispatches, and
+  the translation failures are one dispatch a frame.
+- **The 631 are work the layer could not queue**, not work it refused: the pipeline is in the
+  async creation queue (`make::ready` waits the rest of the frame's shared budget, then
+  drops), and `missing()` labels that "being made", which is also the label it gives the two
+  deliberate skips. The report's single biggest line therefore names no program at all.
+- **Whether that work is recoverable is the next experiment, and it is one switch**: a run of
+  the same binary with `VICTORY_PIPELINE_WAIT_SHARED=0` (each thread waits its own budget
+  instead of taking the frame's). Drops that collapse mean the layer is throwing away work it
+  could have waited for; drops that stay mean the pipelines never arrive, and the lever is
+  pipeline creation, not the wait. Printing the pending pipeline's `key` and hashes in
+  `make::missing` (diagnostics only) would name what the 632 are; today nothing does.
+- **The 60 fps distance does not shrink.** Whatever the 631 turn out to be, making them run
+  adds work to the frame, not removes it.
