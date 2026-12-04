@@ -11,6 +11,10 @@ publish.workspace = true
 thiserror.workspace = true
 zlib-rs.workspace = true
 
+[dev-dependencies]
+# `examples/bloat.rs` finds the shader records of a title's archive.
+victory-game = { workspace = true }
+
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]

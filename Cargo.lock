@@ -743,6 +743,7 @@ name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "victory-game",
  "windows",
  "windows-sys",
  "zlib-rs",

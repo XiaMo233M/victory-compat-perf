@@ -55,6 +55,9 @@ thread_local! {
     /// a hash of each one's bitcode, with its counts (a program may be
     /// emitted in several forms before one is kept).
     static WRITTEN: RefCell<Vec<(usize, u64, Census)>> = const { RefCell::new(Vec::new()) };
+    /// [`force`]: count on this thread without the switch, and without its
+    /// line for each module.
+    static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -63,10 +66,22 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether modules are counted (`VICTORY_SHADER_CENSUS` set).
+/// Whether the switch is set (`VICTORY_SHADER_CENSUS`): counts are kept and
+/// a line a module goes to stderr.
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_CENSUS").is_some())
+}
+
+/// Counts this thread's modules without the switch and without its lines, so
+/// a tool reads them with [`take`] instead (the offline bloat report,
+/// `examples/bloat.rs`). Off by default; nothing else turns it on.
+pub fn force() {
+    FORCED.with(|f| f.set(true));
+}
+
+fn forced() -> bool {
+    FORCED.with(|f| f.get())
 }
 
 /// The counts of the module whose bitcode the container `dxil` holds, if
@@ -84,27 +99,29 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
 /// Counts `m`, whose written form is `bitcode`, and keeps the result for
 /// [`take`].
 pub(crate) fn note(m: &Module, bitcode: &[u8]) {
-    if !enabled() {
+    if !enabled() && !forced() {
         return;
     }
     let c = m.census();
-    // One line a module, with what decides the mirroring: a program that may
-    // index descriptors by a value has to see the whole table.
-    // (A line to stderr: the crate has no logger of its own, and `translate`
-    // is a command whose output this is.)
-    let at = |name: &str| c.counts[KINDS.iter().position(|k| *k == name).expect("kind")];
-    eprintln!(
-        "shader census: bytes={} dynamic={} total={} gep={} lds_load={} lds_store={} barrier={} wave_op={} texture_read={}",
-        bitcode.len(),
-        u8::from(c.dynamic_descriptor),
-        c.counts[0],
-        at("gep"),
-        at("lds_load"),
-        at("lds_store"),
-        at("barrier"),
-        at("wave_op"),
-        at("texture_read")
-    );
+    if enabled() {
+        // One line a module, with what decides the mirroring: a program that may
+        // index descriptors by a value has to see the whole table.
+        // (A line to stderr: the crate has no logger of its own, and `translate`
+        // is a command whose output this is.)
+        let at = |name: &str| c.counts[KINDS.iter().position(|k| *k == name).expect("kind")];
+        eprintln!(
+            "shader census: bytes={} dynamic={} total={} gep={} lds_load={} lds_store={} barrier={} wave_op={} texture_read={}",
+            bitcode.len(),
+            u8::from(c.dynamic_descriptor),
+            c.counts[0],
+            at("gep"),
+            at("lds_load"),
+            at("lds_store"),
+            at("barrier"),
+            at("wave_op"),
+            at("texture_read")
+        );
+    }
     WRITTEN.with(|l| l.borrow_mut().push((bitcode.len(), fnv(bitcode), c)));
 }
 
