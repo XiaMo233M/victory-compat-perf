@@ -356,3 +356,92 @@ cargo test -p victory-shader bloat
 `bloat-shaders.tsv`（25,694 行）、`census-sample.txt` / `sample.tsv`（§2 的对账样本）。
 
 工具不参与生产：`bloat` 是 example，`census::force()` 默认关，`VICTORY_SHADER_CENSUS` 的行为一字未改。
+
+## 9. 核查：那 10 个「上千条 ISA 只发出 4 条 DXIL」的程序（t14）
+
+§3.1 的注里 14 个比值 < 0.5 的程序，实际只有 **10 个**是 `dxil = 4`，且全是
+`ptfx_PS_Transmission*`；另外 4 个（`indirect_diffuse_lighting:CS_ScreenProbes_*` 与
+`CS_TrailMapResetIndirectArgs`）是 0.17–0.47，不是 4 条。本节的判定只针对那 10 个。
+
+工具：`crates/victory-shader/examples/one.rs`（新，离线）：按名字找容器 → 打原始 code 字
+（供第二个解码器核对我们）→ 打我们的解码 → 打 IR 的块与出口 → 可选写出 DXIL 给
+`dxc -dumpbin`。
+
+### 9.1 实测
+
+**入口那 6 条**（`ptfx_PS_Transmission_aba1527f_Wrapped`，isa=976、dxil=4、5,632 B）：
+
+```
+001c s_mov_b64   s[76:77], exec      becc047e
+0020 s_wqm_b64   exec, exec          befe0a7e
+0024 s_mov_b32   …（导出格式补丁）     be86030b
+0028 s_mov_b32   …（导出格式补丁）     bece0309
+002c s_andn2_b64 s[76:77], s[76:77], exec   8acc7e4c
+0030 s_cbranch_scc0 <block 62>       bf840513
+```
+
+操作数按本仓自己的字段位置解（`gfx10/fields.rs`：SOP2 的 src0 取 `w0 & 0xFF`、src1 取
+`w0 >> 8 & 0xFF`）：`8acc7e4c` ⇒ sdst = 0x4c = 76、src0 = 0x4c = 76、src1 = 0x7e = 126(exec)。
+于是 `s[76:77] = 原 exec & ~WQM(exec)`。**WQM 只会加 lane，所以这个值恒为 0** ⇒ SCC=0 ⇒
+`s_cbranch_scc0` **恒跳**到 block 62。
+
+**block 62（跳转目标）只有 4 条**：`s_and_b64`、`s_mov_b64`、`exp`、`s_endpgm` —— 出口是
+`End`，不导出任何颜色（`s_and_b64` 把 exec 清零，`exp` 没有活 lane）。**block 1–61 在这条
+边下不可达**。
+
+**我们的 IR 仍然完整**：65 个块、976 条指令、**3 条 `exp`**，块 0 是
+`Branch { taken: 62, not_taken: 1 }`。
+
+**我们发出的模块**（`dxc -dumpbin`，5,340 B）只有 4 条：
+
+```llvm
+define void @main() {
+  br label %1
+; <label>:1
+  br label %2
+; <label>:2
+  call void @dx.op.discard(i32 82, i1 true)  ; Discard(condition)
+  ret void
+}
+```
+
+### 9.2 判定：**死代码**，不是翻译丢了正文
+
+- ISA 侧：入口分支在 `exec ⊆ WQM(exec)` 下恒跳（上一条），可达代码只有 block 62 的 4 条；
+  其余 970 条在任何输入下都执行不到。
+- 我们发出的 4 条，正是这条可达路径的翻译结果，**不是把 976 条压成了 4 条**：
+  IR 里有全部 976 条（说明翻译器读完了、也没有丢），模块里只留可达路径。
+- 因此 §3.1 的分母确实含死代码，比值偏低是**保守偏差**，不是正确性缺陷。
+- trans-bloat 在 §3.1 的注里读出的操作数顺序（`s[80:81] & ~exec`）与本节按字段位置算出
+  的一致结论（恒 0），只是他写的寄存器号不同（不同变体）；**结论相同**。
+
+### 9.3 一处仍要看的差异（不是丢正文，但不等于等价）
+
+console 的可达路径是「exec 清零 → `exp` 什么都不写 → `s_endpgm`」，**没有 discard**；我们发
+的是 `dx.op.discard(true)`。颜色上两者都是「不写」，但 **discard 会连带抑制深度/模板写入**，
+console 那条不会。这 10 个程序都是像素着色器、导出 3 个 RT、无颜色输出，是否影响画面取决于
+标题给它们设的深度状态，本节没有测。若这 10 个变体真的被画到，这是**需要另开任务**确认的一
+条语义差异；它不影响「死代码」的判定。
+
+### 9.4 全库扫描（同一方法）
+
+`bloat-shaders.tsv` 25,694 行，按 `dxil_total / isa_total`：
+
+| 阈值 | 程序数 | 名单 |
+|---|---|---|
+| < 0.05 | **10** | 全是 `ptfx_PS_Transmission*`（isa 976–1,730、dxil 恒 4），即本节这 10 个 |
+| 0.05–0.5 | 4 | `indirect_diffuse_lighting:CS_ScreenProbes_ActivateProbesTarget_534f271`（85,104 → 14,186，0.167）、`…ActivateProbes_9083c094`（85,481 → 14,755，0.173）、`…ActivateRays_d60186e6`（66,501 → 15,105，0.227）、`trailmapCompute:CS_TrailMapResetIndirectArgs_a432086b`（30 → 14，0.467） |
+
+除这 14 个外没有别的程序落在 0.5 以下。0.05–0.5 那 4 个**没有做 ISA 控制流核查**（不在本次
+判据内），它们是否也含大片不可达代码未测；`CS_TrailMapResetIndirectArgs` 只有 30 条 ISA，
+比值高是固定开销，不是缩放问题。
+
+### 9.5 仍需验证
+
+1. 9.3 的 `discard` 与「清空 exec 的 exp」在深度/模板上是否等价（要真机与画质）。
+2. 0.05–0.5 的 3 个 `CS_ScreenProbes_*`（6.6–8.5 万条 ISA）里有多少是不可达代码：同一工
+   具读入口即可，本节没做。
+3. 本节逐个反汇编的只有 isa=976 这个变体；抽样另 2 个（isa=1,314、1,723）入口**同构**：
+   `s_mov_b64 s[80:81], exec; s_wqm_b64 exec, exec; s_andn2_b64 s[80:81], s[80:81], exec;
+   s_cbranch_scc0` —— 只是保存 exec 的寄存器对从 s[76:77] 换成 s[80:81]，恒 0 的推导不变
+   （这正是 §3.1 注里 trans-bloat 看到的寄存器号）。其余 8 个没有逐个核对。
