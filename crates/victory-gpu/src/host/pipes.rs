@@ -675,6 +675,12 @@ pub(super) fn card_us(us: u64) {
     SUBMITS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// A submission the card's time is not known for (the late wait: this thread
+/// hands the lists on and does not wait), counted all the same.
+pub(super) fn submitted() {
+    SUBMITS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Where a run of `works` dispatches or draws falls.
 fn bucket_of(works: u64) -> usize {
     match works {
@@ -701,6 +707,56 @@ fn within(per_frame: f64) -> usize {
 /// What each bucket is, for the line.
 const BUCKETS: [&str; 6] = ["none counted", "1", "2", "3-5", "6-20", "more than 20"];
 
+/// The bands a pipeline's price falls in, in microseconds a draw or dispatch.
+const PRICE_BANDS: [(f64, &str); 5] =
+    [(10.0, "under 10"), (50.0, "10-49"), (200.0, "50-199"), (1000.0, "200-999"), (f64::INFINITY, "1,000 and over")];
+
+/// Where the pipelines' prices sit: the quartiles over every pipeline the
+/// frame ran, and how many fall in each band with the part of the runs' time
+/// each band holds. The ten lines above are the biggest by total, not the
+/// dearest a draw, so a pipeline that is cheap in total and dear a draw is
+/// only here. Made of the same timestamps, so nothing more is measured.
+fn price_line(mut prices: Vec<(f64, f64)>, runs_ms: f64) -> String {
+    if prices.is_empty() {
+        return String::new();
+    }
+    let quartile = |q: f64| {
+        let mut all: Vec<f64> = prices.iter().map(|p| p.0).collect();
+        all.sort_by(f64::total_cmp);
+        let i = ((all.len() as f64 - 1.0) * q).round() as usize;
+        all[i]
+    };
+    let (p25, median, p75, p90) = (quartile(0.25), quartile(0.5), quartile(0.75), quartile(0.9));
+    prices.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut count = [0usize; 5];
+    let mut held = [0.0f64; 5];
+    for (price, ms) in &prices {
+        let band = PRICE_BANDS.iter().position(|(edge, _)| *price < *edge).unwrap_or(4);
+        count[band] += 1;
+        held[band] += *ms;
+    }
+    let mut bands = String::new();
+    for (i, (_, name)) in PRICE_BANDS.iter().enumerate() {
+        if count[i] == 0 {
+            continue;
+        }
+        if !bands.is_empty() {
+            bands.push_str("; ");
+        }
+        bands.push_str(&format!(
+            "{name}: {} pipelines, {share:.0}% of the runs",
+            count[i],
+            share = if runs_ms > 0.0 { 100.0 * held[i] / runs_ms } else { 0.0 },
+        ));
+    }
+    format!(
+        "  the price of every pipeline the frame ran, a draw or dispatch (us): {} pipelines in all: p25 {p25:.1}, \
+         median {median:.1}, p75 {p75:.1}, p90 {p90:.1}; {bands}",
+        prices.len()
+    )
+}
+
+
 /// The pipeline line: which pipelines the card's time went to over the
 /// frames since the last line, and where the rest of the card's time went.
 pub(super) fn line(frames: f64) {
@@ -713,7 +769,6 @@ pub(super) fn line(frames: f64) {
     let card = CARD_US.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
     let submits = SUBMITS.swap(0, Ordering::Relaxed) as f64 / frames;
     let switches = SWITCHES.swap(0, Ordering::Relaxed) as f64 / frames;
-    let share = |ms: f64, of: f64| if of > 0.0 { 100.0 * ms / of } else { 0.0 };
     let per = |ms: f64| ms / frames;
     let mut pipes: Vec<(String, Sum)> = seen.by_pipe.into_iter().collect();
     pipes.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms));
@@ -730,21 +785,52 @@ pub(super) fn line(frames: f64) {
     // hand-over, the wake-up behind the last signal, and the gaps between
     // lists of one submission.
     let outside = (card - in_lists).max(0.0);
-    tracing::info!(
-        "pipelines on the card per frame (VICTORY_GPU_PIPES): {runs_ms:.1} ms in the runs of the card's \
-         {card:.1} ms ({of_card:.0}%); {switches:.0} pipeline switches (binds) a frame; {past} runs had no \
-         timestamp",
-        of_card = share(runs_ms, card),
-        past = seen.past,
-    );
-    tracing::info!(
-        "  the card's {card:.1} ms by where it was spent: {runs_ms:.1} in the runs ({own_ms:.1} their own \
-         draws and dispatches, {inside_ms:.1} recorded between them); {own_lists_ms:.1} in {n:.0} of our lists \
-         that bind no pipeline (copies, steps, uploads, twins); {head_ms:.1} before a list's first bind; \
-         {outside:.1} in no list at all ({submits:.1} submissions and {lists:.0} lists a frame: hand-over, \
-         wake-up and the gaps between lists)",
-        n = per(seen.without_runs.0 as f64),
-    );
+    // What the shares below are shares of: the card's time where this thread
+    // waited for it, and the lists' own total where it did not (the clock is
+    // not this shape's: see below).
+    let (den, den_what) = if super::late() {
+        (in_lists, "the lists' own time")
+    } else {
+        (card, "the card")
+    };
+    let share = |ms: f64, of: f64| if of > 0.0 { 100.0 * ms / of } else { 0.0 };
+    let of_den = |ms: f64| share(ms, den);
+    // With the late wait there is no wall clock to divide by: this thread does
+    // not wait for the card, and the odd submission that is waited for here
+    // would make a false total. The card's own stamps are then the only
+    // denominator (`VICTORY_CARD_SPANS`), and the parts are printed all the
+    // same, so what no list holds can be taken off them.
+    if !super::late() {
+        tracing::info!(
+            "pipelines on the card per frame (VICTORY_GPU_PIPES): {runs_ms:.1} ms in the runs of the card's \
+             {card:.1} ms ({of_card:.0}%); {switches:.0} pipeline switches (binds) a frame; {past} runs had no \
+             timestamp",
+            of_card = share(runs_ms, card),
+            past = seen.past,
+        );
+        tracing::info!(
+            "  the card's {card:.1} ms by where it was spent: {runs_ms:.1} in the runs ({own_ms:.1} their own \
+             draws and dispatches, {inside_ms:.1} recorded between them); {own_lists_ms:.1} in {n:.0} of our lists \
+             that bind no pipeline (copies, steps, uploads, twins); {head_ms:.1} before a list's first bind; \
+             {outside:.1} in no list at all ({submits:.1} submissions and {lists:.0} lists a frame: hand-over, \
+             wake-up and the gaps between lists)",
+            n = per(seen.without_runs.0 as f64),
+        );
+    } else {
+        tracing::info!(
+            "pipelines on the card per frame (VICTORY_GPU_PIPES): {runs_ms:.1} ms in the runs, {switches:.0} \
+             pipeline switches (binds) a frame, {submits:.1} submissions and {lists:.0} lists a frame; {past} runs \
+             had no timestamp; no wall clock to divide by (the late wait: this thread does not wait for the card, \
+             so take the parts off the card's own stamps, VICTORY_CARD_SPANS)",
+            past = seen.past,
+        );
+        tracing::info!(
+            "  in the lists' timestamps a frame: {in_lists:.1} ms in all: {runs_ms:.1} in the runs ({own_ms:.1} \
+             their own draws and dispatches, {inside_ms:.1} recorded between them); {own_lists_ms:.1} in {n:.0} of \
+             our lists that bind no pipeline; {head_ms:.1} before a list's first bind",
+            n = per(seen.without_runs.0 as f64),
+        );
+    }
     // What a run's milliseconds hold besides its pipeline's own work, and
     // what a list records before it binds anything.
     let inside_of = |o: &OpTime| (o.in_run_n, per(o.in_run_ms));
@@ -762,9 +848,9 @@ pub(super) fn line(frames: f64) {
     }
     if !between.is_empty() {
         tracing::info!(
-            "  between the runs, by what was recorded there (a frame): {between}; {share:.0}% of the card, \
+            "  between the runs, by what was recorded there (a frame): {between}; {share:.0}% of {den_what}, \
              {of_runs:.0}% of the runs",
-            share = share(inside_ms, card),
+            share = of_den(inside_ms),
             of_runs = share(inside_ms, runs_ms),
         );
     }
@@ -800,9 +886,9 @@ pub(super) fn line(frames: f64) {
         }
         buckets.push_str(&format!(
             "{}: {runs:.0} runs, {works:.0} dispatches or draws, {ms:.2} ms ({own:.2} their own), {share:.0}% of \
-             the card",
+             {den_what}",
             BUCKETS[i],
-            share = share(ms, card),
+            share = of_den(ms),
         ));
     }
     if !buckets.is_empty() {
@@ -819,12 +905,12 @@ pub(super) fn line(frames: f64) {
         let ms = per(small.ms);
         tracing::info!(
             "  the runs of 2 draws or dispatches or fewer: {runs:.0} of {total:.0} ({of_all:.0}%), {ms:.2} ms a \
-             frame ({share:.0}% of the card), {own:.2} ms of it their own work",
+             frame ({share:.0}% of {den_what}), {own:.2} ms of it their own work",
             runs = per(small.runs as f64),
             total = per(runs_all as f64),
             of_all = share(small.runs as f64, runs_all as f64),
             own = per(small.own),
-            share = share(ms, card),
+            share = of_den(ms),
         );
     }
     // Which pipelines the runs with nothing counted under them are: a pass
@@ -873,11 +959,11 @@ pub(super) fn line(frames: f64) {
             String::new()
         };
         tracing::info!(
-            "  #{n} {ms:.2} ms a frame: {of_card:.0}% of the card, {of_timed:.0}% of the runs; {works:.0} \
+            "  #{n} {ms:.2} ms a frame: {of_card:.0}% of {den_what}, {of_timed:.0}% of the runs; {works:.0} \\
              {what} in {runs:.0} runs ({each_run:.1} a run), {each:.4} ms each, {piece:.0} a piece; {kind}{states}\
              {what_inside}; {name}",
             n = i + 1,
-            of_card = share(ms, card),
+            of_card = of_den(ms),
             of_timed = share(ms, runs_ms),
             works = works,
             what = if s.compute { "dispatches" } else { "draws" },
@@ -886,6 +972,17 @@ pub(super) fn line(frames: f64) {
             each = if s.works > 0 { s.ms / s.works as f64 } else { 0.0 },
             piece = s.units as f64 / s.works.max(1) as f64,
         );
+    }
+    // Every pipeline's price, not only the ten with the most time: the table
+    // above hides a pipeline that ran once and cost the card a millisecond.
+    let priced: Vec<(f64, f64)> = pipes
+        .iter()
+        .filter(|(_, s)| s.works > 0)
+        .map(|(_, s)| (s.ms / s.works as f64 * 1e3, per(s.ms)))
+        .collect();
+    let price_text = price_line(priced, runs_ms);
+    if !price_text.is_empty() {
+        tracing::info!("{price_text}");
     }
     // Which runs the barriers follow: the pipelines with the most recorded
     // between them.
@@ -909,11 +1006,11 @@ pub(super) fn line(frames: f64) {
         }
         tracing::info!(
             "  the card after one pipeline's run, #{n}: {ms:.2} ms a frame in {runs:.0} runs ({of_card:.0}% of \
-             the card): {kinds}; {name}",
+             {den_what}): {kinds}; {name}",
             n = k + 1,
             ms = inside / frames,
             runs = s.runs as f64 / frames,
-            of_card = share(inside / frames, card),
+            of_card = of_den(inside / frames),
         );
     }
     // Whether the work of one pipeline is in many pieces or in few.
@@ -1075,5 +1172,21 @@ mod tests {
         assert_eq!(fresh(&[10, 20, 30], 40), None);
         assert_eq!(fresh(&[], 0), None);
         assert_eq!(fresh(&[0, 0], 0), None);
+    }
+
+    /// The price line names the quartiles of every pipeline, and puts the part
+    /// of the runs' time each band holds, so a pipeline dear a draw but small
+    /// in total is seen.
+    #[test]
+    fn the_price_line_places_every_pipeline() {
+        let prices = vec![(2.0, 4.0), (8.0, 2.0), (40.0, 1.0), (300.0, 1.0), (2000.0, 1.0)];
+        let text = price_line(prices.clone(), 9.0);
+        assert!(text.contains("5 pipelines in all"), "{text}");
+        assert!(text.contains("p25 8.0, median 40.0, p75 300.0, p90 2000.0"), "{text}");
+        // Two of the five are under 10 µs and hold 6 of the 9 ms of the runs.
+        assert!(text.contains("under 10: 2 pipelines, 67% of the runs"), "{text}");
+        assert!(text.contains("1,000 and over: 1 pipelines, 11% of the runs"), "{text}");
+        // Nothing to place, no line.
+        assert!(price_line(Vec::new(), 9.0).is_empty());
     }
 }
