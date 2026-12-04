@@ -22,7 +22,7 @@ and the fingerprint that says whether two runs were the same scene at all.
 So: both arms in one run, in the same scene, alternating; the phases anchored on the frame
 the world began; and each ON phase read against the OFF phase right before it.
 
-## The five parts
+## The six parts
 
 ### 1. Event anchoring (`VICTORY_AB_GATE`)
 
@@ -129,15 +129,16 @@ scene fingerprint at 187 s: 2832 frames seen, 267 of them the world (1000 draws 
   the first world frame drew 8471; the world's first 30 s: draws median 2505, p90 5825 over 267 frames
 ```
 
-Three numbers are compared with the reference run: the draws of the first world frame, and
-the median and the p90 of the draws over **the world's first 30 seconds**. **More than 5 %
-away in any of them and the run is not comparable** — it saw a different scene and its pairs
-are not to be pooled with the reference's.
+**Two** numbers are compared with the reference run: the draws of the first world frame, and
+the median of the draws over **the world's first 30 seconds**. **More than 5 % away in either
+and the run is not comparable** — it saw a different scene and its pairs are not to be pooled
+with the reference's. The line still prints the p90, and the gate does not use it: the opening
+spike of the world sits on the 90th percentile, so the p90 moved 3,996 to 6,020 between two
+runs of one binary while the median of the same window moved 2,164 to 2,530 (`t89`).
 
 Thirty **seconds**, not a number of frames: the walk is driven by a clock, so a window of 120
 frames covered 12 s of walk in one run and 13.2 s in the next and the two runs' medians came
-out 7.7 % apart, while the same two runs over a window of 30 s agreed to 1.4 % (median) and
-3.0 % (p90). What is comparable between runs is the same span of the walk.
+out 7.7 % apart, while the same two runs over a window of 30 s agreed to 1.4 % (median).
 
 Not a hash of the frame's pixels, and this is the gate's blind spot: **two runs that drew the
 same number of draws can still have shown different pictures** — a switch can change what is
@@ -149,6 +150,63 @@ frame number at a different moment of the walk and the same moment at a differen
 (`t81` measured the same world-relative frames of two arms 0.4 to 45 apart in mean pixel
 value). Until a run can be captured at a scene-relative moment that both runs share, a
 correctness claim needs a screenshot looked at by a person, not this gate.
+
+### 6. The same gates, on the stage's own counters
+
+A frame median answers "was the frame slower", and on this title that is a ±2 ms instrument
+(part 4's intervals were 3.8 to 4.0 ms wide). A stage's own counters answer "was *this* stage
+slower", and they are what a change to that stage has to be judged by. The four gates apply to
+them unchanged: the layer prints its counters as `key=value` lines with a timestamp
+(`victory_gpu::host::copies_work` and `refresh_work`), each sample is put in the phase its
+timestamp falls in, the median of each counter over a phase is taken, and those medians are
+paired OFF → ON exactly like frame times — same draws gate, same saves gate, same bootstrap.
+
+`scripts\measure-pairs.ps1 -Counters <names>` does it; the default list is
+`copies_total_us_frame`, `copies_taken_us_frame`, `copies_the_list_us_frame`,
+`copies_compare_us_frame`, `copies_what_changed_us_frame`, `refresh_front_steps_us_frame`,
+`refresh_front_nothing_us_frame`, `refresh_front_copy_us_frame` — microseconds a frame each.
+Any `key=value` name in those two lines can be asked for.
+
+**What it resolves.** Twelve pairs of one run, over the copies stage: `copies_taken` ±90 µs a
+frame, `copies_the_list` ±145, `copies_what_changed` ±247, `refresh_front_copy` ±334,
+`copies_total` ±400. The copies stage is 5.2 ms a frame in the same run, so **the instrument
+sees about 8 % of the stage and 5 % of the 7.6 ms that is the target** — where the frame
+median sees 2 % of a frame and more than a quarter of the target.
+
+**That it reports a known effect.** `VICTORY2_LANE=1` moves the copy off the submitting
+thread and back as a wait in the list, priced at +2.8 to +3.1 ms a frame in `t67`. Paired
+under the same gates (`VICTORY_AB=4,VICTORY2_LANE`): `copies_taken_us_frame` **−2,992 µs a
+frame (−96 %)**, `copies_the_list_us_frame` **+3,150 µs (+366 %)** — the wait inside the
+list, three pairs of three — and `copies_total` +265 µs. The sign and the size `t67`
+measured, from the counters and not from the frame clock.
+
+## Getting to the world quickly
+
+The anchor is an event, but how long it takes to happen decides what a run costs. This title's
+way in is 42 to 204 s depending on how the run goes, and the difference is measurable: the
+runs that took 188 to 204 s ran their pre-world phase at **6.3 to 9.5 frames a second**, the
+ones that took 42 to 68 s at **20 to 28**. The same number of frames (1,070 to 1,860)
+passed either way; only their price differed.
+
+**The keys are not what decides it.** One binary with
+`VICTORY_KEYS=22:Enter,34:Enter,46:Enter,62:Enter,82:Enter` was slow at 12:18 and fast at
+12:44 with the same schedule, and a run that pressed nothing before 200 s still reached the
+world in 43 s. What the dense schedule buys is that a run is not slow *because* a menu
+appeared while nobody pressed anything: `Enter` every four seconds from 8 s to 48 s covers
+every arrival the title has shown.
+
+```powershell
+# the way in: Enter every 4 s while the title loads its menus, nothing after 48 s
+$env:VICTORY_KEYS = '8:Enter,12:Enter,16:Enter,20:Enter,24:Enter,28:Enter,32:Enter,36:Enter,40:Enter,44:Enter,48:Enter'
+```
+
+Five runs with it reached the world at **43.45, 42.81, 56.71, 46.99 and 42.82 s** — five of
+five inside 70 s, where the sparse schedule gave six of nine. The whole launch is the hundred
+lines of `E:\vt\t88\one.ps1`: the `t72` settings, the three `VICTORY_AB*` variables,
+`VICTORY_LOG`, the game directory, and `taskkill /F /IM victory.exe /T` at the end. No menu key
+beyond `Enter` was found to do anything: `Continue` was never identified by name, and no run
+needed it — the title reaches the same first world frame either way (the anchor's first frame
+drew 8.2 to 8.5 thousand draws in every run, slow and fast alike).
 
 ## The commands
 

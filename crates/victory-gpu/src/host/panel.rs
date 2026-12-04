@@ -176,11 +176,12 @@ const COUNTERS: usize = 11;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
+        use super::cardclock::{CARD_CLOCK_US, worked};
+        use super::{COPY_BACK, PREPARING};
         use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
-            super::worked(),
+            worked(),
             get(&CARD_CLOCK_US[0]),
             get(&CARD_CLOCK_US[1]),
             get(&CARD_CLOCK_US[2]),

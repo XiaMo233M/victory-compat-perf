@@ -39,6 +39,11 @@ struct Sums {
     count: u64,
     busy: u64,
     between: u64,
+    /// The same as `busy` with each submission's own ticks summed: a
+    /// submission already in the air when it was sent is counted twice there,
+    /// where `busy` counts the card's time once. The two are the totals a
+    /// list's own timestamps are added up against.
+    whole: u64,
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
@@ -52,6 +57,7 @@ impl Sums {
         if start == 0 || end < start {
             return;
         }
+        let whole = end - start;
         let start = start.max(self.last);
         let took = end.saturating_sub(start);
         if self.last != 0 {
@@ -59,6 +65,7 @@ impl Sums {
         }
         self.count += 1;
         self.busy += took;
+        self.whole += whole;
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
     }
@@ -202,9 +209,11 @@ pub(super) fn line(frames: f64) {
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms ({:.1} ms summed a submission at a \
+         time: the difference was in the air when it was sent), idle between them {:.1} ms, the longest {:.1} ms",
         s.count as f64 / frames,
         ms(s.busy),
+        ms(s.whole),
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms
     );
@@ -221,6 +230,9 @@ mod tests {
         s.add(140, 200); // began before the last one ended
         s.add(260, 270);
         assert_eq!((s.count, s.busy, s.between, s.longest, s.last), (3, 110, 60, 50, 270));
+        // The same summed a submission at a time: the one in the air counts
+        // its part before the last one's end twice.
+        assert_eq!(s.whole, 120);
         // Never written, or nonsense: nothing.
         s.add(0, 0);
         s.add(300, 290);
@@ -228,5 +240,6 @@ mod tests {
         // Whole inside the last one.
         s.add(265, 268);
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
+        assert_eq!(s.whole, 123);
     }
 }

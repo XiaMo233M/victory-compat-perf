@@ -243,9 +243,13 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let cpu_from = split::on().then(split::cpu_now);
+            let (calls, closed) = translate(back, &chunk, split::on(), || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            if let Some(from) = cpu_from {
+                split::cpu_took(from);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -357,6 +361,191 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    split::line(frames);
+}
+
+/// Where the microseconds of the translating threads go, by kind of call
+/// (`VICTORY_THIN_SPLIT=1`; measuring only, and off unless asked for).
+///
+/// It answers the first question about the per-call price the frame line
+/// quotes: which kinds of call the calls are, and how much of the sum each
+/// kind is. A pair of reads of the time-stamp counter around one call costs
+/// some 10 cycles, so the numbers are the call's own time plus a few
+/// nanoseconds.
+pub(super) mod split {
+    use super::*;
+
+    /// One entry per kind of call: the plain ones in their order, then the
+    /// others by their `after` number.
+    const N: usize = Plain::END as usize + 17;
+
+    /// Calls and ticks (of [`ticks`]) it took, by kind of call.
+    static CALLS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static TICKS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    /// The processor time of the translating threads over the same window,
+    /// in microseconds: how much of the wall time above is work and how much
+    /// is the threads standing off the cores (a frame's threads outnumber
+    /// what the box runs at once).
+    static CPU_US: AtomicU64 = AtomicU64::new(0);
+
+    /// This thread's processor time so far, in microseconds (0: not read).
+    pub(super) fn cpu_now() -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: this thread and four valid out pointers.
+        if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return 0;
+        }
+        let us = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10;
+        us(user).saturating_add(us(kernel))
+    }
+
+    /// The processor time this thread used since `from`.
+    pub(super) fn cpu_took(from: u64) {
+        let now = cpu_now();
+        if now > from {
+            CPU_US.fetch_add(now - from, Relaxed);
+        }
+    }
+
+    /// Whether the split is asked for.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"))
+    }
+
+    /// The counter [`began`] reads.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn ticks() -> u64 {
+        // SAFETY: the time-stamp counter is readable and touches no memory.
+        unsafe { std::arch::x86_64::_rdtsc() }
+    }
+    /// (Elsewhere: nanoseconds, and [`per_us`] says so.)
+    #[cfg(not(target_arch = "x86_64"))]
+    #[inline]
+    fn ticks() -> u64 {
+        static FROM: OnceLock<std::time::Instant> = OnceLock::new();
+        FROM.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+
+    /// How many ticks a microsecond is (measured once, 2 ms of spinning).
+    fn per_us() -> f64 {
+        static R: OnceLock<f64> = OnceLock::new();
+        #[cfg(not(target_arch = "x86_64"))]
+        let r = 1_000.0;
+        #[cfg(target_arch = "x86_64")]
+        let r = *R.get_or_init(|| {
+            let began = std::time::Instant::now();
+            let from = ticks();
+            while began.elapsed().as_micros() < 2_000 {
+                std::hint::spin_loop();
+            }
+            ticks().wrapping_sub(from) as f64 / began.elapsed().as_micros().max(1) as f64
+        });
+        let _ = &R;
+        r
+    }
+
+    /// A call of a kind begins.
+    #[inline]
+    pub(super) fn began(on: bool) -> u64 {
+        if on { ticks() } else { 0 }
+    }
+
+    /// The call of kind `op` that began at `at` is done.
+    #[inline]
+    pub(super) fn done(on: bool, op: u64, at: u64) {
+        if !on {
+            return;
+        }
+        let at_kind = op as usize;
+        if at_kind >= N {
+            return;
+        }
+        let took = ticks().wrapping_sub(at);
+        CALLS[at_kind].fetch_add(1, Relaxed);
+        TICKS[at_kind].fetch_add(took, Relaxed);
+    }
+
+    /// What a kind of call is called.
+    fn name(op: u64) -> &'static str {
+        if let Some(name) = plain_name(op) {
+            return name;
+        }
+        match op {
+            RESET => "reset",
+            CLOSE => "close",
+            UPLOAD => "upload",
+            BARRIER => "barrier",
+            BARRIER_GROUPS => "barrier groups",
+            VIEWPORTS => "viewports",
+            SCISSORS => "scissors",
+            BLEND_FACTOR => "blend factor",
+            HEAPS => "heaps",
+            COMPUTE_CONSTANTS => "compute constants",
+            GRAPHICS_CONSTANTS => "graphics constants",
+            INDEX_BUFFER => "index buffer",
+            VERTEX_BUFFERS => "vertex buffers",
+            TARGETS => "targets",
+            CLEAR_RTV => "clear rtv",
+            CLEAR_DSV => "clear dsv",
+            COPY_TEXTURE => "copy texture",
+            _ => "unknown",
+        }
+    }
+
+    /// The split, for the frame line: per frame, the kinds of call by the
+    /// microseconds of them, the dearest first.
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let per_us = per_us();
+        let mut kinds: Vec<(f64, f64, &'static str)> = (0..N)
+            .map(|kind| {
+                let calls = CALLS[kind].swap(0, Relaxed) as f64;
+                let us = TICKS[kind].swap(0, Relaxed) as f64 / per_us;
+                (us, calls, name(kind as u64))
+            })
+            .filter(|(_, calls, _)| *calls > 0.0)
+            .collect();
+        kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut total_us, mut total_calls, mut shown, mut text) = (0.0, 0.0, 0, String::new());
+        for &(us, calls, name) in &kinds {
+            total_us += us;
+            total_calls += calls;
+            if shown == 12 {
+                continue;
+            }
+            shown += 1;
+            if !text.is_empty() {
+                text.push_str("; ");
+            }
+            text.push_str(&format!(
+                "{name} {:.0}x {:.1} ({:.2} each)",
+                calls / frames,
+                us / frames / 1000.0,
+                us / calls.max(1.0)
+            ));
+        }
+        if kinds.len() > shown {
+            text.push_str(&format!("; {} more kinds", kinds.len() - shown));
+        }
+        tracing::info!(
+            "list call split per frame (VICTORY_THIN_SPLIT), milliseconds of the translating threads: \
+             all {:.0}x {:.1} ({:.2} us each), of which {:.1} on the cores; {text}",
+            total_calls / frames,
+            total_us / frames / 1000.0,
+            total_us / total_calls.max(1.0),
+            CPU_US.swap(0, Relaxed) as f64 / frames / 1000.0
+        );
+    }
 }
 
 #[inline]
@@ -403,17 +592,27 @@ macro_rules! plain {
         })*
         /// Whether `op` was one of them; done on `list`.
         #[inline]
-        fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
+        fn run_plain(op: u64, list: This, w: &[u64], on: bool) -> bool {
             match op {
                 $(n if n == Plain::$op as u64 => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
                     let _ = words;
+                    let at = split::began(on);
                     $was(list $(, $a)*);
+                    split::done(on, n, at);
                 })*
                 _ => return false,
             }
             true
+        }
+        /// What a written-down kind of call is called.
+        #[inline]
+        fn plain_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
         }
     };
 }
@@ -680,7 +879,7 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], on: bool, left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
@@ -702,10 +901,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        if run_plain(op, list, w, on) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
+        let began = split::began(on);
         match op {
             RESET => {
                 // (Only whether there is an allocator is looked at.)
@@ -781,6 +981,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+        split::done(on, op, began);
     }
     (calls, closed)
 }

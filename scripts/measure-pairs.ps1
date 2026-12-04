@@ -37,12 +37,25 @@ param(
     # Reference fingerprint: a file this script wrote with -Json. Without one,
     # the first log given is the reference for the others.
     [string]$Ref = '',
+    # The stage counters the same gates are put on. Each is read from the
+    # key=value lines the layer prints (`copies_work`, `refresh_work`), given
+    # to the phase its timestamp falls in, and paired OFF -> ON like a phase
+    # median. Microseconds a frame unless the name says otherwise.
+    [string[]]$Counters = @(
+        'copies_total_us_frame', 'copies_taken_us_frame', 'copies_the_list_us_frame',
+        'copies_compare_us_frame', 'copies_what_changed_us_frame', 'copies_pairs_us_frame',
+        'refresh_front_steps_us_frame', 'refresh_front_nothing_us_frame', 'refresh_front_copy_us_frame'
+    ),
     [string]$Json = '',
     [switch]$SelfTest
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+
+# The counters asked for, as a set the line parser tests against.
+$script:CounterSet = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($c in $Counters) { $script:CounterSet.Add($c) | Out-Null }
 
 # ---------------------------------------------------------------- statistics
 
@@ -110,12 +123,32 @@ function Read-Run([string]$Path) {
     $prints = New-Object System.Collections.Generic.List[object]
     $anchors = New-Object System.Collections.Generic.List[object]
     $waits = New-Object System.Collections.Generic.List[object]
+    $samples = New-Object System.Collections.Generic.List[object]
     foreach ($line in [System.IO.File]::ReadLines($Path)) {
         # The line's own clock, for the saves gate (the log stamps are UTC).
         $at = [datetime]::MinValue
         if ($line.Length -gt 24 -and $line[10] -eq 'T') {
             $at = [datetime]::Parse($line.Substring(0, 24), [System.Globalization.CultureInfo]::InvariantCulture,
                 [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal)
+        }
+        # The stage counters: key=value lines from `copies_work` and
+        # `refresh_work`, kept only for the counters asked for.
+        if ($script:CounterSet.Count -gt 0 -and $line.Contains('=') -and
+            ($line.Contains('victory_gpu::host::copies_work') -or $line.Contains('victory_gpu::host::refresh_work') -or
+             $line.Contains('victory_gpu::host::front_work') -or $line.Contains('victory_gpu::host::add_work'))) {
+            $values = @{}
+            foreach ($pair in [regex]::Matches($line, '([a-z][a-z0-9_]*)=(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)')) {
+                $name = $pair.Groups[1].Value
+                if (-not $script:CounterSet.Contains($name)) { continue }
+                $value = 0.0
+                if ([double]::TryParse($pair.Groups[2].Value, [System.Globalization.NumberStyles]::Float,
+                        [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) {
+                    $values[$name] = $value
+                }
+            }
+            if ($values.Count -gt 0 -and $at -ne [datetime]::MinValue) {
+                $samples.Add([pscustomobject]@{ At = $at; Values = $values }) | Out-Null
+            }
         }
         if ($line -match $PhaseRe) {
             $frames = [int]$Matches[4]
@@ -176,6 +209,7 @@ function Read-Run([string]$Path) {
         Path = $Path; Name = [System.IO.Path]::GetFileNameWithoutExtension($Path)
         Phases = $phases; Prints = $prints; Anchors = $anchors; Waits = $waits
         Saves = @(Read-Saves ($Path -replace '\.(err|error\.log|log)$', '.saves'))
+        Samples = $samples
     }
 }
 
@@ -265,7 +299,74 @@ function Show-Pairs($Run, [int]$Draws, [int]$MinFrames, [double]$DrawsGate) {
         Kept = $p.Kept.Count; Void = $p.Void.Count
         Median = $median; Lo = $lo; Hi = $hi; Slower = $slower; Faster = $faster; Same = $same
         Separates = $separates; VoidWhy = @($p.Void | ForEach-Object { "$($_.Phases): $($_.Why -join '; ')" })
+        KeptPairs = $p.Kept
     }
+}
+
+# The stage counters through the same gates: the median of each counter over
+# the samples whose timestamp falls inside a phase, and then the same kept
+# pairs. A counter is only as good as its sampling: this title prints the
+# copies blocks once per 120 submissions, which is several samples a phase.
+function Get-PhaseCounters($Run, [string[]]$Names) {
+    $out = @{}
+    foreach ($ph in $Run.Phases) {
+        if ($ph.At -eq [datetime]::MinValue -or [double]::IsNaN($ph.To)) { continue }
+        $from = $ph.At.AddSeconds(-($ph.To - $ph.From))
+        $vals = @{}
+        foreach ($s in $Run.Samples) {
+            if ($s.At -lt $from -or $s.At -ge $ph.At) { continue }
+            foreach ($n in $Names) {
+                if (-not $s.Values.ContainsKey($n)) { continue }
+                if (-not $vals.ContainsKey($n)) { $vals[$n] = New-Object System.Collections.Generic.List[double] }
+                $vals[$n].Add($s.Values[$n]) | Out-Null
+            }
+        }
+        $med = @{}
+        foreach ($n in $Names) {
+            if ($vals.ContainsKey($n)) { $med[$n] = Get-Median ([double[]]$vals[$n].ToArray()) }
+        }
+        $out[$ph.Number] = $med
+    }
+    $out
+}
+
+function Show-Counters($Run, $Kept, [string[]]$Names) {
+    if ($null -eq $Kept -or $Kept.Count -eq 0 -or $Run.Samples.Count -eq 0) { return $null }
+    $med = Get-PhaseCounters $Run $Names
+    Write-Host '  stage counters, same kept pairs (microseconds a frame unless the name says otherwise):'
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($n in $Names) {
+        $deltas = New-Object System.Collections.Generic.List[double]
+        $offs = New-Object System.Collections.Generic.List[double]
+        foreach ($k in $Kept) {
+            $o = $med[$k.Off.Number]
+            $on = $med[$k.On.Number]
+            if ($null -eq $o -or $null -eq $on) { continue }
+            if (-not $o.ContainsKey($n) -or -not $on.ContainsKey($n)) { continue }
+            $deltas.Add($on[$n] - $o[$n]) | Out-Null
+            $offs.Add($o[$n]) | Out-Null
+        }
+        if ($deltas.Count -lt 2) {
+            Write-Host (Fmt '    {0,-32} no samples in the kept pairs' @($n))
+            continue
+        }
+        $d = [double[]]$deltas.ToArray()
+        $m = Get-Median $d
+        $ci = Get-MedianInterval $d
+        $cat = [double](Get-Median ([double[]]$offs.ToArray()))
+        $higher = @($d | Where-Object { $_ -gt 0 }).Count
+        $lower = @($d | Where-Object { $_ -lt 0 }).Count
+        $pct = 0.0
+        if ($cat -ne 0) { $pct = $m / $cat * 100.0 }
+        Write-Host (Fmt '    {0,-32} {1,3} pairs  ON - OFF {2} ({3} %)  95 % [{4}, {5}]  higher in {6}/{7}  OFF {8}' @(
+            $n, $deltas.Count, (Signed $m 2), (Signed $pct 1), (Signed $ci[0] 2), (Signed $ci[1] 2),
+            $higher, $deltas.Count, (Signed $cat 2)))
+        $rows.Add([pscustomobject]@{
+            Name = $n; Pairs = $deltas.Count; Median = $m; Lo = $ci[0]; Hi = $ci[1]
+            Higher = $higher; Lower = $lower; OffMedian = $cat; Percent = $pct
+        }) | Out-Null
+    }
+    $rows
 }
 
 # --------------------------------------------------------------- fingerprint
@@ -274,7 +375,7 @@ function Compare-Print($Run, $Against) {
     $mine = $Run.Prints[$Run.Prints.Count - 1]
     $out = New-Object System.Collections.Generic.List[object]
     $worst = 0.0
-    foreach ($field in @('First', 'Median', 'P90')) {
+    foreach ($field in @('First', 'Median')) {
         $a = [double]$mine.$field
         $b = [double]$Against.$field
         $d = 0.0
@@ -346,7 +447,9 @@ function Show-Run([string]$Path, $Against) {
     }
     $print = Show-Print $run $Against
     $pairs = Show-Pairs $run $Draws $MinFrames $DrawsGate
-    [pscustomobject]@{ Run = $run; Pairs = $pairs; Print = $print }
+    $stage = $null
+    if ($null -ne $pairs) { $stage = Show-Counters $run $pairs.KeptPairs $script:Counters }
+    [pscustomobject]@{ Run = $run; Pairs = $pairs; Print = $print; Counters = $stage }
 }
 
 # ------------------------------------------------------------------- selftest
@@ -546,6 +649,7 @@ if ($Json) {
                 Fingerprint = if ($_.Run.Prints.Count -gt 0) { $_.Run.Prints[$_.Run.Prints.Count - 1] } else { $null }
                 Phases = @($_.Run.Phases)
                 Pairs = if ($null -ne $_.Pairs) { $_.Pairs } else { $null }
+                Counters = if ($null -ne $_.Counters) { @($_.Counters) } else { $null }
             }
         })
     }
