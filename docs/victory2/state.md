@@ -1112,4 +1112,97 @@ Still to verify: the four runs are different scenes, so the committed peaks are 
 the switch effects rest on the window counters; a pair with the same scene needs the A/B
 protocol of `measure-protocol.md`, which this task was not given.
 
+## Making memory resident in one call: measured, then it takes the run down (t29)
 
+t23's side question: what the residency calls cost a frame, and whether one array call for a
+submission instead of one a resource is worth it.
+
+**Measured, switch off (240 s, 168 world seconds, the memory line).** The world runs at
+96 ms a frame (10.4 fps) here.
+
+| | median | mean | per frame |
+|---|---|---|---|
+| `MakeResident` calls | 4.8 a frame | 6.9 | — |
+| the calls | 26.7 ms a second | 36.7 | 2.6–3.6 ms |
+| waits for the mapping (47 a second) | 12.4 ms a second | 15.4 | 1.2–1.5 ms |
+| both | **39.4 ms a second** | 52.1 | **3.5–5 ms** |
+
+One call is 0.5–1.5 ms (the longest 1.3–5.3 ms), and the wait for a resource's mapping is
+another 0.26 ms; 4–5 a frame is what a submission brings.
+
+**The attempt** (`VICTORY_RESIDENT_BATCH=1`): `resident()` puts the object on a pending list
+instead of calling `MakeResident`; `Host::send_lists` makes the whole array resident with one
+call and waits once for the mapping, then sends.
+
+**It does not work yet, and the reason is the shape of the send path**: the run is taken down
+in its first tenth of a second, twice, at the same place —
+
+```
+ERROR victory_gpu::host: host GPU device removed after 1 submissions sent ahead of 2 lists;
+  page fault at 0x12802000; inside ["texture 3840x2160 f28 flags 0x5 (type 34)"]
+```
+
+— while the same binary with the switch off runs its 240 s and 222 frame lines. Lists are not
+sent only from `host.rs`: `queue.rs` (the title's own `ExecuteCommandLists`), `descriptor.rs`,
+`indirect.rs` and `inplace.rs` send on the same queue, and a texture made not resident is
+named by one of those before any flush. Every send has to go through one place (or the flush
+has to be taken into those four files) before this switch can be measured at all.
+
+**Whether it is on the frame's critical path**: the submitting thread's `preparing per frame`
+line, in the world, is write watch 4.1 ms + the title's bytes under flights' writes 4.3 + the
+lists' steps 26.2 + snapshots 4.5 + copies in the card's memory 5.0 + sending the lists 2.5
++ waiting for flights 43.7 ms a frame — **there is no bucket for making resources resident**,
+so the 3.5–5 ms is not in that account: it is spent on the threads that make the textures and
+buffers (the refresh and recording threads). Those still bound the frame — a list cannot be
+sent before it is recorded — so the cost is frame-critical, just not where `preparing` looks.
+
+Still to verify: the saving itself (needs the send path closed first), and how much of the
+0.5–1.5 ms a call is the system's mapping work that an array call cannot share.
+
+## The residency batch in the team's settings: it runs, and buys less (t31)
+
+t29 left the switch off because the run died in its first seconds with `VICTORY_SHOW_AFTER=1`.
+Three paths were handing the card a name for memory that was still only pending:
+
+- the 256 B upload buffer `descriptor::host::neutral()` copies from on a queue of its own — the
+  CPU-visible buffers (`Host::upload_buffer`, `shared_buffer`, `mapped_card_buffer`) are made
+  resident **here and now**, never batched (`resident_now`);
+- the slot flips of `VICTORY_SHOW_AFTER` — a `flush_resident` now goes in before every
+  descriptor the view heap writes (`descriptor::host::make_twinned`, the one place all of
+  `make`, and so `mirror` and `texture_slots_flip`, go through);
+- **heaps** — no longer batched at all: a placed texture is named while its block is handed
+  out, and the page faults (3 runs of 5 before this) were inside a heap (DRED allocation type
+  25) holding `texture 128x1 f65 (in a block)`.
+
+**Measured, the team's standard set, 240 s a side, same binary `a03b7924…`, 4,828 and 4,822
+draws a frame, no device lost either side, world 172 and 171 s.**
+
+| world, medians | off | on |
+|---|---|---|
+| `MakeResident`, immediate | 80 a second, 7.85 a frame | 60 a second, 6.20 a frame |
+| `MakeResident`, batched | — | 10 a second, 0.90 objects a frame (all buffers) |
+| the calls | 36.7 ms a second (3,597 µs a frame) | 27.6 + 8.3 ms a second (2,847 + 744 µs a frame) |
+| waits for the mapping | 49 a second, 11.6 ms (1,141 µs a frame) | 10 a second, 2.6 ms (231 µs a frame) |
+| **both** | **4,738 µs a frame** | **3,460–3,920 µs a frame (−17 % to −27 %)** |
+| frame | 93.4 ms, 10.7 fps, 44.5 preparing | 101.8 ms, 9.8 fps, 53.7 preparing |
+
+The range on the "on" side is the frame count the per-second line leaves uncertain (its
+per-frame figures are rounded to three digits). The **−48 % of t29 does not hold in the
+standard settings**: what is left to batch there is 0.9 objects a frame, because the steady
+state makes no textures, and the calls that remain immediate are the CPU-visible buffers,
+which a queue of its own copies from before any flush could cover.
+
+**The frame-time claim, strictly A/B** (`VICTORY_AB=4,VICTORY_RESIDENT_BATCH`,
+`VICTORY_AB_GATE=4`, `VICTORY_AB_PAIRS=2`, run 82 s, anchor at 42.65 s, 10 phases): two pairs
+kept of five, ON − OFF **median −8.15 ms**, 95 % interval **[−14.40, 0.00]** — the interval
+holds 0, so the frame time is **not separable from no change** at this run's length. The
+−11 % t29 saw was not confirmed.
+
+**The cost of moving the calls to the submitting thread**: the pair runs show `preparing`
+44.5 → 53.7 ms, but they are two different scenes; the A/B run, which holds the scene still,
+shows no frame-time loss. The preparer's own account has no residency bucket, so this needs
+the same A/B treatment before it is called a cost.
+
+Still to verify: the −17…−27 % with the frame count read from the frame line instead of the
+per-second line; whether batching the CPU-visible buffers (they need the flush taken to
+`texture/ahead.rs`'s queue and the pool's staging) is worth the risk it carries.

@@ -353,6 +353,10 @@ struct Seen {
     unnamed: HashMap<String, (u64, f64)>,
     /// The single-work runs' two halves (`VICTORY_PIPE_FIRST`).
     split: Split,
+    /// The same two halves a pipeline at a time: its runs, the microseconds
+    /// from its bind to its first work (what our recording puts there) and from
+    /// there to the next bind (the work itself). `t28`.
+    split_by_pipe: HashMap<String, (u64, f64, f64)>,
     /// The repeated pipeline's runs: to its first work and after it.
     repeat: Vec<(f64, f64)>,
     /// Lists that bound a pipeline: how many, their milliseconds, and the
@@ -371,6 +375,7 @@ impl Default for Seen {
             ops: [OpTime::default(); OPS],
             unnamed: HashMap::new(),
             split: Split::default(),
+            split_by_pipe: HashMap::new(),
             repeat: Vec::new(),
             with_runs: (0, 0.0, 0.0),
             without_runs: (0, 0.0),
@@ -429,6 +434,10 @@ impl Seen {
                 let before = time.first_ms;
                 let after = (time.own_ms - before).max(0.0);
                 self.split.add(before * 1e3, after * 1e3);
+                let one = self.split_by_pipe.entry(run.name.clone()).or_insert((0, 0.0, 0.0));
+                one.0 += 1;
+                one.1 += before;
+                one.2 += after;
             }
             if run.works == 0 {
                 let named = self.unnamed.entry(run.name.clone()).or_insert((0, 0.0));
@@ -699,7 +708,16 @@ fn tally(ticks: &[u64], frequency: f64, recorded: &Recorded) -> Tally {
             None => recorded.close,
         };
         let window_ms = ms(run.slot, end).unwrap_or(0.0);
-        let first_ms = ms(run.slot, run.first).unwrap_or(-1.0);
+        // The stamp after a run's first work is only believed when it falls
+        // inside the run's own window: the slots are one ring shared by every
+        // list of a submission, and a stamp read a cycle late belongs to
+        // another run (t28: whole classes of pipelines came out with "before
+        // the work" longer than the run, and 0 after it). Runs that fail the
+        // check are counted as untimed — fewer samples, none wrong.
+        let first_ms = match ms(run.slot, run.first) {
+            Some(before) if run.first != UNTIMED && run.first > run.slot && before <= window_ms => before,
+            _ => -1.0,
+        };
         t.runs.push(RunTime { window_ms, first_ms, own_ms: window_ms, inside: [0.0; OPS] });
         if let Some(want) = repeat_want()
             && run.name.contains(want)
@@ -1133,6 +1151,24 @@ pub(super) fn line(frames: f64) {
             ratio = if first > 0.0 { second / first } else { 0.0 }
         );
     }
+    // The same split a pipeline at a time (t28): which pipelines spend their
+    // tens of microseconds before the work (our commands) and which after it
+    // (the work itself).
+    if first_on() && !seen.split_by_pipe.is_empty() {
+        let mut theirs: Vec<(&String, &(u64, f64, f64))> = seen.split_by_pipe.iter().collect();
+        theirs.sort_by(|a, b| (b.1.1 + b.1.2).total_cmp(&(a.1.1 + a.1.2)));
+        for (name, (runs, before, after)) in theirs.into_iter().take(12) {
+            tracing::info!(
+                "    by pipeline: {runs:.0} runs a frame, before the work {b:.0} us a run ({bms:.2} ms a frame, {bshare:.0}% of the run), the work and after it {a:.0} us a run ({ams:.2} ms a frame); {name}",
+                runs = *runs as f64 / frames,
+                b = before / *runs as f64 * 1e3,
+                bms = before * 1e3 / frames,
+                bshare = 100.0 * before / (before + after).max(1e-9),
+                a = after / *runs as f64 * 1e3,
+                ams = after * 1e3 / frames,
+            );
+        }
+    }
     // Which runs the barriers follow: the pipelines with the most recorded
     // between them.
     let mut after: Vec<(f64, &str, &Sum)> = pipes
@@ -1204,6 +1240,36 @@ mod tests {
     }
 
     /// The buckets, at both sides of every edge.
+
+    /// A work stamp that falls outside its run's window belongs to another
+    /// run: the slots are one ring shared by every list of a submission, so a
+    /// stamp read a cycle late lands in the wrong window. It is dropped, not
+    /// attributed (t28):
+    #[test]
+    fn a_first_stamp_outside_its_run_is_not_believed() {
+        // Two runs of one list; b's work stamp says 1,200, past the close at
+        // 1,000, so it cannot be b's.
+        let ticks = [100u64, 160, 400, 1_200, 1_000];
+        let mut a = run(0, 1);
+        a.first = 1;
+        let mut b = run(2, 1);
+        b.first = 3;
+        let recorded = Recorded {
+            open: UNTIMED,
+            runs: vec![a, b],
+            spans: Vec::new(),
+            next: 5,
+            close: 4,
+            past: 0,
+            last: 0,
+        };
+        let t = tally(&ticks, 1.0, &recorded);
+        // a: 100 → 400, its work at 160: 60 before the work, 240 after it.
+        assert_eq!((t.runs[0].first_ms, t.runs[0].window_ms), (60.0, 300.0));
+        // b: 400 → 1,000, and its stamp is past the close: not believed.
+        assert_eq!((t.runs[1].first_ms, t.runs[1].window_ms), (-1.0, 600.0));
+    }
+
     #[test]
     fn a_runs_work_falls_into_a_bucket() {
         assert_eq!(bucket_of(0), 0);

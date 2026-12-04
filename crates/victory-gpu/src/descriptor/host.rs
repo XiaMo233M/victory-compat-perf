@@ -4389,6 +4389,12 @@ fn make_twinned(
     crate::descriptor::traffic::view(twin.is_some());
     let host = host()?;
     let device = &host.device;
+    // Before the descriptor goes into the heap: the card reads the heap as it
+    // is, over a submission already running, so every resource this descriptor
+    // names must be resident by now — the deferred flips of
+    // `VICTORY_SHOW_AFTER` (and `mirror`'s own writes) are the last path that
+    // hands it a name outside a submission's send (`VICTORY_RESIDENT_BATCH`).
+    crate::host::flush_resident(device);
     match view {
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;

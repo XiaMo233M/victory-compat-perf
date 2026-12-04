@@ -88,6 +88,41 @@ pub(super) fn mapped_waited(us: u64) {
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
 }
 
+/// With `VICTORY_RESIDENT_BATCH` (t29): the objects asked to be made resident
+/// since the last flush (by kind: buffers, textures, heaps), the flushes
+/// themselves, and the threads that asked and that flushed. Counts of what
+/// already happened; nothing is changed here.
+static BATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static KIND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ASKED_ON: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+static ASKED_THREADS: AtomicU64 = AtomicU64::new(0);
+static FLUSHED_ON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A resource was made not resident and will go with the next submission's
+/// flush, on the calling thread (which may not be the one that flushes).
+pub(super) fn resident_pending(kind: usize) {
+    BATCH[0].fetch_add(1, Ordering::Relaxed);
+    KIND[kind.min(2)].fetch_add(1, Ordering::Relaxed);
+    let id = super::thread_id();
+    let n = ASKED_THREADS.load(Ordering::Relaxed) as usize;
+    if ASKED_ON.iter().take(n).any(|slot| slot.load(Ordering::Relaxed) == id) {
+        return;
+    }
+    if n < ASKED_ON.len() {
+        ASKED_ON[n].store(id, Ordering::Relaxed);
+        ASKED_THREADS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One batched `MakeResident` made `objects` objects resident in `us`
+/// microseconds, on the flushing thread.
+pub(super) fn resident_batch(objects: usize, us: u64) {
+    BATCH[1].fetch_add(1, Ordering::Relaxed);
+    BATCH[2].fetch_add(objects as u64, Ordering::Relaxed);
+    BATCH[3].fetch_add(us, Ordering::Relaxed);
+    FLUSHED_ON.store(super::thread_id(), Ordering::Relaxed);
+}
+
 /// Seconds of a run and what the card's own memory did in them: how many
 /// seconds its use was over its budget, the most bytes it was over, and the
 /// range the budget itself moved in (the system lowers it when the PC's memory
@@ -335,6 +370,39 @@ pub(super) fn line(frames: f64) {
         let budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         (budget.least_budget, budget.most_budget, budget.most_used, budget.seconds)
     };
+    // With `VICTORY_RESIDENT_BATCH`: one call for all a submission brought,
+    // and the threads that asked and that flushed.
+    let (batches, batched_objects, batch_us) = if crate::host::resident_batch() {
+        (BATCH[1].swap(0, Ordering::Relaxed), BATCH[2].swap(0, Ordering::Relaxed), BATCH[3].swap(0, Ordering::Relaxed))
+    } else {
+        (0, 0, 0)
+    };
+    let kinds = if crate::host::resident_batch() {
+        (KIND[0].swap(0, Ordering::Relaxed), KIND[1].swap(0, Ordering::Relaxed), KIND[2].swap(0, Ordering::Relaxed))
+    } else {
+        (0, 0, 0)
+    };
+    let batched = if crate::host::resident_batch() {
+        let asked: Vec<String> = ASKED_ON
+            .iter()
+            .take(ASKED_THREADS.load(Ordering::Relaxed) as usize)
+            .map(|slot| slot.load(Ordering::Relaxed).to_string())
+            .collect();
+        format!(
+            "; batched (VICTORY_RESIDENT_BATCH=1): {batches} MakeResident calls for {batched_objects} objects \
+             ({objects_frame:.1} a frame; {} buffers, {} textures, {} heaps), {batch_us} µs ({batch_frame:.0} µs a frame), \
+             asked on thread(s) {}, flushed on thread {}",
+            kinds.0,
+            kinds.1,
+            kinds.2,
+            asked.join(","),
+            FLUSHED_ON.load(Ordering::Relaxed),
+            objects_frame = batched_objects as f64 / frames,
+            batch_frame = batch_us as f64 / frames,
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
         "VRAM at {seconds} s (VICTORY_VRAM=1): the card's own memory: budget {local_budget:.0} MB, in use \
          {local_used:.0} MB ({pct}% of it), {local_free:.0} MB could still be reserved, {local_res:.0} MB \
@@ -346,7 +414,7 @@ pub(super) fn line(frames: f64) {
          since the last line: {calls} MakeResident ({calls_frame:.1} a frame), {resident_mb:.0} MB in all, \
          {us} µs (the longest {longest} µs), {unnamed} of them whose size we did not ask; {not_resident} \
          resources made not resident; {maps} waits for new memory to be mapped, {map_us} µs; evictions by \
-         us: 0 (the layer never calls Evict)",
+         us: 0 (the layer never calls Evict){batched}",
         pct = share(local[1], local[0]),
         local_budget = mb(local[0]),
         local_used = mb(local[1]),

@@ -206,54 +206,8 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     }
 }
 
-/// Whether new memory is made resident, and waited for, before anything can
-/// name it (on by default; `VICTORY_WAIT_RESIDENT=0`: as before). A heap or
-/// resource of the default kind is resident once it is made, but its
-/// mapping into the card's address space is work of the system's that runs
-/// later: only lists sent after it wait for it. Lists sent before run on,
-/// and read our descriptor heaps as they are: a slot that shows a texture
-/// in a new block is a page fault for them until the block is mapped. The
-/// device losses of the night of 2026-11-25 were that (run n08: the fault
-/// lay in a texture made in the same tenth of a second, in a new block).
-    /// Times, microseconds and the longest of [`mapped`].
-    static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-/// New memory (made with [`not_resident`]) is resident when this returns.
-pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if !wait_resident() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let object: ID3D12Pageable = object.cast()?;
-    // Kept for the card's memory line (`VICTORY_VRAM`): the object this call
-    // is for, which the call itself takes (a reference is one AddRef).
-    #[cfg(feature = "diagnostics")]
-    let noted = object.clone();
-    // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
-    let us = started.elapsed().as_micros() as u64;
-    // What this call cost and how many bytes it made resident, for the
-    // card's memory line (`VICTORY_VRAM`).
-    #[cfg(feature = "diagnostics")]
-    vram::resident_returned(device, &noted, us);
-    RESIDENT[0].fetch_add(1, Ordering::Relaxed);
-    RESIDENT[1].fetch_add(us, Ordering::Relaxed);
-    RESIDENT[2].fetch_max(us, Ordering::Relaxed);
-    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = RESIDENT[0].load(Ordering::Relaxed);
-    if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
-        SAID.store(n / 1000, Ordering::Relaxed);
-        tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
-            RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
-        );
-    }
-    made
-}
-
-/// Times, microseconds and the longest of [`resident`].
-static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Times, microseconds and the longest of [`mapped`].
+static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -2226,6 +2180,55 @@ impl Drop for Deferred {
 /// its submissions, without waiting for the first, may be seen by the
 /// first's shaders (as on the console, where the card reads title memory
 /// when it runs, not when the list is submitted).
+/// `VICTORY_LIST_TAX=<k>` (diagnostics only, default 0; it measures, it does
+/// not optimise): k empty command lists are sent with every submission, after
+/// its own. The card runs exactly the same commands and pays k more list
+/// boundaries, so the price of one list is the slope between two runs of
+/// different k.
+#[cfg(feature = "diagnostics")]
+fn list_tax() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LIST_TAX").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(256)
+    })
+}
+
+/// The tax's empty lists ([`list_tax`]): made once, closed at once, then sent
+/// again and again (a closed list may be executed as often as asked).
+#[cfg(feature = "diagnostics")]
+fn tax_lists(device: &ID3D12Device, k: usize) -> Vec<Option<ID3D12CommandList>> {
+    struct Made {
+        _allocator: ID3D12CommandAllocator,
+        lists: Vec<ID3D12CommandList>,
+    }
+    static MADE: Mutex<Option<Made>> = Mutex::new(None);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none() {
+        // SAFETY: a plain allocator of ours, kept as long as its lists.
+        let Ok(allocator) = (unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }) else {
+            tracing::warn!("no allocator for the list tax");
+            return Vec::new();
+        };
+        *made = Some(Made { _allocator: allocator, lists: Vec::new() });
+    }
+    let made = made.as_mut().expect("made just above");
+    while made.lists.len() < k {
+        // SAFETY: an empty list of ours, closed at once.
+        let created: windows::core::Result<ID3D12GraphicsCommandList> =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &made._allocator, None) };
+        let Ok(list) = created else {
+            tracing::warn!("no command list for the list tax");
+            break;
+        };
+        let _ = unsafe { list.Close() };
+        let Ok(list) = list.cast::<ID3D12CommandList>() else {
+            break;
+        };
+        made.lists.push(list);
+    }
+    made.lists.iter().take(k).map(|l| Some(l.clone())).collect()
+}
+
 pub(crate) fn late() -> bool {
     late_stage() > 0
 }
@@ -3599,8 +3602,7 @@ pub(crate) mod aside;
 /// when it neared the repository's size policy (`cardclock`).
 mod cardclock;
 mod resident;
-pub(crate) use resident::{mapped, not_resident};
-use resident::wait_resident;
+pub(crate) use resident::{flush_resident, mapped, not_resident, resident, resident_batch, resident_now};
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
@@ -5594,7 +5596,7 @@ impl Host {
                         }
                         #[cfg(feature = "diagnostics")]
                         copies_work::block(copies_work::WAIT, wait_at);
-                        self.queue.ExecuteCommandLists(&[Some(sent.clone())]);
+                        self.send_lists(&[Some(sent.clone())]);
                     }
                     Ok(sent)
                 })()
@@ -5752,7 +5754,7 @@ impl Host {
             // SAFETY: a closed list of ours, whose last run finished; the
             // queue is ours, and this is ahead of the submission's own lists
             // (`lists` below is submitted by the caller, after this returns).
-            unsafe { self.queue.ExecuteCommandLists(&[Some(sent)]) };
+            unsafe { self.send_lists(&[Some(sent)]) };
         }
         plan.sends = own.map(send::Own::memory);
         #[cfg(feature = "diagnostics")]
@@ -6019,7 +6021,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
+                self.send_lists(&lists);
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -6342,7 +6344,7 @@ impl Host {
                     }
                     list.Close()?;
                     let _queue = queue_lock();
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.send_lists(&[Some(list.cast()?)]);
                     #[cfg(feature = "diagnostics")]
                     back_work::block(back_work::RECORD, record_at);
                     self.card_sent();
@@ -7128,9 +7130,20 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The list tax (`VICTORY_LIST_TAX`, diagnostics): empty lists after
+            // the submission's own, so the price of a list is a slope.
+            #[cfg(feature = "diagnostics")]
+            if list_tax() > 0 {
+                lists.extend(tax_lists(&self.device, list_tax()));
+            }
             // (The heaps' thread may run them once their descriptors are written
             // (`VICTORY_HEAP_SYNC_SEND=1`); otherwise here, after that wait.)
             let synced = heaps_synced.take().unwrap();
+            // All this submission's lists are closed by now; the memory the
+            // resources made since the last submission were made with is made
+            // resident in one call here, and waited for once, before any of
+            // them can name it (`VICTORY_RESIDENT_BATCH`, off: nothing).
+            flush_resident(&self.device);
             let signalled = match crate::descriptor::defer(lists, cuts, *submitted, synced) {
                 Ok(()) => None,
                 Err((lists, cuts, synced)) => {
@@ -7193,22 +7206,42 @@ impl Host {
             // submission it sends ahead. Without the switch nothing is made.
             #[cfg(feature = "diagnostics")]
             let spans = self.span_lists();
+            // The list tax (`VICTORY_LIST_TAX`, diagnostics): empty lists after
+            // this submission's own, so the price of a list is a slope.
+            #[cfg(feature = "diagnostics")]
+            let tax = {
+                let k = list_tax();
+                if k > 0 { tax_lists(&self.device, k) } else { Vec::new() }
+            };
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 let _queue = queue_lock();
                 #[cfg(feature = "diagnostics")]
-                match &spans {
-                    Some([front, behind]) => {
+                match (&spans, tax.is_empty()) {
+                    (Some([front, behind]), true) => {
                         let mut sent: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(group.len() + 2);
                         sent.push(Some(front.clone()));
                         sent.extend(group.iter().cloned());
                         sent.push(Some(behind.clone()));
-                        self.queue.ExecuteCommandLists(&sent);
+                        self.send_lists(&sent);
                     }
-                    None => self.queue.ExecuteCommandLists(group),
+                    (Some([front, behind]), false) => {
+                        let mut sent: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(group.len() + 2 + tax.len());
+                        sent.push(Some(front.clone()));
+                        sent.extend(group.iter().cloned());
+                        sent.push(Some(behind.clone()));
+                        sent.extend(tax.iter().cloned());
+                        self.send_lists(&sent);
+                    }
+                    (None, true) => self.send_lists(group),
+                    (None, false) => {
+                        let mut sent: Vec<Option<ID3D12CommandList>> = group.to_vec();
+                        sent.extend(tax.iter().cloned());
+                        self.send_lists(&sent);
+                    }
                 }
                 #[cfg(not(feature = "diagnostics"))]
-                self.queue.ExecuteCommandLists(group);
+                self.send_lists(group);
                 self.card_sent();
                 let waited = self
                     .queue
@@ -11067,7 +11100,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_now(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -11977,7 +12010,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_now(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -12066,7 +12099,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_now(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
