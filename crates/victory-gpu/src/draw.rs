@@ -3352,6 +3352,9 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        // The tables this dispatch binds are a `Dispatch`'s, not a record's
+        // or a draw's (`VICTORY_DESC_TRAFFIC=1`).
+        let _served = crate::descriptor::traffic::enter(crate::descriptor::traffic::DISPATCH);
         crate::oracle_hook::record(
             "dispatch",
             0,
@@ -3924,6 +3927,9 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         #[cfg(feature = "diagnostics")]
         let mut work = crate::descwork::Work::begin();
+        // What this call moves and what it costs, by kind of call
+        // (`VICTORY_DESC_TRAFFIC=1`; off unless asked for).
+        let traffic_at = crate::descriptor::traffic::begin();
         // Whether a table holding an unordered access view may be left as it
         // is at a second bind in the same list, as one holding shader reads
         // is (`VICTORY_READY_ONCE_UAV=1`; off by default: a table with a
@@ -3932,6 +3938,7 @@ impl State {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
+            crate::descriptor::traffic::group();
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
@@ -3954,6 +3961,7 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
+                crate::descriptor::traffic::direct(1);
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
@@ -4047,10 +4055,14 @@ impl State {
                     made.push((slot, first * 32));
                     #[cfg(feature = "diagnostics")]
                     work.lap(crate::descwork::HIT);
+                    crate::descriptor::traffic::hit();
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                // The entries `readable` is run over, not the table's span:
+                // this call walks the view list, not the descriptors.
+                crate::descriptor::traffic::entries((entries.len() + selected.len()) as u64);
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -4089,6 +4101,7 @@ impl State {
                 made.push((slot, first * 32));
                 #[cfg(feature = "diagnostics")]
                 work.lap(crate::descwork::HIT);
+                crate::descriptor::traffic::hit();
                 continue;
             }
             let Some(first) = host.dynamic(n).or_else(|| {
@@ -4102,6 +4115,7 @@ impl State {
                 work.lap(crate::descwork::BOOK);
                 continue;
             };
+            crate::descriptor::traffic::fresh();
             #[cfg(feature = "diagnostics")]
             {
                 work.fresh += 1;
@@ -4146,6 +4160,7 @@ impl State {
             }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            crate::descriptor::traffic::entries(u64::from(n));
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
@@ -4294,6 +4309,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         work.done(DRAWN.load(Ordering::Relaxed));
+        crate::descriptor::traffic::end(traffic_at);
         made
     }
 
@@ -4603,6 +4619,9 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         let mut tap = indirect_work::Tap::new();
+        // The tables this record binds are an indirect record's
+        // (`VICTORY_DESC_TRAFFIC=1`).
+        let _served = crate::descriptor::traffic::enter(crate::descriptor::traffic::INDIRECT);
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5318,6 +5337,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        crate::descriptor::traffic::refresh();
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -5353,9 +5373,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
+                crate::descriptor::traffic::upload();
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
+            crate::descriptor::traffic::twin();
             list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
@@ -5366,6 +5388,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
+            crate::descriptor::traffic::ensure();
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
@@ -5388,7 +5411,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
             // Unordered access to a depth texture is its colour twin's.
+            crate::descriptor::traffic::twin();
             if !list.twin_use(*resource as This, true, true) {
+                crate::descriptor::traffic::ensure();
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }

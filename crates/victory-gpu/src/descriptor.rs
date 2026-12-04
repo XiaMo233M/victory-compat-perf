@@ -12,6 +12,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// What a table bind moves and what it costs, by kind of call
+/// (`VICTORY_DESC_TRAFFIC=1`; measuring only, off unless asked for).
+#[cfg(windows)]
+pub(crate) mod traffic;
 /// B v1, step 1: the title's main view heap as this layer's own write-watched reservation
 /// (`VICTORY2_DESC_OWN=1`, off by default; `docs/victory2/b-v1-design.md` §1.2).
 #[cfg(windows)]
