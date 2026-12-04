@@ -151,12 +151,21 @@ impl Pending {
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
+/// not translate, else "refused", the reason it is deliberately left out, or
+/// "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some(being_made(p)),
+        // A pipeline left out on purpose never calls make(), so it sits with an
+        // empty `made` and used to be reported as "being made" -- the label the
+        // async creation queue also uses. Its own reason says which it is, and
+        // the `left out:` prefix keeps the two apart in the drop report and in
+        // the frame line's reason list.
+        None => Some(match p.left_out {
+            Some(reason) => format!("left out: {reason}"),
+            None => being_made(p),
+        }),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders

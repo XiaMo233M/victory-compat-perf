@@ -866,3 +866,33 @@ queue: the report's per-frame pipeline drops sit in the same band across those w
 **What still stands above**: `emit`/`validate` is not what the drops are; the three named
 hashes are one a frame or one 28 s window; the 71 validator programs are latent; events are
 not work.
+
+### t99: the label separated the two, and the game's drops are the ray-tracing resolve
+
+`make::missing` now prints the deliberate skip's own reason (`left out: <reason>`) instead of
+filing it under "being made", so one run tells the two apart. Same binary twice, 240 s each
+with the keys, binary sha256 `39A5FC94…DFCA`:
+
+| | `drop-e`, default | `drop-f`, `VICTORY_RT_RESOLVE=1` |
+|---|---|---|
+| world frame lines (`draws >= 1,000`) | 30 | 14 |
+| fps / draws a frame, median (world) | 5.9 / 4,586 | **1.8** / 3,012 |
+| report drops a frame in the world | **684** | 1,356 |
+| of them `left out: shades ray-tracing hits without BVH, left out` | **592,167 = 99.7 %** | **0** |
+| of them `left out: ray activation shader without BVH, left out` | 1 a frame | 1 a frame |
+| of them `being made` (async creation) | 0 | **99.9 %** |
+| frame line `(M being made)`, max in the world | 0 | **1,563** |
+
+So the 332 pipelines of t98 are **the ray-tracing resolve family**, and the report's biggest
+line was that family under the wrong label all along. With the switch that stops leaving it
+out, the drops do not move to another family: they become the creation queue (1,563 deep) and
+the frame falls 5.9 → 1.8 fps. **The fps every figure in this document was taken at is the fps
+with the ray-tracing structure builder and the resolve chain switched off** — 563 / 2,031 /
+350 a frame of builder stages and ~684 a frame of resolve work are what those frames did
+*not* do.
+
+That closes the question this task opened: the dropped work is deliberate, its size is ~684
+events a frame in the world, and turning it on costs time rather than saving it (the same
+direction the t93 section ended on). It does not close the separate question of what those
+684 events are worth on the card: the report counts `ExecuteIndirect` calls, not the records
+inside them.
