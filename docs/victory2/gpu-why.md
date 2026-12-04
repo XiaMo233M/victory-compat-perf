@@ -1138,3 +1138,66 @@ run 里 9.4 ms、卡上实际掉 **6.8 ms**，即 **72% 是它自己的活**。
 有 250 条 buffer load、374 条分支），18 个 group 占不满卡所以这段延迟被串行化暴露出来；
 不是指令量、不是等下游。下一步判据仍是 12.5 的两条（同帧重复 dispatch 看第二次是否更快、
 换实例数不同的场景看 ms 随实例数走）。
+
+## 13. culling 的延迟（t24）：判据①②被范围卡住，但「谁真的贵」先按名字查清了
+
+### 13.1 判据①②需要 `draw.rs`，不在本任务的 in-scope 里
+
+- `pipes::work(list, units)` 是在 `draw.rs` 的 `Dispatch(x,y,z)` **之后**调的，只拿到 list 与
+  units，拿不到 PSO/根参数/参数值；`pipes::bind_pipeline` 只在绑定时调。**在 `pipes.rs` 里无法
+  「再发一次」，也拿不到「实例数」。**
+- 重发一次的钩子只能放 `draw.rs` 的 `State::dispatch`（约 12–15 行：命中
+  `VICTORY_REPEAT_PIPELINE=<hash>` 时用同一 PSO/roots 再 `Dispatch` 一次，并让 pipes 在两次之间
+  多取一个时间戳）。判据②（换实例数两档）同样要在那里读实例数。
+- 已在 2026-12-04 10:45 向队长申请把 `draw.rs` 加进 in-scope 或改判据；**本节只写不需要那个钩子
+  的部分**，①② 未做。
+
+### 13.2 新的离线结果：卡上时间的前十名**没有**这两条 culling
+
+把 `E:\vt\t93\i0.err` 的「#N X ms a frame … [管线]」行按名字对到
+`census-t18.tsv`（25,694 条，按管线哈希），前十名（同一窗口内取最大值）：
+
+| ms/帧 | 管线 | 程序 |
+|---|---|---|
+| **14.32** | `compute 5cf00dc39042edaf` | `shadowmask:CS_GenerateShadowMasks_Checkerboard_NoHair_…` |
+| 10.97 | `compute 8080af82aaac33df` | `smh_gen_129:CS_InterpolateStrands_…`（头发） |
+| 6.03 | `compute ae83305f523f4b1b` | `smh_gen_193:CS_InterpolateStrands_…` |
+| 5.95 | `mesh 6016f52cd61f30f6` | `MS_VS_CascadeShadows_PedTransformPreSkinD_…` |
+| 5.51 | `compute 9ef9a9d818b27236` | `weathering:CS_ResetTiles_…` |
+| 5.45 | `compute 53af89c0e1dccd2a` | `ped_skinning_cs:CS_PosOnlyLodSkinning_…` |
+| 5.40 | `compute 3a79195f06d3ed85` | `ped_skinning_cs:CS_PedStandardSkinning_0_…` |
+| 5.38 | `compute 5b6eed17c131f881` | `smh_gen_385:CS_InterpolateStrands_…` |
+| 5.15 | `compute 6d7fe7745ab9c6d8` | `sr_tracing:CS_RaytraceVBuffer_RayBinning_…` |
+| 4.64 | `compute 82a2ad6d07417d36` | `bvh_skinning:CSComputeSkinningPedBlendShapes…` |
+
+`89d08e56` 与 `17af15` **一条都不在这张表里**：`17af15` 在 i0 里只出现在 7 个窗口
+（约 0.05 run/帧，每次 0.62–1.09 ms），`89d08e56` 在这一跑里**一次都没跑**。
+
+⇒ 「卡上 68% 在单 work 的 run 里、其中八成在这类几百 µs 的 compute 上」这句话成立，但那批
+compute **主要是 shadowmask / 头发插值 / 蒙皮 / weathering / RT binning**，不是 culling。
+要动「延迟从串行段里拿出来」，靶子是这一整类，culling 只是其中样本。
+
+### 13.3 合并 culling 的可行性：卡在着色器，不在我们
+
+- **不同 culling kernel 之间**（`CS_Prop_BatchCull` vs `CS_Tree_BatchCull_…`）：PSO 不同，合并
+  需要一个「按 group 分派到不同逻辑」的合并着色器——那是重写标题的 shader，走画质门，不在本层。
+- **同一 kernel 的多条 dispatch**（按视图/类别）：根参数是**按 dispatch 的常量**，要让一次 dispatch
+  覆盖多条，就得把「这是第几条」编码进组号并在 shader 里据此选常量——同样是着色器改动。
+- 我们能做的只有「同 PSO、同根参数、连续两次」的合并，而 `draw.rs` 已经把连续同 PSO 的绑定吞掉
+  （t4 的结论），所以**这条在我们层里没有可合并的对象**。
+
+### 13.4 修法排序（按「在本层可做 × 预估收益」）
+
+| 序 | 修法 | 在本层可做? | 预估 | 判据/风险 |
+|---|---|---|---|---|
+| 1 | **把延迟受限的 compute 放到第二条队列（async compute）**，与图形重叠 | **可做**（我们已有 copy queue 的先例） | 若那 ~140 个几百 µs 的 dispatch 与图形重叠一半，可藏起 15–30 ms/帧 | 语义：这些 dispatch 写 indirect 参数/UAV，下游图形读 → 需跨队列 fence；标题自己的 barrier 是单队列的，要逐条映射 |
+| 2 | 数据布局/预取（实例表顺序化） | 不可（数据与寻址在标题的 shader 里） | 未知（需 shader 改动） | 画质门 |
+| 3 | 合并 culling 为一次 dispatch | 不可（见 13.3） | 未知 | 画质门 |
+| 4 | 增大每 dispatch 工作量 | 不可（离散由标题决定） | — | — |
+
+### 13.5 仍需验证
+
+1. 判据①②（同帧重发是否更快、ms 是否随实例数走）——等 in-scope 决定。
+2. 前十名里那些几百 µs 的 kernel 是否与 culling 同机制（数据相关、占不满卡）：同一套
+   `PIPE_FIRST` + 重发判据可以套在 `5cf00d`（shadowmask）与头发插值上，那才是收益所在。
+3. async compute 的可行性：需要先确认这些 dispatch 的产出被谁读、标题是否在跨队列语义下仍然正确。
