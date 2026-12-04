@@ -156,7 +156,7 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(being_made(p)),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -171,6 +171,31 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+/// What "being made" names: one anonymous count, or — with the drop report on,
+/// which is off by default — the pipeline's key and the stage and hash of every
+/// shader it is made of, so the biggest line of the report can be read as
+/// "these pipelines were still being made" rather than "some pipelines were".
+#[cfg(feature = "diagnostics")]
+fn being_made(p: &Pending) -> String {
+    #[cfg(windows)]
+    if super::drop_report::on() {
+        let mut what = String::from("being made ");
+        what.push_str(p.key());
+        what.push_str(" [");
+        for (i, shader) in p.shaders.iter().enumerate() {
+            if i > 0 {
+                what.push('+');
+            }
+            what.push_str(shader.stage);
+            what.push(':');
+            what.push_str(&shader.hash);
+        }
+        what.push(']');
+        return what;
+    }
+    "being made".into()
 }
 
 /// The hashes of the shaders `p` is made of.
