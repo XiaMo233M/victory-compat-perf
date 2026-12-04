@@ -24,7 +24,7 @@ use std::time::Instant;
 use victory2_dev::{compile, device, empty_root_signature};
 use windows::Win32::Foundation::{CloseHandle, WAIT_EVENT};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 use windows::core::Interface;
 
@@ -92,8 +92,17 @@ fn pipeline(
         },
         InputLayout: D3D12_INPUT_LAYOUT_DESC::default(),
         PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        NumRenderTargets: 0,
-        RTVFormats: [DXGI_FORMAT_UNKNOWN; 8],
+        NumRenderTargets: 1,
+        RTVFormats: [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_FORMAT_UNKNOWN,
+        ],
         DSVFormat: DXGI_FORMAT_UNKNOWN,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         NodeMask: 0,
@@ -127,6 +136,43 @@ fn main() -> windows::core::Result<()> {
         (queue, allocator, list, fence, event)
     };
     let root = empty_root_signature(&device)?;
+    // A real render target, so the draws are work the card has to do and not a
+    // state object being swapped in front of nothing (t25).
+    let (rtv, _rtv_heap, _rtv_target) = unsafe {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut target: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+            &mut target,
+        )?;
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 1,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })?;
+        let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+        device.CreateRenderTargetView(target.as_ref().unwrap(), None, rtv);
+        // The resource has to outlive its descriptor and every frame that names
+        // it: dropped here, the RTV points at freed memory — that was the
+        // segfault of t25 (exit 139, no message), found by keeping it in scope.
+        (rtv, heap, target.expect("a render target"))
+    };
     // The card's own clock around each frame: the wall clock is the recording
     // thread's, and a frame of 1,038 near-empty draws is bound by that, not by
     // the card (t22, first run: 0.16 ms a frame, 0.11 µs a switch).
@@ -174,20 +220,21 @@ fn main() -> windows::core::Result<()> {
     // One frame of `draws` draws, with `bind` saying which state each one is
     // given first: `None` leaves the state alone (one bind for the whole frame).
     let mut value = 0u64;
-    let mut frame = |bind: Option<&[&ID3D12PipelineState]>, draws: usize| -> windows::core::Result<f64> {
+    let mut frame = |bind: Option<&[&ID3D12PipelineState]>, draws: usize, vary: bool| -> windows::core::Result<f64> {
         // SAFETY: one list, reset after its frame has been waited for.
         unsafe {
             list.Reset(&allocator, None)?;
             list.SetGraphicsRootSignature(&root);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             if let Some(states) = bind {
-                for state in states.iter().take(draws) {
+                for (i, state) in states.iter().take(draws).enumerate() {
                     list.SetPipelineState(*state);
-                    list.DrawInstanced(1, 1, 0, 0);
+                    list.DrawInstanced(3, if vary { 1 + (i % 8) as u32 } else { 1 }, 0, 0);
                 }
             } else {
-                for _ in 0..draws {
-                    list.DrawInstanced(1, 1, 0, 0);
+                for i in 0..draws {
+                    list.DrawInstanced(3, if vary { 1 + (i % 8) as u32 } else { 1 }, 0, 0);
                 }
             }
             list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -218,20 +265,23 @@ fn main() -> windows::core::Result<()> {
     let first: &ID3D12PipelineState = &states[0];
     let every: Vec<&ID3D12PipelineState> = states.iter().collect();
     // (A frame each first: a fresh queue and a fresh list pay their own set-up.)
-    let _ = frame(None, 1)?;
-    let _ = frame(Some(&every), 8)?;
-    let _ = frame(None, SWITCHES)?;
+    let _ = frame(None, 1, false)?;
+    let _ = frame(Some(&every), 8, false)?;
+    let _ = frame(None, SWITCHES, false)?;
 
+    let ones: Vec<&ID3D12PipelineState> = vec![first; SWITCHES];
     let mut switching = Vec::with_capacity(FRAMES);
     let mut same = Vec::with_capacity(FRAMES);
     let mut rebind = Vec::with_capacity(FRAMES);
+    let mut vary = Vec::with_capacity(FRAMES);
     for _ in 0..FRAMES {
-        switching.push(frame(Some(&every), SWITCHES)?);
-        same.push(frame(Some(&[first]), 1)?);
-        rebind.push(frame(Some(&vec![first; SWITCHES]), SWITCHES)?);
+        switching.push(frame(Some(&every), SWITCHES, false)?);
+        same.push(frame(None, SWITCHES, false)?);
+        rebind.push(frame(Some(&ones), SWITCHES, false)?);
+        vary.push(frame(Some(&ones), SWITCHES, true)?);
     }
     let ms = |v: &[f64]| median(v.to_vec()) * 1e3;
-    let (sw, sa, re) = (ms(&switching), ms(&same), ms(&rebind));
+    let (sw, sa, re, va) = (ms(&switching), ms(&same), ms(&rebind), ms(&vary));
     let per = |a: f64| (a - sa) * 1e3 / SWITCHES as f64;
     println!("frame of {SWITCHES} draws, median of {FRAMES}:");
     println!("  switch:  {sw:.3} ms  ({:.3} µs a draw with a different PSO each)", sw * 1e3 / SWITCHES as f64);
@@ -246,6 +296,11 @@ fn main() -> windows::core::Result<()> {
         "  the same PSO again: {:.2} µs a bind, {:.2} ms for {SWITCHES} of them",
         per(re),
         per(re) * SWITCHES as f64 / 1e3
+    );
+    println!(
+        "  vary:    {va:.3} ms  ({:.3} µs a draw, same PSO bound every time, the draw changing: {:.2} µs a draw over the control)",
+        va * 1e3 / SWITCHES as f64,
+        (va - sa) * 1e3 / SWITCHES as f64
     );
     // SAFETY: our own event handle.
     let _ = unsafe { CloseHandle(event) };
