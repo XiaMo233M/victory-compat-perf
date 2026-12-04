@@ -48,6 +48,11 @@ pub struct Census {
     /// form this census cannot prove constant — the conservative side, since a
     /// missed one lets the card read a descriptor that was never mirrored.
     pub dynamic_descriptor: bool,
+    /// The instructions this module emitted while lowering each console
+    /// instruction, by that instruction's opcode ([`source`]); `""` is
+    /// everything the lowering emitted outside one (a program's own prologue
+    /// and epilogue, a section's fold).
+    pub by_source: std::collections::BTreeMap<&'static str, u32>,
 }
 
 thread_local! {
@@ -58,6 +63,8 @@ thread_local! {
     /// [`force`]: count on this thread without the switch, and without its
     /// line for each module.
     static FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The console instruction being lowered ([`source`]), by opcode.
+    static SOURCE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -84,6 +91,28 @@ fn forced() -> bool {
     FORCED.with(|f| f.get())
 }
 
+/// Whether the counts are kept at all.
+fn on() -> bool {
+    enabled() || forced()
+}
+
+/// Names the console instruction whose lowering emits from now on (`""`
+/// when the lowering is not inside one).
+pub fn source(name: &'static str) {
+    if on() {
+        SOURCE.with(|s| s.set(name));
+    }
+}
+
+/// The console opcode [`source`] names now: what the writer records for the
+/// instruction it is about to push.
+pub(crate) fn source_of() -> &'static str {
+    if !on() {
+        return "";
+    }
+    SOURCE.with(|s| s.get())
+}
+
 /// The counts of the module whose bitcode the container `dxil` holds, if
 /// this thread wrote it since the last call (which forgets the others).
 pub fn take(dxil: &[u8]) -> Option<Census> {
@@ -99,7 +128,7 @@ pub fn take(dxil: &[u8]) -> Option<Census> {
 /// Counts `m`, whose written form is `bitcode`, and keeps the result for
 /// [`take`].
 pub(crate) fn note(m: &Module, bitcode: &[u8]) {
-    if !enabled() && !forced() {
+    if !on() {
         return;
     }
     let c = m.census();
@@ -214,6 +243,7 @@ impl Module {
                     }
                 };
                 c.counts[at] += 1;
+                *c.by_source.entry(self.sources[i as usize]).or_insert(0) += 1;
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,

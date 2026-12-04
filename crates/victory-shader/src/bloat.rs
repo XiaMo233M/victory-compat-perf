@@ -20,7 +20,7 @@ use crate::native::{HwStage, NativeProgram, native_programs};
 use crate::{emit, io, ir, resource, spill, structure};
 
 /// Console instructions, by kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Isa {
     /// Every instruction the console program holds.
     pub total: u32,
@@ -49,6 +49,8 @@ pub struct Isa {
     /// Waits, nops, clauses, the program's end, barriers: what schedules or
     /// ends the program rather than computing a value.
     pub other: u32,
+    /// The instructions by opcode (`ir::Inst::name`), for the cause table.
+    pub by_opcode: std::collections::BTreeMap<&'static str, u32>,
 }
 
 impl Isa {
@@ -87,6 +89,7 @@ impl Isa {
                 Fields::Sopp { .. } if branch(inst.name()) => c.control += 1,
                 _ => c.other += 1,
             }
+            *c.by_opcode.entry(inst.name()).or_insert(0) += 1;
         }
         c
     }
@@ -196,6 +199,10 @@ pub struct Program {
     pub hash: String,
     pub isa: Isa,
     pub dxil: Dxil,
+    /// The instructions the module emitted while lowering each console
+    /// opcode (`emit::census::Census::by_source`); `""` is what the program's
+    /// own prologue and epilogue emitted.
+    pub by_source: std::collections::BTreeMap<&'static str, u32>,
 }
 
 impl Program {
@@ -283,13 +290,14 @@ pub fn measure_container(name: &str, container: &[u8]) -> Measured {
     let hash = digest(&c);
     for native in &programs {
         match measure(&c, native) {
-            Ok((isa, dxil)) => out.programs.push(Program {
+            Ok(m) => out.programs.push(Program {
                 name: label(name, native),
                 stage: stage(native.stage),
                 wave64: native.wave64,
                 hash: hash.clone(),
-                isa,
-                dxil,
+                isa: m.isa,
+                dxil: m.dxil,
+                by_source: m.by_source,
             }),
             Err(e) => out
                 .refused
@@ -344,7 +352,7 @@ fn stage(s: HwStage) -> &'static str {
 
 /// The console program's instructions and the module's: the same chain
 /// [`emit::translate`] runs, one program at a time.
-fn measure(c: &Container<'_>, native: &NativeProgram) -> Result<(Isa, Dxil), String> {
+fn measure(c: &Container<'_>, native: &NativeProgram) -> Result<Measured2, String> {
     let source = ir::build(&native.patched_code(), native.wave64, native.vgprs).map_err(|e| e.to_string())?;
     let isa = Isa::of(&source);
     let mut p = spill::build(native).map_err(|e| e.to_string())?;
@@ -356,7 +364,18 @@ fn measure(c: &Container<'_>, native: &NativeProgram) -> Result<(Isa, Dxil), Str
     let io = io::raise(&p, native).map_err(|e| e.to_string())?;
     let shader = emit::emit(c, native, &p, &st, &io, &res).map_err(|e| e.to_string())?;
     let census = emit::census::take(&shader.dxil).ok_or("the module was not measured")?;
-    Ok((isa, Dxil::of(&census)))
+    Ok(Measured2 {
+        isa,
+        dxil: Dxil::of(&census),
+        by_source: census.by_source,
+    })
+}
+
+/// The two sides of one program, as [`measure`] returns them.
+struct Measured2 {
+    isa: Isa,
+    dxil: Dxil,
+    by_source: std::collections::BTreeMap<&'static str, u32>,
 }
 
 /// A container or program that stopped the translator, by reason.
@@ -467,6 +486,54 @@ pub fn by_stage(programs: &[Program]) -> Vec<(&'static str, Summary)> {
             out.push((st, Summary::of(&some)));
         }
     }
+    out
+}
+
+/// What one console opcode's lowering costs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cause {
+    /// The console opcode (`ir::Inst::name`); `""` is the program's own
+    /// prologue and epilogue, which no console instruction asked for.
+    pub source: &'static str,
+    /// The console instructions of that opcode in the corpus.
+    pub isa: u64,
+    /// What their lowering emitted.
+    pub dxil: u64,
+}
+
+impl Cause {
+    /// DXIL instructions beyond the console's own (negative when the
+    /// lowering emits less than the console program has).
+    pub fn excess(&self) -> i64 {
+        self.dxil as i64 - self.isa as i64
+    }
+
+    pub fn ratio(&self) -> f64 {
+        self.dxil as f64 / (self.isa.max(1)) as f64
+    }
+}
+
+/// The corpus by console opcode, the largest excess first.
+pub fn causes(programs: &[Program]) -> Vec<Cause> {
+    let mut out: BTreeMap<&'static str, Cause> = BTreeMap::new();
+    for p in programs {
+        for (&op, &n) in &p.isa.by_opcode {
+            let c = out.entry(op).or_insert(Cause {
+                source: op,
+                ..Cause::default()
+            });
+            c.isa += u64::from(n);
+        }
+        for (&op, &n) in &p.by_source {
+            let c = out.entry(op).or_insert(Cause {
+                source: op,
+                ..Cause::default()
+            });
+            c.dxil += u64::from(n);
+        }
+    }
+    let mut out: Vec<Cause> = out.into_iter().map(|(_, c)| c).collect();
+    out.sort_by(|a, b| b.excess().cmp(&a.excess()).then_with(|| a.source.cmp(b.source)));
     out
 }
 
@@ -607,6 +674,47 @@ pub fn report(corpus: &Corpus, top: usize) -> String {
             sum.p90
         );
     }
+    let _ = writeln!(s);
+
+    // 6. what each console opcode costs
+    let causes = causes(&corpus.programs);
+    let excess: i64 = causes.iter().map(|c| c.excess().max(0)).sum();
+    let _ = writeln!(
+        s,
+        "6. What each console opcode costs (largest excess first; \"\" is a program's own prologue and epilogue)"
+    );
+    let _ = writeln!(
+        s,
+        "  {:<30} {:>12} {:>12} {:>9} {:>12} {:>7}",
+        "console opcode", "ISA", "DXIL", "per instr", "excess", "share"
+    );
+    for c in causes.iter().filter(|c| c.excess() > 0).take(32) {
+        let name = if c.source.is_empty() { "(prologue)" } else { c.source };
+        let _ = writeln!(
+            s,
+            "  {:<30} {:>12} {:>12} {:>9.2} {:>12} {:>6.1}%",
+            name,
+            c.isa,
+            c.dxil,
+            c.ratio(),
+            c.excess(),
+            100.0 * c.excess() as f64 / excess.max(1) as f64
+        );
+    }
+    let (fold, grows) = causes.iter().fold((0i64, 0i64), |(f, g), c| match c.excess() {
+        e if e < 0 => (f + -e, g),
+        e => (f, g + e),
+    });
+    let _ = writeln!(
+        s,
+        "  {:<30} {:>12} {:>12} {:>9} {:>12} {:>7}",
+        "every opcode", sum.isa_total, sum.dxil_total, "", sum.dxil_total as i64 - sum.isa_total as i64, "100.0%"
+    );
+    let _ = writeln!(
+        s,
+        "  the lowering emits less than the console has for {} opcodes (-{fold} instructions); the rest grow by {grows}",
+        causes.iter().filter(|c| c.excess() < 0).count()
+    );
     s
 }
 
@@ -661,6 +769,7 @@ mod tests {
             hash: "0".repeat(16),
             isa,
             dxil,
+            by_source: BTreeMap::new(),
         };
         let isa = Isa {
             total: 10,
@@ -673,7 +782,7 @@ mod tests {
             ..Isa::default()
         };
         let dxil = Dxil::of(&census(&[("total", 20), ("arith", 12), ("buffer_load", 4), ("phi", 2), ("blocks", 1)]));
-        let sum = Summary::of(&[program(isa, dxil.clone()), program(isa, dxil)]);
+        let sum = Summary::of(&[program(isa.clone(), dxil.clone()), program(isa, dxil)]);
         assert_eq!(sum.isa_total, 20);
         assert_eq!(sum.dxil_total, 2 * 21);
         assert_eq!(sum.categories[0].isa, 12);
@@ -694,6 +803,7 @@ mod tests {
             hash: "0".repeat(16),
             isa: Isa { total: 100, ..Isa::default() },
             dxil: Dxil { total: (100.0 * ratio) as u32, ..Dxil::default() },
+            by_source: BTreeMap::new(),
         };
         let programs = [p("a", 2.0), p("b", 4.0), p("c", 3.0)];
         let worst = worst(&programs, 2);

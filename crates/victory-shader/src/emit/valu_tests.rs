@@ -2394,3 +2394,23 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
         }
     }
 }
+
+/// `VICTORY_LEGACY_MUL=0` (`lower::plain_legacy_mul`): a legacy product is
+/// one multiplication, where the console's `0 × anything = 0` costs it four
+/// more (two comparisons, the `or` of them, and the select). No device: the
+/// module is counted with `emit::census`.
+#[test]
+fn the_legacy_product_is_one_instruction_with_the_rule_left_out() {
+    // v_mul_legacy_f32 v0, v1, v2
+    let body = vop3(0x107, 0, vgpr(1), vgpr(2), 0);
+    let counted = |plain: bool| {
+        lower::set_plain_legacy_mul(Some(plain));
+        super::census::force();
+        let shader = build_valu_cs(&body);
+        let c = super::census::take(&shader.dxil).expect("the module was counted");
+        lower::set_plain_legacy_mul(None);
+        c.counts[0] + c.counts[super::census::KINDS.iter().position(|k| *k == "blocks").expect("kind")]
+    };
+    let (full, plain) = (counted(false), counted(true));
+    assert_eq!(full - plain, 4, "two comparisons, one or, one select");
+}

@@ -35,6 +35,16 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_PIPES"))
 }
 
+/// Whether a run that holds one draw or dispatch is split into its two
+/// halves: `VICTORY_PIPE_FIRST=1` with `VICTORY_GPU_PIPES=1`, read once,
+/// **off by default**. One more timestamp a run (a list's heap has room: a
+/// list runs about five), so the half before a run's first work and the half
+/// after it come apart.
+fn first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && crate::switch::on("VICTORY_PIPE_FIRST"))
+}
+
 /// Timestamps in a list's heap: 64 KiB of read-back memory for a list that
 /// binds a pipeline. Runs past them are counted, not timed.
 const SLOTS: u32 = 8192;
@@ -118,6 +128,10 @@ struct Run {
     /// compute pipeline, indices or vertices times instances for a draw.
     works: u64,
     units: u64,
+    /// The slot of the timestamp after its first work, taken only under
+    /// `VICTORY_PIPE_FIRST`; [`UNTIMED`] otherwise. It is the line between
+    /// the pipeline switch's set-up and the work itself.
+    first: u32,
 }
 
 /// A stretch of commands recorded between two timestamps: a barrier, a
@@ -209,6 +223,54 @@ struct Bucket {
     own: f64,
 }
 
+/// The microseconds a single-work run's two halves fall in: the edge each
+/// sample is under, so a median and a p90 come out of the same count.
+const EDGES: [f64; 12] =
+    [5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 60.0, 100.0, 200.0, 500.0, f64::INFINITY];
+
+/// The band a stretch of microseconds falls in.
+fn band(us: f64) -> usize {
+    EDGES.iter().position(|edge| us < *edge).unwrap_or(EDGES.len() - 1)
+}
+
+/// The edge the `q`-th sample of `n` falls under: the quantile, to the band
+/// the histogram can tell.
+fn edge_at(counts: &[u64; EDGES.len()], n: u64, q: f64) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    let want = (n as f64 * q).ceil().max(1.0) as u64;
+    let mut seen = 0;
+    for (i, count) in counts.iter().enumerate() {
+        seen += count;
+        if seen >= want {
+            return EDGES[i];
+        }
+    }
+    EDGES[EDGES.len() - 1]
+}
+
+/// A single-work run's two halves, by band: what the card spent from the
+/// bind to the work, and from there to the next bind.
+#[derive(Default)]
+struct Split {
+    n: u64,
+    before: [u64; EDGES.len()],
+    after: [u64; EDGES.len()],
+    before_us: f64,
+    after_us: f64,
+}
+
+impl Split {
+    fn add(&mut self, before: f64, after: f64) {
+        self.n += 1;
+        self.before[band(before)] += 1;
+        self.after[band(after)] += 1;
+        self.before_us += before;
+        self.after_us += after;
+    }
+}
+
 /// A kind of stretch: how many, their milliseconds, and the part of either
 /// that falls inside a run.
 #[derive(Default, Clone, Copy)]
@@ -237,6 +299,9 @@ struct Tally {
 struct RunTime {
     /// From its start timestamp to the next run's (or the close).
     window_ms: f64,
+    /// From its start to the timestamp after its first work, when that was
+    /// taken (`VICTORY_PIPE_FIRST`); negative when it was not.
+    first_ms: f64,
     /// The same without what was recorded between them.
     own_ms: f64,
     /// What was recorded inside it, by kind.
@@ -263,6 +328,8 @@ struct Seen {
     /// The runs no draw or dispatch was recorded under, by pipeline: ours
     /// (a pass the host records itself) or the title's indirect ones.
     unnamed: HashMap<String, (u64, f64)>,
+    /// The single-work runs' two halves (`VICTORY_PIPE_FIRST`).
+    split: Split,
     /// Lists that bound a pipeline: how many, their milliseconds, and the
     /// part of each that is before its first bind.
     with_runs: (u64, f64, f64),
@@ -278,6 +345,7 @@ impl Default for Seen {
             buckets: [Bucket::default(); 6],
             ops: [OpTime::default(); OPS],
             unnamed: HashMap::new(),
+            split: Split::default(),
             with_runs: (0, 0.0, 0.0),
             without_runs: (0, 0.0),
             past: 0,
@@ -330,6 +398,11 @@ impl Seen {
             bucket.works += run.works;
             bucket.ms += time.window_ms;
             bucket.own += time.own_ms;
+            if run.works == 1 && time.first_ms >= 0.0 {
+                let before = time.first_ms;
+                let after = (time.own_ms - before).max(0.0);
+                self.split.add(before * 1e3, after * 1e3);
+            }
             if run.works == 0 {
                 let named = self.unnamed.entry(run.name.clone()).or_insert((0, 0.0));
                 named.0 += 1;
@@ -469,6 +542,7 @@ pub(super) fn bound(list: &HostList, name: &str, pso: usize) {
         pso,
         works: 0,
         units: 0,
+        first: UNTIMED,
     });
 }
 
@@ -479,7 +553,18 @@ pub(crate) fn work(list: &HostList, units: u64) {
         return;
     };
     let mut recorded = pipes.recorded.lock().unwrap_or_else(|e| e.into_inner());
+    // The work is recorded by now, so a timestamp here falls after it: the
+    // run's first work and the set-up before it come apart (VICTORY_PIPE_FIRST).
+    let want = first_on()
+        && recorded
+            .runs
+            .last()
+            .is_some_and(|run| run.works == 0 && run.first == UNTIMED);
+    let first = if want { stamp(list, pipes, &mut recorded) } else { None };
     if let Some(run) = recorded.runs.last_mut() {
+        if let Some(slot) = first {
+            run.first = slot;
+        }
         run.works += 1;
         run.units = run.units.saturating_add(units);
     }
@@ -587,7 +672,8 @@ fn tally(ticks: &[u64], frequency: f64, recorded: &Recorded) -> Tally {
             None => recorded.close,
         };
         let window_ms = ms(run.slot, end).unwrap_or(0.0);
-        t.runs.push(RunTime { window_ms, own_ms: window_ms, inside: [0.0; OPS] });
+        let first_ms = ms(run.slot, run.first).unwrap_or(-1.0);
+        t.runs.push(RunTime { window_ms, first_ms, own_ms: window_ms, inside: [0.0; OPS] });
     }
     // Then what was recorded between them, which a run's own time gives up.
     for span in &recorded.spans {
@@ -984,6 +1070,25 @@ pub(super) fn line(frames: f64) {
     if !price_text.is_empty() {
         tracing::info!("{price_text}");
     }
+    // What the tens of microseconds of a one-work run are made of: the time
+    // from its bind to its first draw or dispatch, and from there to the next
+    // bind. The first half is the pipeline switch's set-up and the second is
+    // the work (VICTORY_PIPE_FIRST).
+    if first_on() && seen.split.n > 0 {
+        let split = &seen.split;
+        let both = split.before_us + split.after_us;
+        tracing::info!(
+            "  a run of one draw or dispatch, split at its own timestamp (VICTORY_PIPE_FIRST): {n:.0} a frame,              {b:.1} µs before the work and {a:.1} µs after it ({share:.0}% before); before: median {bm:.0}, p90              {b90:.0} µs; the work and after it: median {am:.0}, p90 {a90:.0} µs",
+            n = split.n as f64 / frames,
+            b = split.before_us / split.n as f64,
+            a = split.after_us / split.n as f64,
+            share = if both > 0.0 { 100.0 * split.before_us / both } else { 0.0 },
+            bm = edge_at(&split.before, split.n, 0.5),
+            b90 = edge_at(&split.before, split.n, 0.9),
+            am = edge_at(&split.after, split.n, 0.5),
+            a90 = edge_at(&split.after, split.n, 0.9),
+        );
+    }
     // Which runs the barriers follow: the pipelines with the most recorded
     // between them.
     let mut after: Vec<(f64, &str, &Sum)> = pipes
@@ -1050,6 +1155,7 @@ mod tests {
             pso: 1,
             works,
             units: 0,
+            first: UNTIMED,
         }
     }
 
@@ -1161,6 +1267,27 @@ mod tests {
         // An empty batch.
         let t = tally(&[], 1.0, &recorded);
         assert!(t.span_ms.is_none());
+    }
+
+    /// The split line's quantiles come off the bands: a median in the band it
+    /// falls in, and the share before the work as the sums say.
+    #[test]
+    fn the_split_places_each_half_in_a_band() {
+        let mut split = Split::default();
+        split.add(4.0, 30.0);
+        split.add(18.0, 12.0);
+        split.add(240.0, 3.0);
+        assert_eq!(split.n, 3);
+        assert_eq!(edge_at(&split.before, split.n, 0.5), 20.0);
+        assert!(edge_at(&split.before, split.n, 0.9) >= 240.0);
+        // Its three samples are under 40, 15 and 5: the second falls under 15.
+        assert_eq!(edge_at(&split.after, split.n, 0.5), 15.0);
+        // 4 + 18 + 240 before, 30 + 12 + 3 after.
+        assert_eq!(split.before_us, 262.0);
+        assert_eq!(split.after_us, 45.0);
+        assert_eq!(band(0.5), 0);
+        assert_eq!(band(5.0).min(1), 1);
+        assert_eq!(band(f64::INFINITY), EDGES.len() - 1);
     }
 
     /// A batch whose ticks are no later than the last one read is what the

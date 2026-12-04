@@ -27,22 +27,24 @@ fn main() {
     let mut path: Option<PathBuf> = None;
     let mut top = 30;
     let mut tsv: Option<PathBuf> = None;
+    let mut causes: Option<PathBuf> = None;
     let mut jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--top" => top = args.next().and_then(|v| v.parse().ok()).unwrap_or(top),
             "--tsv" => tsv = args.next().map(PathBuf::from),
+            "--causes" => causes = args.next().map(PathBuf::from),
             "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or(jobs).max(1),
             "--help" | "-h" => {
-                eprintln!("bloat <archive or folder> [--top N] [--tsv FILE] [--jobs N]");
+                eprintln!("bloat <archive or folder> [--top N] [--tsv FILE] [--causes FILE] [--jobs N]");
                 return;
             }
             other => path = Some(PathBuf::from(other)),
         }
     }
     let Some(path) = path else {
-        eprintln!("bloat <archive or folder> [--top N] [--tsv FILE] [--jobs N]");
+        eprintln!("bloat <archive or folder> [--top N] [--tsv FILE] [--causes FILE] [--jobs N]");
         std::process::exit(2);
     };
     if !path.exists() {
@@ -170,6 +172,31 @@ fn main() {
             Err(e) => eprintln!("\n{}: {e}", path.display()),
         }
     }
+    if let Some(path) = causes {
+        match write_causes(&path, &corpus) {
+            Ok(()) => println!("cost by console opcode written to {}", path.display()),
+            Err(e) => eprintln!("{}: {e}", path.display()),
+        }
+    }
+}
+
+/// One row a console opcode: its instructions and what their lowering
+/// emitted, largest excess first.
+fn write_causes(path: &Path, corpus: &Corpus) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    writeln!(out, "opcode\tisa\tdxil\tratio\texcess")?;
+    for c in bloat::causes(&corpus.programs) {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{:.4}\t{}",
+            if c.source.is_empty() { "(prologue)" } else { c.source },
+            c.isa,
+            c.dxil,
+            c.ratio(),
+            c.excess()
+        )?;
+    }
+    out.flush()
 }
 
 /// Every file the path holds (a file is its own list).

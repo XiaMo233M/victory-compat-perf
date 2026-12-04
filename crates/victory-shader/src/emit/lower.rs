@@ -1136,6 +1136,33 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_LEGACY_MUL=0`: `v_mul_legacy_f32` is one product, leaving out
+/// the console's `0 × anything = 0` ([`Lower::legacy_mul`]). The two agree
+/// except where one factor is 0 and the other an infinity or no number:
+/// D3D9's rule gives 0, IEEE a no-number. A diagnostic: the switch is what
+/// decides whether the emulation is worth its instructions
+/// (`docs/victory2/translation-bloat.md`).
+fn plain_legacy_mul() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PLAIN_LEGACY_MUL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LEGACY_MUL").is_ok_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`plain_legacy_mul`], for its thread only.
+    static TEST_PLAIN_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A test's [`plain_legacy_mul`] for its thread (`None`: back to the switch).
+#[cfg(test)]
+pub(super) fn set_plain_legacy_mul(on: Option<bool>) {
+    TEST_PLAIN_LEGACY_MUL.set(on);
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -4163,6 +4190,13 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        if plain_legacy_mul() {
+            // `VICTORY_LEGACY_MUL=0`: a plain product. The console's rule is
+            // only visible where one factor is 0 and the other an infinity or
+            // no number (IEEE: no number there, D3D9: 0), so this is the
+            // title's code with the exception left to the hardware.
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
@@ -5581,6 +5615,16 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+        // What this instruction's lowering emits is counted under its opcode
+        // (`census::source`: a diagnostic, nothing happens unless the census
+        // is on).
+        super::bitcode::census::source(self.x.p.blocks[b].insts[i].name());
+        let r = self.inst_of(b, i);
+        super::bitcode::census::source("");
+        r
+    }
+
+    fn inst_of(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();

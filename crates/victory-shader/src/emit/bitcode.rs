@@ -226,6 +226,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// The console instruction each was emitted for (`census::source`),
+    /// by instruction; counted by [`census`], nothing else reads it.
+    sources: Vec<&'static str>,
 }
 
 impl Module {
@@ -411,6 +414,7 @@ impl Module {
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
+        self.sources.push(census::source_of());
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -455,6 +459,7 @@ impl Module {
             ty,
             op: Op::Phi(Vec::new()),
         });
+        self.sources.push(census::source_of());
         self.blocks[block].phis.push(i);
         V::Inst(i)
     }
