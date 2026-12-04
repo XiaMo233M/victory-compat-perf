@@ -3432,6 +3432,16 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         crate::host::pipes::work(list, u64::from(x) * u64::from(y) * u64::from(z));
+        // The cold-cache test (`VICTORY_REPEAT_PIPELINE`, off by default): the
+        // same dispatch once more, with the same state bound. It writes what
+        // the first one wrote, so a run with this on is for timing only and is
+        // not a picture. `VICTORY_PIPE_FIRST=1` puts a timestamp between them.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::host::pipes::repeat_this(&p.name) {
+            // SAFETY: as above: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+            crate::host::pipes::work(list, u64::from(x) * u64::from(y) * u64::from(z));
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)

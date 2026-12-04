@@ -35,6 +35,25 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_PIPES"))
 }
 
+/// The pipeline whose dispatch is repeated once (`VICTORY_REPEAT_PIPELINE`,
+/// a 16-hex hash, **off by default**): the cold-cache test. The second
+/// dispatch writes what the first one wrote, so a run with this on is for
+/// timing only -- it is not a picture.
+fn repeat_want() -> Option<&'static str> {
+    static WANT: OnceLock<Option<String>> = OnceLock::new();
+    WANT.get_or_init(|| {
+        let value = std::env::var("VICTORY_REPEAT_PIPELINE").ok()?;
+        let value = value.trim().to_ascii_lowercase();
+        (value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
+    })
+    .as_deref()
+}
+
+/// Whether `name` (a run's pipeline name) is the one to repeat.
+pub(crate) fn repeat_this(name: &str) -> bool {
+    repeat_want().is_some_and(|want| name.contains(want))
+}
+
 /// Whether a run that holds one draw or dispatch is split into its two
 /// halves: `VICTORY_PIPE_FIRST=1` with `VICTORY_GPU_PIPES=1`, read once,
 /// **off by default**. One more timestamp a run (a list's heap has room: a
@@ -291,6 +310,9 @@ struct Tally {
     ops: [OpTime; OPS],
     /// Milliseconds before the first bind that no counted stretch covers.
     head_ms: f64,
+    /// The runs of the pipeline `VICTORY_REPEAT_PIPELINE` names: the time to
+    /// its first work and after it, in milliseconds.
+    repeat: Vec<(f64, f64)>,
     past: u64,
 }
 
@@ -315,6 +337,7 @@ impl Default for Tally {
             runs: Vec::new(),
             ops: [OpTime::default(); OPS],
             head_ms: 0.0,
+            repeat: Vec::new(),
             past: 0,
         }
     }
@@ -330,6 +353,8 @@ struct Seen {
     unnamed: HashMap<String, (u64, f64)>,
     /// The single-work runs' two halves (`VICTORY_PIPE_FIRST`).
     split: Split,
+    /// The repeated pipeline's runs: to its first work and after it.
+    repeat: Vec<(f64, f64)>,
     /// Lists that bound a pipeline: how many, their milliseconds, and the
     /// part of each that is before its first bind.
     with_runs: (u64, f64, f64),
@@ -346,6 +371,7 @@ impl Default for Seen {
             ops: [OpTime::default(); OPS],
             unnamed: HashMap::new(),
             split: Split::default(),
+            repeat: Vec::new(),
             with_runs: (0, 0.0, 0.0),
             without_runs: (0, 0.0),
             past: 0,
@@ -356,6 +382,7 @@ impl Default for Seen {
 impl Seen {
     fn add(&mut self, t: &Tally, runs: &[Run]) {
         self.past += t.past;
+        self.repeat.extend_from_slice(&t.repeat);
         if runs.is_empty() {
             // A list that binds no pipeline is all of it our own work (its
             // copies, steps, uploads): its span is the whole of it, and what
@@ -674,6 +701,12 @@ fn tally(ticks: &[u64], frequency: f64, recorded: &Recorded) -> Tally {
         let window_ms = ms(run.slot, end).unwrap_or(0.0);
         let first_ms = ms(run.slot, run.first).unwrap_or(-1.0);
         t.runs.push(RunTime { window_ms, first_ms, own_ms: window_ms, inside: [0.0; OPS] });
+        if let Some(want) = repeat_want()
+            && run.name.contains(want)
+            && run.first != UNTIMED
+        {
+            t.repeat.push((first_ms.max(0.0), (window_ms - first_ms).max(0.0)));
+        }
     }
     // Then what was recorded between them, which a run's own time gives up.
     for span in &recorded.spans {
@@ -1087,6 +1120,17 @@ pub(super) fn line(frames: f64) {
             b90 = edge_at(&split.before, split.n, 0.9),
             am = edge_at(&split.after, split.n, 0.5),
             a90 = edge_at(&split.after, split.n, 0.9),
+        );
+    }
+    // The cold-cache test: the same dispatch twice in one run, split at the
+    // timestamp after the first of them.
+    if !seen.repeat.is_empty() {
+        let n = seen.repeat.len() as f64;
+        let first = seen.repeat.iter().map(|r| r.0).sum::<f64>() / n * 1e3;
+        let second = seen.repeat.iter().map(|r| r.1).sum::<f64>() / n * 1e3;
+        tracing::info!(
+            "  the repeated pipeline (VICTORY_REPEAT_PIPELINE): {n:.0} runs this window, first dispatch {first:.1} µs, second {second:.1} µs, second/first {ratio:.2}",
+            ratio = if first > 0.0 { second / first } else { 0.0 }
         );
     }
     // Which runs the barriers follow: the pipelines with the most recorded
